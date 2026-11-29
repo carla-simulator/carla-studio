@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 
+#include "tests/studio_binary_path.h"
 #include "vehicle/import/import_pipeline.h"
 #include "vehicle/import/merged_spec_builder.h"
 #include "vehicle/import/mesh_analysis.h"
@@ -283,7 +284,7 @@ class CliDispatcherTest : public QObject {
   Q_OBJECT
  private:
   QString carlaStudioBin() const {
-    return QCoreApplication::applicationDirPath() + "/carla-studio";
+    return studioBinaryPath();
   }
   static QString vehicleFixtureRoot() {
     const QString env = qEnvironmentVariable("CARLA_STUDIO_FIXTURES");
@@ -338,7 +339,7 @@ class CliDispatcherTest : public QObject {
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.remove("DISPLAY"); env.remove("WAYLAND_DISPLAY");
     p.setProcessEnvironment(env);
-    p.start(QCoreApplication::applicationDirPath() + "/carla-studio", QStringList{"vehicle-import"} << "--mesh" << body_path
+    p.start(studioBinaryPath(), QStringList{"vehicle-import"} << "--mesh" << body_path
                           << "--tires" << tires_path
                           << "--debug-merge-only");
     QVERIFY(p.waitForStarted(5000));
@@ -517,7 +518,12 @@ class CliDispatcherTest : public QObject {
     p.setProcessEnvironment(env);
     p.start(fi.absoluteFilePath(), QStringList() << "this-subcommand-does-not-exist");
     QVERIFY(p.waitForStarted(5000));
-    QVERIFY(p.waitForFinished(15000));
+    // Without a display the GUI path exits; on macOS the window server is
+    // always there, so the GUI simply keeps running. Either way it started.
+    if (!p.waitForFinished(5000)) {
+      p.kill();
+      p.waitForFinished(5000);
+    }
 
     const QString err = QString::fromLocal8Bit(p.readAllStandardError())
                       + QString::fromLocal8Bit(p.readAllStandardOutput());
@@ -532,9 +538,10 @@ class NewCommandsTest : public QObject {
   Q_OBJECT
  private:
   QString carlaStudioBin() const {
-    return QCoreApplication::applicationDirPath() + "/carla-studio";
+    return studioBinaryPath();
   }
   QString siblingBin(const QString &name) const {
+    if (name == QLatin1String("carla-studio")) return studioBinaryPath();
     return QCoreApplication::applicationDirPath() + "/" + name;
   }
   bool binExists(const QString &name) const {
@@ -988,6 +995,7 @@ class NewCommandsTest : public QObject {
 
     // verify the setting was persisted
     QCoreApplication::setOrganizationName("CARLA Simulator");
+    QCoreApplication::setOrganizationDomain("carla.org");
     QCoreApplication::setApplicationName("CARLA Studio");
     const int level = QSettings().value("actuate/sae_level", -1).toInt();
     QCOMPARE(level, 5);
@@ -1088,6 +1096,7 @@ class NewCommandsTest : public QObject {
     QVERIFY(p.waitForFinished(8000));
     QCOMPARE(p.exitCode(), 0);
     QCoreApplication::setOrganizationName("CARLA Simulator");
+    QCoreApplication::setOrganizationDomain("carla.org");
     QCoreApplication::setApplicationName("CARLA Studio");
     const int level = QSettings().value("actuate/sae_level", -1).toInt();
     QCOMPARE(level, 0);
@@ -1295,7 +1304,11 @@ class NewCommandsTest : public QObject {
       QCOMPARE(p.exitCode(), 0);
     }
     // actuate_cli.cpp sets org="CARLA Simulator", "app="CARLA Studio"
-    const QSettings s("CARLA Simulator", "CARLA Studio");
+    // Same identity as the app (on macOS the organization domain selects the settings file).
+    QCoreApplication::setOrganizationName("CARLA Simulator");
+    QCoreApplication::setOrganizationDomain("carla.org");
+    QCoreApplication::setApplicationName("CARLA Studio");
+    const QSettings s;
     QVERIFY2(s.value("actuate/sae_level").toInt() == 4,
              "sae_level not persisted to QSettings after sae-l4");
   }
@@ -1308,7 +1321,11 @@ class NewCommandsTest : public QObject {
     QVERIFY(p.waitForStarted(5000));
     QVERIFY(p.waitForFinished(8000));
     QCOMPARE(p.exitCode(), 0);
-    const QSettings s("CARLA Simulator", "CARLA Studio");
+    // Same identity as the app (on macOS the organization domain selects the settings file).
+    QCoreApplication::setOrganizationName("CARLA Simulator");
+    QCoreApplication::setOrganizationDomain("carla.org");
+    QCoreApplication::setApplicationName("CARLA Studio");
+    const QSettings s;
     QVERIFY2(s.value("actuate/player_EGO").toString() == "Keyboard",
              "sae-l1 --keyboard must set actuate/player_EGO=Keyboard in QSettings");
   }
@@ -1424,7 +1441,7 @@ class SetupTest : public QObject {
   Q_OBJECT
 
   static QString setupBin() {
-    return QCoreApplication::applicationDirPath() + "/carla-studio";
+    return studioBinaryPath();
   }
 
 
@@ -1629,7 +1646,7 @@ class LiveSimTest : public QObject {
     if (!QFileInfo(m_carlaRoot).isDir())
       QSKIP(qPrintable("CARLA_SIM_ROOT does not exist: " + m_carlaRoot));
 
-    m_bin = appDir() + "/carla-studio";
+    m_bin = studioBinaryPath();
 
     const auto checkBin = [&](const QString &b) {
       if (!QFileInfo(b).isExecutable())
@@ -1814,6 +1831,7 @@ class LiveSimTest : public QObject {
         {"sae-l2", 2}, {"sae-l1", 1}, {"sae-l0", 0},
     };
     QCoreApplication::setOrganizationName("CARLA Simulator");
+    QCoreApplication::setOrganizationDomain("carla.org");
     QCoreApplication::setApplicationName("CARLA Studio");
     for (const auto &c : cases) {
       const int rc = runBinCode(m_bin, {"actuate", c.id});
@@ -1833,6 +1851,7 @@ class LiveSimTest : public QObject {
   // Pre: none. Post: QSettings("actuate/player_EGO") = "Keyboard".
   void TC_L12_actuate_l1_keyboard() {
     QCoreApplication::setOrganizationName("CARLA Simulator");
+    QCoreApplication::setOrganizationDomain("carla.org");
     QCoreApplication::setApplicationName("CARLA Studio");
     const int rc = runBinCode(m_bin, {"actuate", "sae-l1", "--keyboard"});
     QCOMPARE(rc, 0);
