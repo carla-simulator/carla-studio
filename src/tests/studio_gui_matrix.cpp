@@ -1080,6 +1080,11 @@ class StudioGuiMatrix : public QObject {
     QVERIFY2(src.contains("\"--config\", \"-\""),
              "curl --config - not used for stdin header injection");
   }
+
+  void test_g30_game_controller_drives_the_car() {
+    QVERIFY2(sourceContains("gamepadManager->state(0)"), "game controller does not drive the car");
+    QVERIFY2(sourceContains("pad.rt") && sourceContains("pad.lx"), "triggers and stick are not mapped to the controls");
+  }
 };
 
 void runGuiMatrixTests(int argc, char **argv, int &exit_code) {
