@@ -6,7 +6,7 @@ Versioning follows [Semantic Versioning](https://semver.org/):
 - **PATCH (0.0.Z)** - backward-compatible bug fixes or small tweaks.
 
 The single source of truth for the live version is the
-`CARLA_STUDIO_VERSION` value in `Apps/CarlaStudio/CMakeLists.txt`.
+`CARLA_STUDIO_VERSION` value in `src/CMakeLists.txt`.
 The GUI reads it via the `CARLA_STUDIO_VERSION_STRING` compile-time macro
 and renders it in the top-right corner of the menu bar; hovering over that
 label shows this changelog.
@@ -106,6 +106,22 @@ Workflow-numbered groups:
 - Cross-platform CMake (Qt 5 fallback when Qt 6 absent).
 - Per-platform icons: Linux hicolor, macOS `.icns`, Windows `.ico`.
 - `.desktop` entry + install rules on Linux; `MACOSX_BUNDLE` on macOS.
+
+---
+
+## v1.5.0
+
+Sensor wiring, simulation control and process metrics hardening. Backward compatible, so a minor release.
+
+### Sensors, simulation control and metrics
+- Stricter build: `-Werror` with `-Wconversion -Wshadow -Wsign-conversion -Wdouble-promotion`; standalone
+  CARLA client wired through `CARLA_INSTALL_DIR`.
+- Sensor names are read correctly, and new sensors get a default name `sensor_<name>_<n>` unless you set one.
+- START no longer reports "Initializing" for orphan processes found at start-up.
+- `carla-studio start` and `stop` can target a remote host over SSH (`--host`, `--port`).
+- Process metrics: per-process CPU from `/proc` deltas, GPU SM % and VRAM tracked separately, plus network
+  statistics and a process monitor panel.
+- `actuate` gains `--backend` and `--vehicle-blueprint`; `--preview-live` for live sensor previews.
 
 ---
 
