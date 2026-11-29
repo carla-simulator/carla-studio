@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "setup/setup_wizard_dialog.h"
+#include "setup/carla_branches.h"
 
 #include "setup/prereq_probe.h"
 
@@ -159,7 +160,11 @@ QWidget *SetupWizardDialog::build_source_tab() {
   auto *branchRow = new QHBoxLayout();
   branchRow->addWidget(new QLabel("Branch:"));
   m_branch_combo = new QComboBox();
-  m_branch_combo->addItems({"ue5-dev", "master", "dev"});
+  // The list is per platform (setup/carla_branches.h): the organisation's CI branches on Linux and
+  // Windows, which also take a typed branch or tag (e.g. a future UE 5.9 one); on macOS exactly one
+  // branch, the one that compiles completely from source there, and the box is not editable.
+  m_branch_combo->setEditable(studio::setup::carlaBranchEditable());
+  m_branch_combo->addItems(studio::setup::supportedCarlaBranches());
   branchRow->addWidget(m_branch_combo);
   branchRow->addStretch();
   l->addLayout(branchRow);
@@ -362,9 +367,16 @@ void SetupWizardDialog::refresh_prereqs() {
   const auto c = probe_cmake();
   styleDot(m_cmake_dot, c.ok); m_cmake_detail->setText(c.detail);
 
-  const bool ueOk = path_has_unreal_editor(m_ue_path->text().trimmed());
-  m_ue_ready_label->setText(ueOk ? "✓ ready" : "✗ missing");
-  m_ue_ready_label->setStyleSheet(ueOk ? "color:#33AA55;" : "color:#CC4444;");
+  const QString uePath = m_ue_path->text().trimmed();
+  const bool ueOk = path_has_unreal_editor(uePath);
+  const UnrealVersion ueVer = read_unreal_version(uePath);
+  const bool verOk = !ueVer.valid() || unreal_version_supported(ueVer);
+  QString ueText = ueOk ? "✓ ready" : "✗ missing";
+  if (ueVer.valid()) ueText += QString(" UE %1.%2").arg(ueVer.major).arg(ueVer.minor);
+  if (!verOk) ueText = QString("✗ UE %1.%2 < 5.5").arg(ueVer.major).arg(ueVer.minor);
+  m_ue_ready_label->setText(ueText);
+  m_ue_ready_label->setFixedWidth(120);
+  m_ue_ready_label->setStyleSheet((ueOk && verOk) ? "color:#33AA55;" : "color:#CC4444;");
 }
 
 void SetupWizardDialog::browse_clone_path() {
@@ -375,7 +387,7 @@ void SetupWizardDialog::browse_clone_path() {
 
 void SetupWizardDialog::browse_ue_path() {
   const QString d = QFileDialog::getExistingDirectory(
-      this, "Choose UE5 source directory", m_ue_path->text());
+      this, "Choose Unreal Engine (5.5 or newer) source directory", m_ue_path->text());
   if (!d.isEmpty()) m_ue_path->setText(d);
 }
 
@@ -398,8 +410,10 @@ void SetupWizardDialog::on_clone_content() {
   if (dest.isEmpty()) { append_log("Content clone: target path is empty."); return; }
   const QString contentDest = dest + "/Unreal/CarlaUnreal/Content/Carla";
   append_log(QString("Cloning content into %1 …").arg(contentDest));
-  const QString cmd = QString("git clone --depth 1 https://bitbucket.org/carla-simulator/carla-content.git %1 2>&1")
-                        .arg(contentDest);
+  const QString contentBranch =
+      m_branch_combo->currentText() == QLatin1String("1.0") ? QStringLiteral("-b ue58-dev-carla ") : QString();
+  const QString cmd = QString("git clone --depth 1 %1https://bitbucket.org/carla-simulator/carla-content.git %2 2>&1")
+                        .arg(contentBranch, contentDest);
   QProcess::startDetached("/bin/bash", QStringList() << "-lc" << cmd);
 }
 
@@ -414,9 +428,19 @@ void SetupWizardDialog::on_build() {
       "-DCMAKE_BUILD_TYPE=Development -DBUILD_CARLA_UNREAL=ON && "
       "cmake --build Build/Development --target carla-unreal 2>&1")
         .arg(dest, ue_path);
+#ifdef Q_OS_MACOS
+  // Terminal.app via AppleScript; there is no x-terminal-emulator on macOS.
+  QString script = cmd;
+  script.replace("\\", "\\\\").replace("\"", "\\\"");
+  QProcess::startDetached("/usr/bin/osascript", QStringList()
+      << "-e" << QString("tell application \"Terminal\" to do script \"%1\"").arg(script)
+      << "-e" << "tell application \"Terminal\" to activate");
+#else
   QProcess::startDetached("/bin/bash", QStringList() << "-lc"
       << QString("x-terminal-emulator -e 'bash -c \"%1; read\"' || gnome-terminal -- bash -c '%1; read'")
            .arg(cmd));
+
+#endif
 }
 
 void SetupWizardDialog::on_set_as_root() {

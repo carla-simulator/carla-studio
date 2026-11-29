@@ -27,6 +27,9 @@
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
+#include <QThread>
+#include "setup/carla_branches.h"
+#include "setup/patch_apply.h"
 
 #include "setup/prereq_probe.h"
 
@@ -35,6 +38,10 @@ namespace {
 QTextStream &out() { static QTextStream s(stdout); return s; }
 QTextStream &err() { static QTextStream s(stderr); return s; }
 
+static bool g_patch_only = false;  // --patch-only: apply the macOS port patches and stop
+static bool g_no_patch = false;    // --no-patch: do not apply Studio's macOS port patches
+static bool g_native = false;      // --native: CMake steps instead of CarlaSetup.sh (always on macOS)
+static bool g_build_only = false;  // --build-only: use <dir> as is, no clone or pull
 static bool g_progress = false;
 
 static void log(const QString &line) { out() << "[setup] " << line << "\n"; out().flush(); }
@@ -59,6 +66,12 @@ static bool run_interactive(const QString &cmd) {
 static bool ensure_prereqs() {
     using namespace carla_studio::setup_wizard;
     struct Tool { QString name; QString pkg; };
+#ifdef Q_OS_MACOS
+    const QList<Tool> tools = {
+        {"git", "git"}, {"git-lfs", "git-lfs"}, {"cmake", "cmake"}, {"ninja", "ninja"},
+        {"python3", "python@3.10"}, {"wget", "wget"}, {"curl", "curl"},
+    };
+#else
     const QList<Tool> tools = {
         {"git",     "git"},
         {"git-lfs", "git-lfs"},
@@ -70,6 +83,7 @@ static bool ensure_prereqs() {
         {"tar",     "tar"},
         {"curl",    "curl"},
     };
+#endif
     QStringList missing;
     for (const auto &t : tools) {
         const QString r = run_cmd(QString("command -v %1 2>/dev/null").arg(t.name), 3000);
@@ -78,11 +92,16 @@ static bool ensure_prereqs() {
     if (missing.isEmpty()) { log("All prerequisites satisfied."); return true; }
     log("Missing tools: " + missing.join(", ") + " — installing...");
     const QString pkgs = missing.join(' ');
+#ifdef Q_OS_MACOS
+    const bool ok = run_interactive(QString("brew install %1 2>&1").arg(pkgs));
+    if (!ok) { logErr("brew install failed. Install manually: brew install " + pkgs); return false; }
+#else
     const bool ok = run_interactive(QString("sudo apt-get install -y %1 2>&1").arg(pkgs));
     if (!ok) {
         logErr("apt-get install failed. Run as root or install manually: " + pkgs);
         return false;
     }
+#endif
     return true;
 }
 
@@ -294,16 +313,171 @@ static int setup_binary(const QString &directory, const QString &release) {
     return 0;
 }
 
+// True when `dir` accepts symlinks (exFAT and some network mounts do not).
+static bool symlinks_supported(const QString &dir) {
+    const QString probe = dir + "/.carla-studio-symlink-probe";
+    QFile::remove(probe);
+    const bool ok = QFile::link(dir, probe);
+    QFile::remove(probe);
+    return ok;
+}
+
+// CARLA 1.0 links the generated Unreal *.def files into the plugin folders;
+// copy them instead when the source tree cannot hold symlinks. The edit is a
+// plain text change to the checkout (undo with `git checkout Unreal/CMakeLists.txt`).
+static bool patch_def_symlinks_to_copies(const QString &directory) {
+    const QString path = directory + "/Unreal/CMakeLists.txt";
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return false;
+    const QString before = QString::fromUtf8(f.readAll());
+    f.close();
+    static const QRegularExpression re(
+        R"(-E create_symlink(\s+\$\{CMAKE_CURRENT_BINARY_DIR\}/\$\{DEF_FILE\}))");
+    QString after = before;
+    after.replace(re, "-E copy_if_different\\1");
+    if (after == before) return true;  // already patched, or layout differs
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    f.write(after.toUtf8());
+    return true;
+}
+
+// Unreal 5.5 and every later version (5.8, 5.9, ...) is supported; the version
+// is only read to log it and to warn about a likely branch mismatch.
+static void check_engine(const QString &engine_path, const QString &branch) {
+    using namespace carla_studio::setup_wizard;
+    if (engine_path.isEmpty()) return;
+    const UnrealVersion v = read_unreal_version(engine_path);
+    if (!v.valid()) {
+        log("Engine: could not read Engine/Build/Build.version (continuing).");
+        return;
+    }
+    log(QString("Engine: Unreal %1 (%2)").arg(v.text(), v.branch));
+    if (!unreal_version_supported(v))
+        logErr(QString("Unreal %1 is older than 5.5; CARLA's UE5 port needs 5.5 or newer.").arg(v.text()));
+    if (branch == "1.0" && !(v.major > 5 || (v.major == 5 && v.minor >= 8)))
+        log("  note: CARLA 1.0 is built against Unreal 5.8 or newer.");
+    if ((branch == "ue5-dev" || branch == "ue5-dev-mac") && v.major == 5 && v.minor != 5)
+        log("  note: this CARLA branch was written for Unreal 5.5.");
+}
+
+// Native build: run the CMake steps from here instead of CarlaSetup.sh (bash/apt oriented,
+// ROS2 on, installs the wheel into the system Python, and never builds the package target).
+// Mirrors CARLA's `cmake --preset Release` (Ninja + CMake/Toolchain.cmake). Default on macOS;
+// `--native` selects it on Linux.
+static int build_source_native(const QString &directory, const QString &engine_path,
+                              const QString &dlss, const QString &python,
+                              const QString &maps, const QStringList &env_extra) {
+    using namespace carla_studio::setup_wizard;
+    if (engine_path.isEmpty()) {
+        logErr("--native build needs --engine <Unreal Engine 5.5+ source dir>.");
+        return 1;
+    }
+#ifdef Q_OS_MACOS
+    // Studio embeds part of the macOS port for the time being (so end users can try CARLA on a Mac easily) and
+    // applies it here: first the Unreal Engine one (it edits the build tool's own sources, so it has to
+    // be in place before the tool is built), then the CARLA one. Idempotent; see src/patches/macos/README.md.
+    if (!g_no_patch) {
+        struct Step { const char *resource; QString dir; const char *what; bool engine; };
+        const Step steps[] = {
+            {":/patches/macos/unreal-5.8.patch", engine_path, "Unreal Engine macOS port", true},
+            {":/patches/macos/carla-1.0.patch",  directory,   "CARLA macOS port",         false},
+        };
+        for (const Step &st : steps) {
+            QString why;
+            switch (studio::setup::applyEmbeddedPatch(QString::fromLatin1(st.resource), st.dir, &why)) {
+            case studio::setup::PatchResult::AlreadyApplied:
+                log(QString("%1: already in %2").arg(QString::fromLatin1(st.what), st.dir));
+                break;
+            case studio::setup::PatchResult::Applied:
+                log(QString("%1: applied to %2").arg(QString::fromLatin1(st.what), st.dir));
+                if (st.engine && QFileInfo(st.dir + "/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll").exists()) {
+                    logErr("The Unreal build tool was built before this patch. Rebuild it, then run this again:");
+                    log("  " + st.dir + "/Engine/Build/BatchFiles/BuildUBT.sh   (or GenerateProjectFiles.command)");
+                    return 1;
+                }
+                break;
+            case studio::setup::PatchResult::DoesNotApply:
+                logErr(QString("%1 does not fit %2.").arg(QString::fromLatin1(st.what), st.dir));
+                log("  Expected CARLA 1.0 (tag 1.0) and the CarlaUnreal Unreal Engine 5.8 (branch ue58-dev-carla).");
+                log("  " + why);
+                log("  If this tree already has its own macOS changes, pass --no-patch.");
+                return 1;
+            case studio::setup::PatchResult::Error:
+                logErr(QString("%1 could not be applied: %2").arg(QString::fromLatin1(st.what), why));
+                return 1;
+            }
+        }
+        if (g_patch_only) { log("Patches done (--patch-only): not building."); return 0; }
+    }
+#endif
+    if (!QFileInfo(engine_path + "/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll").exists()) {
+        logErr("UnrealBuildTool is not built in " + engine_path + ".");
+#ifdef Q_OS_MACOS
+        log("  Run GenerateProjectFiles.command there first. On Apple Silicon without Rosetta, "
+            "Grpc.Tools' Intel protoc cannot run: use Grpc.Tools >= 2.85 (macosx_universal) and "
+            "set PROTOBUF_PROTOC and GRPC_PROTOC_PLUGIN to its protoc / grpc_csharp_plugin.");
+#else
+        log("  Run GenerateProjectFiles.sh there first.");
+#endif
+        return 1;
+    }
+    QString py = python;
+#ifdef Q_OS_MACOS
+    if (py.isEmpty()) py = run_cmd("command -v python3.10 2>/dev/null", 3000);
+#else
+    if (py.isEmpty()) py = run_cmd("command -v python3 2>/dev/null", 3000);
+#endif
+    if (py.isEmpty()) {
+        logErr("Python not found (pass --python <exe>) - CARLA's package target builds the Python API.");
+        return 1;
+    }
+    // Same rule as the Studio Makefile: all cores, capped at ~2 GB of RAM per job.
+#ifdef Q_OS_MACOS
+    const qint64 memGb = run_cmd("sysctl -n hw.memsize 2>/dev/null", 3000).toLongLong() / 1073741824LL;
+#else
+    const qint64 memGb = run_cmd("awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null", 3000).toLongLong() / 1048576LL;
+#endif
+    const int jobs = qMax(2, qMin(QThread::idealThreadCount(), static_cast<int>(memGb / 2)));
+    const QString build = directory + "/Build";
+    const QString env = (env_extra + QStringList{QString("CARLA_UNREAL_ENGINE_PATH='%1'").arg(engine_path)}).join(' ') + " ";
+    log(QString("native build: engine=%1 python=%2 jobs=%3").arg(engine_path, py).arg(jobs));
+
+    const QString configure = QString(
+        "cd '%1' && %2cmake -S . -B '%3' -G Ninja -DCMAKE_BUILD_TYPE=Release "
+        "-DCMAKE_TOOLCHAIN_FILE='%1/CMake/Toolchain.cmake' -DCARLA_UNREAL_ENGINE_PATH='%4' "
+        "-DBUILD_CARLA_CLIENT=ON -DBUILD_CARLA_SERVER=ON -DBUILD_CARLA_UNREAL=ON "
+        "-DBUILD_PYTHON_API=ON -DPython_EXECUTABLE='%5' -DPython3_EXECUTABLE='%5' "
+        "-DENABLE_ROS2=OFF -DCARLA_UNREAL_PACKAGE_NO_COMPRESSION=ON -DCARLA_MAPS_TO_COOK='%6' "
+        "-DCARLA_DLSS_SDK_PATH='%7' 2>&1")
+        .arg(directory, env, build, engine_path, py, maps, dlss.isEmpty() ? QStringLiteral("disabled") : dlss);
+    if (!run_interactive(configure)) { logErr("CMake configure failed."); return 1; }
+    for (const char *target : {"carla-client", "carla-unreal-package-shipping"}) {
+        log(QString("Building target %1 ...").arg(target));
+        if (!run_interactive(QString("cd '%1' && %2cmake --build '%3' --target %4 -j%5 2>&1")
+                                 .arg(directory, env, build).arg(target).arg(jobs))) {
+            logErr(QString("Target %1 failed. Check output above.").arg(target));
+            return 1;
+        }
+    }
+    log("Build complete. CARLA_ROOT=" + directory);
+    return 0;
+}
+
 static int build_source(const QString &directory, const QString &branch,
-                        const QString &engine_path) {
+                        const QString &engine_path, const QString &dlss,
+                        const QString &tmpdir, const QString &python,
+                        const QString &maps) {
     log(QString("Build: branch=%1  engine=%2  dest=%3")
         .arg(branch)
         .arg(engine_path.isEmpty() ? "(auto)" : engine_path)
         .arg(directory));
 
     if (!ensure_prereqs()) return 1;
+    check_engine(engine_path, branch);
 
-    if (!QFileInfo(directory + "/.git").exists()) {
+    if (g_build_only) {
+        log("--build-only: using " + directory + " as is (no clone, no pull).");
+    } else if (!QFileInfo(directory + "/.git").exists()) {
         QDir().mkpath(directory);
         log("Cloning carla-simulator/carla @ " + branch + " into " + directory);
         const QString gitProgress = g_progress ? "--progress" : "-q";
@@ -328,8 +502,35 @@ static int build_source(const QString &directory, const QString &branch,
         env_extra << QString("UE5_ROOT='%1'").arg(engine_path);
         env_extra << QString("UE4_ROOT='%1'").arg(engine_path);
     }
+    // "disabled" builds without the NVIDIA DLSS SDK; otherwise CarlaSetup.sh
+    // fetches the SDK itself.
+    if (!dlss.isEmpty()) env_extra << QString("DLSS_SDK='%1'").arg(dlss);
+
+    if (!symlinks_supported(directory)) {
+        log("Source tree does not support symlinks (exFAT or similar).");
+        if (patch_def_symlinks_to_copies(directory))
+            log("  Unreal/CMakeLists.txt: .def symlinks replaced by copies.");
+        else
+            logErr("  Could not patch Unreal/CMakeLists.txt for copies.");
+        // Python build venvs also need symlinks, so TMPDIR must be elsewhere.
+        QString tmp = tmpdir;
+        if (tmp.isEmpty()) tmp = QDir::homePath() + "/.cache/carla-studio/tmp";
+        QDir().mkpath(tmp);
+        log("  TMPDIR set to " + tmp + " (needs symlink support).");
+        env_extra << QString("TMPDIR='%1'").arg(tmp);
+    } else if (!tmpdir.isEmpty()) {
+        env_extra << QString("TMPDIR='%1'").arg(tmpdir);
+    }
     const QString env_prefix = env_extra.isEmpty() ? "" : env_extra.join(' ') + " ";
 
+#ifdef Q_OS_MACOS
+    const bool native = true;
+#else
+    const bool native = g_native;
+#endif
+    if (native)
+        return build_source_native(directory, engine_path, dlss, python,
+                                   maps.isEmpty() ? QStringLiteral("/Game/Carla/Maps/Town01_Opt") : maps, env_extra);
     log("Running CarlaSetup.sh --skip-prerequisites --interactive (first build takes ~2h)...");
     const bool make_ok = run_interactive(
         QString("cd '%1' && %2bash CarlaSetup.sh --skip-prerequisites --interactive 2>&1").arg(directory, env_prefix));
@@ -349,6 +550,10 @@ int carla_cli_setup_main(int argc, char **argv) {
     QString release;
     QString branch;
     QString engine_path;
+    QString dlss;
+    QString tmpdir;
+    QString python;
+    QString maps;
     bool build_only = false;
 
     for (int i = 1; i < args.size(); ++i) {
@@ -362,20 +567,46 @@ int carla_cli_setup_main(int argc, char **argv) {
             branch = args[++i];
         else if ((a == "--engine" || a == "-e") && i + 1 < args.size())
             engine_path = args[++i];
-        else if (a == "--build-only")
+        else if (a == "--dlss" && i + 1 < args.size())
+            dlss = args[++i];
+        else if (a == "--tmpdir" && i + 1 < args.size())
+            tmpdir = args[++i];
+        else if (a == "--python" && i + 1 < args.size())
+            python = args[++i];
+        else if (a == "--maps" && i + 1 < args.size())
+            maps = args[++i];
+        else if (a == "--native") {
+            g_native = true;
+        }
+        else if (a == "--no-patch") {
+            g_no_patch = true;
+        }
+        else if (a == "--patch-only") {
+            g_patch_only = true;
+        }
+        else if (a == "--build-only") {
             build_only = true;
+            g_build_only = true;
+        }
     }
 
     if (directory.isEmpty()) {
         err() << "Usage:\n"
               << "  carla-studio setup --directory <dir> --release <ver> [--progress]\n"
-              << "  carla-studio build --directory <dir> --branch <branch> [--engine <path>] [--progress]\n";
+              << "  carla-studio build --directory <dir> --branch <branch> [--engine <path>] [--dlss <path|disabled>] [--tmpdir <dir>] [--python <exe>] [--maps </Game/..+..>] [--native] [--no-patch] [--patch-only] [--progress]\n";
         return 2;
     }
 
     if (!branch.isEmpty() || build_only) {
-        if (branch.isEmpty()) branch = "ue5-dev";
-        return build_source(directory, branch, engine_path);
+        // --build-only uses the directory as it is (no clone), so any branch name is only a label.
+        if (branch.isEmpty()) branch = build_only ? QStringLiteral("1.0") : studio::setup::defaultCarlaBranch();
+        if (!build_only && !studio::setup::carlaBranchAllowed(branch)) {
+            logErr(QString("Branch '%1' is not supported on this platform.").arg(branch));
+            log("  Allowed here: " + studio::setup::supportedCarlaBranches().join(", ")
+                + "  (pass --build-only to build a tree you already have).");
+            return 2;
+        }
+        return build_source(directory, branch, engine_path, dlss, tmpdir, python, maps);
     }
     return setup_binary(directory, release);
 }
