@@ -50,6 +50,8 @@
 #include "setup/build_progress.h"
 #include "setup/setup_wizard_dialog.h"
 #include "utils/system_stats.h"
+#include "testplans/adas_scenarios.h"
+#include "testplans/test_plans.h"
 
 namespace {
 
@@ -1525,6 +1527,131 @@ private slots:
     QCOMPARE(progress->format(), QString("2158 / 2839   (76.0%)"));
     QVERIFY(QMetaObject::invokeMethod(&dlg, "on_build_line", Q_ARG(QString, "Result: Succeeded")));   // ordinary lines change nothing
     QCOMPARE(progress->value(), 760);
+  }
+  void testplans_original_protocols_preserved_and_regions_appended() {
+    const QStringList euro = {
+      "AEB Car-to-Car Rear (CCR)",
+      "AEB Car-to-Car Front Turn-Across-Path (FTAP)",
+      "AEB Vulnerable Road User (VRU) - Pedestrian",
+      "AEB VRU - Cyclist",
+      "AEB VRU - Powered Two-Wheeler",
+      "Lane Support Systems (LSS) - LKA / LDW / ELK",
+      "Speed Assist Systems (SAS)",
+      "Driver State Monitoring (DSM)",
+    };
+    const QStringList nhtsa = {
+      "FMVSS-126 - Electronic Stability Control",
+      "FMVSS-127 - Automatic Emergency Braking",
+      "FMVSS-208 - Occupant Crash Protection",
+      "FMVSS-214 - Side Impact Protection",
+      "NCAP - Frontal Crash",
+      "NCAP - Side Crash (MDB / Pole)",
+      "NCAP - Rollover Resistance",
+      "AEB - Pedestrian (NCAP 2024+)",
+    };
+    const auto &regions = studio::testplans::regions();
+    QVERIFY(regions.size() > 2);
+    QCOMPARE(regions.at(0).id, QStringLiteral("euro-ncap"));
+    QCOMPARE(regions.at(1).id, QStringLiteral("nhtsa"));
+    QCOMPARE(studio::testplans::protocolNames("euro-ncap").mid(0, euro.size()), euro);
+    QCOMPARE(studio::testplans::protocolNames("nhtsa").mid(0, nhtsa.size()), nhtsa);
+    QSet<QString> ids;
+    for (const auto &r : regions) {
+      QVERIFY2(!ids.contains(r.id), "duplicate region id");
+      ids.insert(r.id);
+      QVERIFY2(!r.protocols.isEmpty(), "region without protocols");
+      QVERIFY(r.sourceUrl.startsWith("https://"));
+    }
+  }
+
+  void adas_every_protocol_is_classified() {
+    namespace adas = studio::testplans::adas;
+    int demos = 0, excluded = 0;
+    for (const auto &region : studio::testplans::regions()) {
+      for (const auto &p : region.protocols) {
+        const adas::Demo d = adas::demoFor(region.id, p.name);
+        QVERIFY2(d.runnable() || !d.reason.isEmpty() || false, qPrintable(region.id + " | " + p.name));
+        QVERIFY2(d.reason != "Not classified yet.", qPrintable("unclassified: " + region.id + " | " + p.name));
+        if (d.runnable()) ++demos; else ++excluded;
+      }
+    }
+    QVERIFY(demos > 20);
+    QVERIFY(excluded > 10);
+  }
+
+  void adas_scenarios_are_well_formed_and_referenced_ids_exist() {
+    namespace adas = studio::testplans::adas;
+    QSet<QString> ids;
+    for (const adas::Scenario &s : adas::scenarios()) {
+      QVERIFY2(!ids.contains(s.id), qPrintable("duplicate " + s.id));
+      ids.insert(s.id);
+      QVERIFY(s.egoKph > 0 && s.durationS > 0);
+      QVERIFY2(s.route || s.script != adas::EgoScript::None || !s.actors.isEmpty(), qPrintable(s.id));
+      QVERIFY2(s.route || s.straightM > 0, qPrintable(s.id));
+      QVERIFY2(s.script == adas::EgoScript::None || s.actors.size() <= 1, qPrintable(s.id));
+      for (const adas::ActorSpec &a : s.actors)
+        if (a.motion == adas::Motion::CrossAtTtc) QVERIFY2(a.crossToM != a.lateralM, qPrintable(s.id));
+    }
+    for (const auto &region : studio::testplans::regions())
+      for (const auto &p : region.protocols)
+        for (const QString &id : adas::demoFor(region.id, p.name).scenarioIds)
+          QVERIFY2(adas::scenario(id) != nullptr, qPrintable(region.id + " | " + p.name + " -> " + id));
+    // Every scenario is reached from at least one protocol.
+    QSet<QString> used;
+    for (const auto &region : studio::testplans::regions())
+      for (const auto &p : region.protocols)
+        for (const QString &id : adas::demoFor(region.id, p.name).scenarioIds) used.insert(id);
+    for (const adas::Scenario &s : adas::scenarios()) QVERIFY2(used.contains(s.id), qPrintable("unused " + s.id));
+  }
+
+  void adas_variants_are_complete_unique_and_honest() {
+    namespace adas = studio::testplans::adas;
+    QSet<QString> ids;
+    int published = 0;
+    for (const auto &region : studio::testplans::regions()) {
+      for (const auto &p : region.protocols) {
+        const adas::Demo d = adas::demoFor(region.id, p.name);
+        const QList<adas::Variant> vs = adas::variantsFor(region.id, p.name);
+        if (!d.runnable()) { QVERIFY(vs.isEmpty()); continue; }
+        QVERIFY2(vs.size() >= d.scenarioIds.size(), qPrintable(region.id + " | " + p.name));
+        for (const adas::Variant &v : vs) {
+          QVERIFY2(!ids.contains(v.id), qPrintable("duplicate variant " + v.id));
+          ids.insert(v.id);
+          QVERIFY2(adas::scenario(v.scenarioId) != nullptr, qPrintable(v.id));
+          QVERIFY2(!v.source.isEmpty(), qPrintable("no source for " + v.id));
+          QVERIFY2(adas::variantById(v.id) != nullptr, qPrintable(v.id));
+          if (v.published) ++published;
+        }
+      }
+    }
+    QVERIFY(ids.size() > 60);
+    QVERIFY(published > 5);
+  }
+
+  void adas_apply_variant_overrides_only_what_it_names() {
+    namespace adas = studio::testplans::adas;
+    const adas::Scenario *base = adas::scenario("ccr-braking");
+    QVERIFY(base);
+    adas::Variant v;
+    v.scenarioId = "ccr-braking"; v.egoKph = 60; v.gapM = 25; v.param = 4;
+    const adas::Scenario s = adas::applyVariant(*base, v);
+    QCOMPARE(s.egoKph, 60.0);
+    QCOMPARE(s.actors.first().aheadM, 25.0);
+    QCOMPARE(s.actors.first().param, 4.0);
+    QCOMPARE(s.actors.first().speedKph, base->actors.first().speedKph);   // not named, so kept
+    QVERIFY(s.straightM >= 25.0 + 150.0);
+    adas::Variant none;
+    QCOMPARE(adas::applyVariant(*base, none).egoKph, base->egoKph);
+    QCOMPARE(adas::variantsFor("euro-ncap", "AEB Car-to-Car Rear (CCR)").size(), 4);
+  }
+
+  void adas_crash_tests_have_no_demo_and_adas_entries_do() {
+    namespace adas = studio::testplans::adas;
+    QVERIFY(!adas::demoFor("nhtsa", "NCAP - Frontal Crash").runnable());
+    QVERIFY(!adas::demoFor("iihs", "Small Overlap Frontal").runnable());
+    QVERIFY(adas::demoFor("euro-ncap", "AEB Car-to-Car Rear (CCR)").runnable());
+    QVERIFY(adas::demoFor("unece", "R152 - Advanced Emergency Braking System (AEBS), M1/N1").runnable());
+    QVERIFY(adas::demoFor("no-such-region", "x").reason == "Not classified yet.");
   }
 };
 

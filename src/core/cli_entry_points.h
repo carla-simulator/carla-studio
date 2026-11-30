@@ -6,6 +6,7 @@ int carla_cli_start_main(int argc, char **argv);
 int carla_cli_stop_main(int argc, char **argv);
 int carla_cli_maps_main(int argc, char **argv);
 int carla_cli_sensor_main(int argc, char **argv);
+int carla_cli_adas_demo_main(int argc, char **argv);
 int carla_cli_actuate_main(int argc, char **argv);
 int carla_cli_healthcheck_main(int argc, char **argv);
 int carla_cli_cosim_main(int argc, char **argv);

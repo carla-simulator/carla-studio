@@ -288,3 +288,22 @@ CARLA actors per the protocol, run, score, emit a report (PDF / JSON).
   the fisheye camera.
 - New 1.0 sensors in the catalogue: RT Lens, HSS Lidar. ROS options gain
   `-rmw=cyclonedds`.
+
+## v1.7.0
+
+ADAS and active-safety demos for the regional safety-assessment catalogue. Backward compatible, so a minor release.
+
+### ADAS and active-safety demos
+- Every entry of the Leaderboard tab's catalogue (Euro NCAP, NHTSA, IIHS, C-NCAP, JNCAP, ANCAP, KNCAP, Bharat NCAP,
+  ASEAN NCAP, Latin NCAP, UNECE) either plays in the running simulator or says why it cannot (crash and impactor
+  tests, driver monitoring, tyre pressure). Driving tests are played with the SAE L5 driver (libCARLA), or by you with
+  your own controller; stability, braking and pedal-misapplication tests apply their own scripted input. All are scored.
+- Each standard runs with its own values: 110 runs across the standards, 67 with values stated in the standard's text
+  and the rest marked representative, with the source. `docs/usage/ADAS_STANDARDS.md` lists them.
+- Videos: tick *Record a video* or pass `--record`. They are written to the Movies folder (never the repository), one
+  folder per standard and protocol, named for what they show, with a `.json` of the numbers and an `index.md`.
+- The Leaderboard page shows every region as a tab: Euro NCAP, NHTSA, IIHS, C-NCAP, JNCAP, ANCAP, KNCAP, Bharat NCAP,
+  ASEAN NCAP, Latin NCAP and UNECE, with the regulator's source link and the protocol names (`src/testplans/test_plans.cpp`).
+- Manual mode hands the hero vehicle to Studio's own controls (keys, or a game controller or wheel where supported).
+- New `carla-studio adas-demo` command: `--list`, `--table`, `--variants`, `--run <id>`, `--run-variant <id>`,
+  `--manual`, `--record`, `--index`.

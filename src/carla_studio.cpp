@@ -75,6 +75,7 @@
 #include "integrations/auth/github_auth.h"
 #include <chrono>
 #include <thread>
+#include <atomic>
 #include <QPalette>
 #include <QStyleFactory>
 #include <QImage>
@@ -364,6 +365,9 @@ private:
 #include "sensors/camera_presets.h"
 #include "sensors/bandwidth_bar.h"
 #include <QInputDialog>
+#include "testplans/adas_runner.h"
+#include "testplans/adas_scenarios.h"
+#include "testplans/test_plans.h"
 #include "vehicle/mount/sensor_mount_key.h"
 #include "utils/resource_fit.h"
 #include "utils/carla_app_bundle.h"
@@ -1256,6 +1260,7 @@ bool dispatchSubcommand(int argc, char *argv[]) {
   else if (sub == "stop")                     std::exit(carla_cli_stop_main(sub_argc, sub_argv.data()));
   else if (sub == "load-additional-maps")     std::exit(carla_cli_maps_main(sub_argc, sub_argv.data()));
   else if (sub == "sensor")                   std::exit(carla_cli_sensor_main(sub_argc, sub_argv.data()));
+  else if (sub == "adas-demo")               std::exit(carla_cli_adas_demo_main(sub_argc, sub_argv.data()));
   else if (sub == "actuate")                  std::exit(carla_cli_actuate_main(sub_argc, sub_argv.data()));
   else if (sub == "healthcheck")              std::exit(carla_cli_healthcheck_main(sub_argc, sub_argv.data()));
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
@@ -1295,6 +1300,7 @@ bool dispatchSubcommand(int argc, char *argv[]) {
       "  carla-studio load-additional-maps <provider>   install community maps (mcity|apollo)\n"
       "  carla-studio sensor fisheye --configure        print fisheye JSON config\n"
       "  carla-studio sensor fisheye --viewport         open calibration viewport\n"
+      "  carla-studio adas-demo [--list|--run ID [--manual]]  play an ADAS scenario with the L5 driver or your controller\n"
       "  carla-studio actuate sae-l5|l4|l3|l2|l1|l0    set SAE autonomy level\n"
       "  carla-studio actuate sae-l1 --keyboard         L1 with keyboard ego control\n"
       "  carla-studio healthcheck [--host h] [--port p] environment & connectivity check\n"
@@ -4899,6 +4905,39 @@ int main(int argc, char *argv[]) {
     try {
       in_app_drive_vehicle->ApplyControl(control);
     } catch (...) {
+    }
+  };
+
+  // Manual ADAS runs: the runner (testplans/adas_runner.cpp) has put a hero vehicle in the world. Take it
+  // over for Studio's own controls (keys, game controller, wheel) without spawning another or loading a map.
+  auto adoptHero = [&](const QString &host, int port) -> bool {
+    stopInAppDriver();
+    try {
+      std::string hostStr = host.toStdString();
+      if (hostStr == "localhost" || hostStr == "::1") hostStr = "127.0.0.1";
+      inAppDriveClient = std::make_shared<cc::Client>(hostStr, static_cast<uint16_t>(port));
+      inAppDriveClient->SetTimeout(std::chrono::seconds(5));
+      auto vehicles = inAppDriveClient->GetWorld().GetActors()->Filter("vehicle.*");
+      for (auto a : *vehicles) {
+        if (!a) continue;
+        for (const auto &attr : a->GetAttributes()) {
+          if (attr.GetId() == "role_name" && attr.GetValue() == "hero") {
+            in_app_drive_vehicle = std::static_pointer_cast<cc::Vehicle>(a);
+            break;
+          }
+        }
+        if (in_app_drive_vehicle) break;
+      }
+      if (!in_app_drive_vehicle) return false;
+      inAppDriveSpawnedVehicle = false;
+      inAppDriverControlActive = true;
+      driveKeys = {};
+      inAppDriveTick->start();
+      inAppCameraTick->start();
+      return true;
+    } catch (...) {
+      stopInAppDriver();
+      return false;
     }
   };
 
@@ -15112,67 +15151,174 @@ int main(int argc, char *argv[]) {
   QLabel *lbHeader = new QLabel(
     "Leaderboard. Submit and rank agents on standardised routes - "
     "<a href=\"https://leaderboard.carla.org/\">leaderboard.carla.org</a>. "
-    "Plus regulator protocol catalogues (Euro NCAP, NHTSA).");
+    "Plus regulator protocol catalogues (Euro NCAP, NHTSA and other regions, one tab each).");
   lbHeader->setTextFormat(Qt::RichText);
   lbHeader->setOpenExternalLinks(true);
   lbHeader->setWordWrap(true);
   QLabel *lbStatus = new QLabel(
     "<div style='background:#fff8e1; padding:10px; "
     "border:1px solid #ffe082; border-radius:6px;'>"
-    "🛣 Roadmap - placeholder. Tracked under <i>Roadmap</i> in the "
-    "bundled CHANGELOG (Help → License → CHANGELOG).</div>");
+    "🛣 The regional safety-assessment catalogue below plays ADAS demos in a running simulator. "
+    "Leaderboard ranking and submission are roadmap, tracked in the bundled CHANGELOG "
+    "(Help → License → CHANGELOG).</div>");
   lbStatus->setTextFormat(Qt::RichText);
   lbStatus->setWordWrap(true);
   l7->addWidget(lbStatus);
 
-  QHBoxLayout *regPanels = new QHBoxLayout();
-  regPanels->setSpacing(8);
+  // One tab per region; Euro NCAP and NHTSA are the first two tabs and keep
+  // their original protocol names (see testplans/test_plans.cpp).
+  // The ADAS and active-safety entries can be played in the running simulator: the default vehicle is
+  // driven by the SAE L5 driver, or by you with your own controller (see testplans/adas_runner.h).
+  QPlainTextEdit *adasLog = new QPlainTextEdit();
+  adasLog->setReadOnly(true);
+  adasLog->setMaximumBlockCount(2000);
+  adasLog->setMinimumHeight(90);
+  adasLog->setPlaceholderText("Demo output appears here.");
+  auto adasCancel = std::make_shared<std::atomic<bool>>(false);
+  auto adasBusy = std::make_shared<std::atomic<bool>>(false);
+  QCheckBox *adasRecord = new QCheckBox("Record a video (kept on this computer)");
+  adasRecord->setToolTip("Saved under " + studio::testplans::adas::defaultVideoDir() + ", grouped by scenario, one named file per run.");
+  std::vector<std::function<void()>> adasRefreshers;   // re-enable the buttons when a run ends
 
-  QGroupBox *regEuro = new QGroupBox("Euro NCAP");
-  QVBoxLayout *regEuroLay = new QVBoxLayout();
-  regEuroLay->addWidget(new QLabel(
-    "<small><a href=\"https://www.euroncap.com/en/for-engineers/protocols/\">"
-    "euroncap.com/en/for-engineers/protocols</a></small>"));
-  QListWidget *regEuroList = new QListWidget();
-  regEuroList->setSelectionMode(QAbstractItemView::NoSelection);
-  const QStringList kEuroNcapProtocols = {
-    "AEB Car-to-Car Rear (CCR)",
-    "AEB Car-to-Car Front Turn-Across-Path (FTAP)",
-    "AEB Vulnerable Road User (VRU) - Pedestrian",
-    "AEB VRU - Cyclist",
-    "AEB VRU - Powered Two-Wheeler",
-    "Lane Support Systems (LSS) - LKA / LDW / ELK",
-    "Speed Assist Systems (SAS)",
-    "Driver State Monitoring (DSM)",
-  };
-  for (const QString &name : kEuroNcapProtocols) regEuroList->addItem(name);
-  regEuroLay->addWidget(regEuroList, 1);
-  regEuro->setLayout(regEuroLay);
-  regPanels->addWidget(regEuro, 1);
+  QTabWidget *regTabs = new QTabWidget();
+  for (const studio::testplans::Region &region : studio::testplans::regions()) {
+    QWidget *tab = new QWidget();
+    QVBoxLayout *tabLay = new QVBoxLayout(tab);
+    QLabel *srcLink = new QLabel(
+      QString("<small><a href=\"%1\">%1</a></small>").arg(region.sourceUrl));
+    srcLink->setTextFormat(Qt::RichText);
+    srcLink->setOpenExternalLinks(true);
+    tabLay->addWidget(srcLink);
+    QListWidget *list = new QListWidget();
+    list->setObjectName("regList_" + region.id);
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    QLabel *detail = new QLabel();
+    detail->setWordWrap(true);
+    detail->setStyleSheet("color:#555;");
+    for (const studio::testplans::Protocol &p : region.protocols) {
+      QListWidgetItem *item = new QListWidgetItem(p.name);
+      item->setData(Qt::UserRole, p.detail);
+      item->setToolTip(p.detail);
+      const bool demo = studio::testplans::adas::demoFor(region.id, p.name).runnable();
+      if (demo) item->setText(p.name + "  ▶");
+      list->addItem(item);
+    }
+    tabLay->addWidget(list, 1);
+    tabLay->addWidget(detail);
 
-  QGroupBox *regNhtsa = new QGroupBox("NHTSA");
-  QVBoxLayout *regNhtsaLay = new QVBoxLayout();
-  regNhtsaLay->addWidget(new QLabel(
-    "<small><a href=\"https://www.nhtsa.gov/laws-regulations/fmvss\">"
-    "nhtsa.gov/laws-regulations/fmvss</a></small>"));
-  QListWidget *regNhtsaList = new QListWidget();
-  regNhtsaList->setSelectionMode(QAbstractItemView::NoSelection);
-  const QStringList kNhtsaProtocols = {
-    "FMVSS-126 - Electronic Stability Control",
-    "FMVSS-127 - Automatic Emergency Braking",
-    "FMVSS-208 - Occupant Crash Protection",
-    "FMVSS-214 - Side Impact Protection",
-    "NCAP - Frontal Crash",
-    "NCAP - Side Crash (MDB / Pole)",
-    "NCAP - Rollover Resistance",
-    "AEB - Pedestrian (NCAP 2024+)",
-  };
-  for (const QString &name : kNhtsaProtocols) regNhtsaList->addItem(name);
-  regNhtsaLay->addWidget(regNhtsaList, 1);
-  regNhtsa->setLayout(regNhtsaLay);
-  regPanels->addWidget(regNhtsa, 1);
+    QHBoxLayout *runRow = new QHBoxLayout();
+    QComboBox *variant = new QComboBox();
+    variant->setObjectName("adasVariant_" + region.id);
+    variant->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    variant->setMinimumContentsLength(20);
+    QPushButton *runL5 = new QPushButton("Run demo (L5 driver)");
+    QPushButton *runMine = new QPushButton("Run with my controller");
+    QPushButton *adasStopBtn = new QPushButton("Stop");
+    runL5->setObjectName("adasRunL5_" + region.id);
+    runMine->setObjectName("adasRunManual_" + region.id);
+    runRow->addWidget(runL5, 1);
+    runRow->addWidget(runMine, 1);
+    runRow->addWidget(adasStopBtn);
+    tabLay->addWidget(variant);      // its own row: the run descriptions are long
+    tabLay->addLayout(runRow);
 
-  l7->addLayout(regPanels);
+    const QString regionId = region.id;
+    auto refreshButtons = [=]() {
+      QListWidgetItem *cur = list->currentItem();
+      const QString name = cur ? cur->text().remove("  ▶") : QString();
+      const auto demo = studio::testplans::adas::demoFor(regionId, name);
+      const bool busy = adasBusy->load();
+      QString why;
+      if (!cur) why = "Pick a protocol.";
+      else if (!demo.runnable()) why = "No demo: " + demo.reason;
+      else if (!studio::testplans::adas::runnerAvailable()) why = "This Studio was built without libCARLA (make all CARLA_DIR=...).";
+      runMine->setEnabled(!busy && why.isEmpty());
+      runMine->setToolTip(why.isEmpty() ? "Sets the scenario up and scores you while you drive the hero vehicle with your controller." : why);
+      const bool l5 = studio::testplans::adas::l5DriverAvailable();
+      runL5->setEnabled(!busy && why.isEmpty() && l5);
+      runL5->setToolTip(!why.isEmpty() ? why : (l5 ? "The SAE L5 driver drives the default vehicle through the scenario."
+                                                   : "This client library has no navigation agents, so there is no L5 driver."));
+      variant->setEnabled(!busy && demo.runnable());
+      adasStopBtn->setEnabled(busy);
+    };
+    adasRefreshers.push_back(refreshButtons);
+
+    QObject::connect(list, &QListWidget::currentItemChanged, detail,
+      [=](QListWidgetItem *cur, QListWidgetItem *) {
+        const QString name = cur ? cur->text().remove("  ▶") : QString();
+        const auto demo = studio::testplans::adas::demoFor(regionId, name);
+        QString text = cur ? cur->data(Qt::UserRole).toString() : QString();
+        if (cur && !demo.runnable()) text += "\n\nNo demo: " + demo.reason;
+        detail->setText(text);
+        variant->clear();
+        for (const auto &v : studio::testplans::adas::variantsFor(regionId, name))
+          if (const auto *sc = studio::testplans::adas::scenario(v.scenarioId)) {
+            QString lab = v.label;
+            lab.replace('-', ' ');
+            variant->addItem(QString("%1  [%2]").arg(v.label == "default" ? sc->title : sc->title + ", " + lab,
+                                                      v.published ? "published values" : "representative values"), v.id);
+          }
+        refreshButtons();
+      });
+
+    auto start = [=, &window](bool manual) {
+      if (adasBusy->exchange(true)) return;
+      const QString id = variant->currentData().toString();
+      const auto *var = studio::testplans::adas::variantById(id);
+      const auto *baseSc = var ? studio::testplans::adas::scenario(var->scenarioId) : nullptr;
+      if (!var || !baseSc) { adasBusy->store(false); return; }
+      const studio::testplans::adas::Scenario applied = studio::testplans::adas::applyVariant(*baseSc, *var);
+      const auto *sc = &applied;
+      adasCancel->store(false);
+      studio::testplans::adas::RunOptions o;
+      o.host = targetHost->text().trimmed().isEmpty() ? QStringLiteral("localhost") : targetHost->text().trimmed();
+      o.port = portSpin->value();
+      o.manual = manual;
+      if (adasRecord->isChecked()) {
+        o.recordDir = studio::testplans::adas::defaultVideoDir();
+        o.recordFolder = studio::testplans::adas::videoFolderFor(var->regionId, var->protocol);
+        o.recordName = studio::testplans::adas::videoNameFor(*sc, var->label);
+        o.variantNote = QString("%1 | %2 | %3 | %4").arg(var->regionId, var->protocol,
+            var->published ? "published values" : "representative values", var->source);
+      }
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+      if (manual) {
+        const QString h = o.host; const int pt = o.port;
+        o.onEgoReady = [&window, h, pt, adasLog, &adoptHero]() {
+          QMetaObject::invokeMethod(&window, [h, pt, adasLog, &adoptHero]() {
+            adasLog->appendPlainText(adoptHero(h, pt) ? "Studio's controls (keys, game controller, wheel) now drive the hero."
+                                                      : "Could not take over the hero; drive it with another client.");
+          }, Qt::QueuedConnection);
+        };
+      }
+#endif
+      o.log = [adasLog, &window](const QString &l) {
+        QMetaObject::invokeMethod(&window, [adasLog, l]() { adasLog->appendPlainText(l); }, Qt::QueuedConnection);
+      };
+      o.cancelled = [adasCancel]() { return adasCancel->load(); };
+      adasLog->appendPlainText(QString("--- %1 (%2) ---").arg(sc->title, manual ? "my controller" : "L5 driver"));
+      refreshButtons();
+      std::thread([=, &window, scenarioCopy = *sc]() {
+        const auto r = studio::testplans::adas::runScenario(scenarioCopy, o);
+        QMetaObject::invokeMethod(&window, [=]() {
+          if (!r.error.isEmpty()) adasLog->appendPlainText("ERROR: " + r.error);
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+          if (manual) stopInAppDriver();
+#endif
+          adasBusy->store(false);
+          refreshButtons();
+        }, Qt::QueuedConnection);
+      }).detach();
+    };
+    QObject::connect(runL5, &QPushButton::clicked, &window, [start]() { start(false); });
+    QObject::connect(runMine, &QPushButton::clicked, &window, [start]() { start(true); });
+    QObject::connect(adasStopBtn, &QPushButton::clicked, &window, [adasCancel]() { adasCancel->store(true); });
+    refreshButtons();
+    regTabs->addTab(tab, region.label);
+  }
+  l7->addWidget(regTabs, 1);
+  l7->addWidget(adasRecord);
+  l7->addWidget(adasLog);
   l7->addWidget(lbHeader);
 
   QGroupBox *lbRanking = new QGroupBox("Ranking");

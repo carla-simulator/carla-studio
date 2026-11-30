@@ -253,6 +253,65 @@ Submit and benchmark autonomous-driving agents against standard routes.
 
 Driving Score = Route Completion × Infraction Penalty.
 
+#### ADAS and active-safety demos
+
+The Leaderboard tab also holds the regional safety-assessment catalogue, one tab per region (Euro NCAP,
+NHTSA, IIHS, C-NCAP, JNCAP, ANCAP, KNCAP, Bharat NCAP, ASEAN NCAP, Latin NCAP, UNECE). An entry marked **▶**
+has a demo you can play in the running simulator. Pick the entry, pick a scenario in the box under the list,
+then press one of:
+
+| Button | What happens |
+|---|---|
+| Run demo (L5 driver) | The default vehicle is driven through the scenario by the SAE L5 driver (libCARLA's `BehaviorAgent`, the one behind the L5 button). |
+| Run with my controller | The scenario is set up and scored while you drive the hero vehicle yourself. Studio's own controls take it over: the keys (W A S D, arrows), or a connected game controller or wheel (right trigger throttle, left trigger brake, left stick steering, B hand brake). |
+
+*Stop* ends a run. The log under the tabs shows progress and the result. Both buttons score a run the same
+way: collision, impact speed, closest gap to any target, furthest from the lane centre (route scenarios) and
+most km/h over the posted limit (route scenarios). The demo needs Studio built with libCARLA
+(`make all CARLA_DIR=/path/to/carla`); the L5 button also needs a CARLA client library with navigation agents.
+
+Each standard runs with its own values. The box under the list offers one run per scenario the entry plays,
+tagged *published values* where the standard's text gives the numbers (for example Euro NCAP CCRb 50 km/h with
+12 m and 6 m/s2, or IIHS 20 and 40 km/h into a stopped car) and *representative values* where it does not
+(many standards follow Euro NCAP, or their tables were not available); the source is in the run's `.json`.
+
+Tick **Record a video** to save each run. Videos stay on this computer, in the Movies folder under
+`CARLA Studio/ADAS demos`, one folder per standard and protocol, one file per run, named for the scenario, the
+standard's values, who drove, the map and the result (for example
+`euro-ncap/aeb-car-to-car-rear-ccr/ccr-stationary_ccrs-50-kph_l5-driver_town01-opt_fail.mp4`), with a `.json` of
+the numbers next to it and an `index.md` that lists them. They need `ffmpeg`; without it the frames are kept.
+
+`ftap` is played at a junction (the ego turns left across an oncoming car); it stops with a message on maps with none. The runs use a
+simulator's own map names (a Mac package may ship only `Town01_Opt` and `Town10HD_Opt`).
+
+Entries with no ▶ cannot be shown as a driving scenario, and say why when selected: crash and impactor tests
+(frontal, side, rollover, occupant, child, pedestrian headform), rear-visibility measurements, tyre-pressure checks,
+whiplash and driver monitoring. A few tests are played with a scripted input instead of the L5 driver: the stability
+test (FMVSS 126, also Bharat NCAP's ESC test) steers a 0.7 Hz sine with dwell at 80 km/h and checks the yaw rate dies
+away; the brake test (FMVSS 135) stops from 100 km/h; pedal misapplication (JNCAP) floors the accelerator from 1 m
+from an obstacle, which a car without that function fails by design; and the headlight entry (IIHS) is a visual night
+drive with the low beams on. The full mapping is in `src/testplans/adas_scenarios.cpp`, a test keeps every catalogue
+entry classified, and `docs/usage/ADAS_STANDARDS.md` lists every run with its values and source.
+
+Scenario ids: `ccr-stationary`, `ccr-moving`, `ccr-braking`, `ccr-braking-close`, `ftap`, `ped-far`, `ped-near`,
+`ped-child-obstructed`, `ped-longitudinal`, `cyc-far`, `cyc-near`, `cyc-longitudinal`, `ptw-stationary`,
+`ptw-moving`, `lane-keep`, `speed-limit`, `cut-in`, `cut-out`, `blind-spot`, `esc-sine-dwell`, `brake-stop-100`,
+`pedal-misapplication`, `night-drive`.
+
+The same demos run from the command line:
+
+```bash
+carla-studio adas-demo --list [--region <id>]    # entries, their scenarios, and why some have none
+carla-studio adas-demo --run <scenario-id> [--manual] [--host <ip>] [--port <n>] \
+                       [--map <town>] [--vehicle <blueprint>] [--json <file>] [--record [dir]]
+carla-studio adas-demo --variants                # every standard's runs, tab separated (id, folder, name, ...)
+carla-studio adas-demo --run-variant <id> [--manual] [--record [dir]] [--map <town>]
+carla-studio adas-demo --index [dir]             # rewrite the index of recorded videos
+```
+
+`--manual` leaves the driving to you. `--map Town04` helps when the loaded map has no long straight road.
+The exit code is 0 for a pass, 3 for a fail, 1 if the run could not start.
+
 ---
 
 ### 🛡 Testing tab *(roadmap)*
@@ -263,6 +322,7 @@ Run regulator-defined safety protocols and generate scored reports.
 |---|---|
 | **Euro NCAP** | AEB CCR, AEB FTAP, AEB VRU, LSS (LKA / LDW / ELK), SAS, DSM |
 | **NHTSA** | FMVSS-126, FMVSS-127, FMVSS-208, FMVSS-214, NCAP Frontal / Side / Rollover, AEB Pedestrian (NCAP 2024+) |
+| **IIHS, C-NCAP, JNCAP, ANCAP, KNCAP, Bharat NCAP, ASEAN NCAP, Latin NCAP, UNECE** | One tab each on the same page; protocol names with the regulator's source link |
 
 Studio loads the matching scenario, configures actors per the protocol,
 runs, scores, and emits a PDF / JSON report.
