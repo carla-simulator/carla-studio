@@ -6,7 +6,7 @@ Versioning follows [Semantic Versioning](https://semver.org/):
 - **PATCH (0.0.Z)** - backward-compatible bug fixes or small tweaks.
 
 The single source of truth for the live version is the
-`CARLA_STUDIO_VERSION` value in `Apps/CarlaStudio/CMakeLists.txt`.
+`CARLA_STUDIO_VERSION` value in `src/CMakeLists.txt`.
 The GUI reads it via the `CARLA_STUDIO_VERSION_STRING` compile-time macro
 and renders it in the top-right corner of the menu bar; hovering over that
 label shows this changelog.
@@ -106,6 +106,23 @@ Workflow-numbered groups:
 - Cross-platform CMake (Qt 5 fallback when Qt 6 absent).
 - Per-platform icons: Linux hicolor, macOS `.icns`, Windows `.ico`.
 - `.desktop` entry + install rules on Linux; `MACOSX_BUNDLE` on macOS.
+
+---
+
+## v1.4.0
+
+Vehicle import build support: full-stack build path, a hardened mesh pipeline and Blender calibration. Backward compatible, so a minor release.
+
+### Vehicle import and build
+- Full-stack build path: `CARLA_DIR` and `UNREAL_DIR` go through CMake to a build that includes the
+  Unreal Editor dependency next to the standalone Studio binary; both resolve to absolute paths.
+- Robust OBJ loader (degenerate faces, negative indices, missing UV / normals), smooth normals from
+  Blender exports preserved through the import pipeline, and per-asset mesh diagnostics (vertex and
+  face counts, malformed faces, AABB).
+- `blender_calibration`: drives a Blender subprocess to apply wheel positions, suspension geometry and
+  axle offsets exported from Studio back into the source `.blend`.
+- C++17 / C++20 clean-ups across the vehicle import module; the test runner strips
+  `--update-documentation` before QTest sees it.
 
 ---
 
