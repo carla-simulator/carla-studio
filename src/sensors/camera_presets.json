@@ -1,0 +1,758 @@
+{
+ "schema": 1,
+ "retrieved": "2026-11-25",
+ "presets": [
+  {
+   "id": "gmsl2-8mp-rgb-140db-lfm-rs",
+   "display_name": "8 MP GMSL2 HDR RGB (LFM)",
+   "sensor_maker": "OmniVision",
+   "sensor_part": "OX08B40",
+   "optical_format": "1/1.73\"",
+   "active_px": [
+    3840,
+    2160
+   ],
+   "pixel_um": 2.1,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 140,
+   "lfm": true,
+   "fps_modes": [
+    {
+     "w": 3840,
+     "h": 2160,
+     "fps": 30
+    },
+    {
+     "w": 1920,
+     "h": 1080,
+     "fps": 30
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "narrow",
+     "hfov": 68.23,
+     "vfov": 38.83,
+     "dfov": 80.22
+    },
+    {
+     "label": "wide",
+     "hfov": 120.12,
+     "vfov": 67.04,
+     "dfov": 137.36
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/gmsl-cameras/8mp-ox08b40-ip67-gmsl2-140db-hdr-camera.asp",
+   "notes": "Output UYVY. Page also says 'refer datasheet' for full fps list."
+  },
+  {
+   "id": "gmsl2-3mp-rgb-hdr-surround-rs",
+   "display_name": "3 MP GMSL2 HDR RGB Wide-FOV",
+   "sensor_maker": "OmniVision",
+   "sensor_part": "OX03J10",
+   "optical_format": "1/2.4\"",
+   "active_px": [
+    1920,
+    1536
+   ],
+   "pixel_um": 3.0,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": null,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 1920,
+     "h": 1536,
+     "fps": 30
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "lens 1 (default)",
+     "hfov": 196.7,
+     "vfov": 155.1,
+     "dfov": null
+    },
+    {
+     "label": "lens 2",
+     "hfov": 121,
+     "vfov": 96.7,
+     "dfov": 164.5
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/gmsl-cameras/3mp-ox03j10-140db-hdr-surround-view-gmsl2-camera.asp",
+   "notes": "DR page says 140 dB and 120 dB; LFM not stated; lens1 DFOV given as >=200."
+  },
+  {
+   "id": "gmsl2-3mp-rgb-120db-lfm-rs",
+   "display_name": "3 MP GMSL2 HDR RGB (LFM)",
+   "sensor_maker": "Sony",
+   "sensor_part": "ISX031",
+   "optical_format": "1/2.42\"",
+   "active_px": [
+    1937,
+    1553
+   ],
+   "pixel_um": 3.0,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 120,
+   "lfm": true,
+   "fps_modes": [
+    {
+     "w": 1920,
+     "h": 1536,
+     "fps": 60
+    },
+    {
+     "w": 1920,
+     "h": 1536,
+     "fps": 30
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "narrow (default)",
+     "hfov": 54.04,
+     "vfov": 42.86,
+     "dfov": 70.17
+    },
+    {
+     "label": "wide",
+     "hfov": 128.7,
+     "vfov": 98.7,
+     "dfov": 170.1
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/sony-isx031-ip69k-gmsl2-hdr-camera.asp",
+   "notes": "Active area 1937x1553 per page; stream modes listed as 1920x1536."
+  },
+  {
+   "id": "gmsl2-3mp-rgb-140db-lfm-rs",
+   "display_name": "3 MP GMSL2 HDR RGB (LFM)",
+   "sensor_maker": "onsemi",
+   "sensor_part": "AR0341AT",
+   "optical_format": "1/3.6\"",
+   "active_px": [
+    1920,
+    1536
+   ],
+   "pixel_um": 2.1,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": null,
+   "lfm": true,
+   "fps_modes": [
+    {
+     "w": 1920,
+     "h": 1536,
+     "fps": 30
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 64.62,
+     "vfov": 51.28,
+     "dfov": 83.5
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/automotive-cameras/3mp-ar0341at-ip69k-gmsl2-140db-hdr-camera.asp",
+   "notes": "Spec says 150 dB; overview says 140 dB HDR, 150 dB via raw output."
+  },
+  {
+   "id": "gmsl2-1mp-rgb-120db-rs",
+   "display_name": "1.3 MP GMSL2 HDR RGB",
+   "sensor_maker": "OmniVision",
+   "sensor_part": "OX01G10",
+   "optical_format": "1/3.55\"",
+   "active_px": [
+    1340,
+    1020
+   ],
+   "pixel_um": 3.0,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 120,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 1280,
+     "h": 1020,
+     "fps": 30
+    },
+    {
+     "w": 1280,
+     "h": 960,
+     "fps": 30
+    },
+    {
+     "w": 1280,
+     "h": 720,
+     "fps": 30
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [],
+   "source_url": "https://www.e-consystems.com/gmsl-cameras/1mp-ox01g10-120db-hdr-ip69k-gmsl2-camera.asp",
+   "notes": "FOV TBD on page; 1280x1020 mode as listed on page."
+  },
+  {
+   "id": "gmsl2-8mp-rgb-100db-rs",
+   "display_name": "8 MP GMSL2 HDR RGB",
+   "sensor_maker": "onsemi",
+   "sensor_part": "AR0821",
+   "optical_format": "1/1.7\"",
+   "active_px": [
+    3848,
+    2168
+   ],
+   "pixel_um": 2.1,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 100,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 3840,
+     "h": 2160,
+     "fps": 16
+    },
+    {
+     "w": 1920,
+     "h": 1080,
+     "fps": 60
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 104.8,
+     "vfov": 58.7,
+     "dfov": 120
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/ar0821-4k-hdr-gmsl2-camera-module.asp",
+   "notes": "fps mode dims inferred from '8MP' and 'Full HD' labels; output UYVY."
+  },
+  {
+   "id": "gmsl2-5mp-rgbir-gs",
+   "display_name": "5 MP GMSL2 RGB-IR Global Shutter",
+   "sensor_maker": "OmniVision",
+   "sensor_part": "OX05B1S",
+   "optical_format": "1/2.5\"",
+   "active_px": [
+    2592,
+    1944
+   ],
+   "pixel_um": 2.2,
+   "shutter": "global",
+   "chroma": "rgb-ir",
+   "hdr_db": null,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 2592,
+     "h": 1946,
+     "fps": 25
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 114.76,
+     "vfov": 85.92,
+     "dfov": 148.32
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/gmsl-cameras/5mp-ox05b1s-rgb-ir-global-shutter-gmsl2-camera.asp",
+   "notes": "DR 71 dB spec vs 120 dB HDR in titles; 1946 vs 1944 rows; 25 fps each RGB and IR; part from URL."
+  },
+  {
+   "id": "gmsl2-5mp-rgb-gs",
+   "display_name": "5 MP GMSL2 RGB Global Shutter",
+   "sensor_maker": "Sony",
+   "sensor_part": "IMX568",
+   "optical_format": "1/1.8\"",
+   "active_px": [
+    2472,
+    2064
+   ],
+   "pixel_um": 2.74,
+   "shutter": "global",
+   "chroma": "rgb",
+   "hdr_db": null,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 2472,
+     "h": 2064,
+     "fps": 90
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [],
+   "source_url": "https://www.e-consystems.com/camera-modules/5mp-sony-imx568-global-shutter-gmsl2-ip67-camera-module.asp",
+   "notes": "FOV TBD on page; output RAW 10/12-bit."
+  },
+  {
+   "id": "gmsl2-2mp-mono-gs",
+   "display_name": "2 MP GMSL2 Mono Global Shutter",
+   "sensor_maker": "OmniVision",
+   "sensor_part": "OV2311",
+   "optical_format": "1/2.9\"",
+   "active_px": [
+    1600,
+    1300
+   ],
+   "pixel_um": 3.0,
+   "shutter": "global",
+   "chroma": "mono",
+   "hdr_db": 68,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 1600,
+     "h": 1300,
+     "fps": 60
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": 10,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 93,
+     "vfov": 74,
+     "dfov": 131
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/gmsl-cameras/2mp-ov2311-monochrome-global-shutter-gmsl2-camera.asp",
+   "notes": "Output Y10; 68 dB is sensor dynamic range."
+  },
+  {
+   "id": "gmsl2-fhd-rgb-gs",
+   "display_name": "FHD GMSL2 RGB Global Shutter",
+   "sensor_maker": "onsemi",
+   "sensor_part": "AR0234CS",
+   "optical_format": "1/2.6\"",
+   "active_px": [
+    1920,
+    1200
+   ],
+   "pixel_um": 3.0,
+   "shutter": "global",
+   "chroma": "rgb",
+   "hdr_db": 71.4,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 1280,
+     "h": 720,
+     "fps": 120
+    },
+    {
+     "w": 1920,
+     "h": 1080,
+     "fps": 65
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 111.1,
+     "vfov": 68.3,
+     "dfov": 132.8
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/gmsl2-ar0234-global-shutter-camera.asp",
+   "notes": "71.4 dB is sensor dynamic range; fps mode dims inferred from HD/FullHD."
+  },
+  {
+   "id": "gmsl2-2mp-rgbir-gs",
+   "display_name": "2 MP GMSL2 RGB-IR Global Shutter",
+   "sensor_maker": "OmniVision",
+   "sensor_part": "OV2312",
+   "optical_format": "1/2.9\"",
+   "active_px": [
+    1600,
+    1300
+   ],
+   "pixel_um": 3.0,
+   "shutter": "global",
+   "chroma": "rgb-ir",
+   "hdr_db": 68,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 1600,
+     "h": 1300,
+     "fps": 36
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 80.86,
+     "vfov": 50.72,
+     "dfov": 87.89
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/fhd-ov2312-global-shutter-rgb-ir-gmsl2.asp",
+   "notes": "68 dB is sensor dynamic range; fps mode dims inferred from '2MP'."
+  },
+  {
+   "id": "gmsl2-8mp-rgb-lowlight-rs",
+   "display_name": "8 MP GMSL2 Low-Light RGB",
+   "sensor_maker": "Sony",
+   "sensor_part": "IMX715",
+   "optical_format": "1/2.8\"",
+   "active_px": [
+    3848,
+    2168
+   ],
+   "pixel_um": 1.45,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": null,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 3840,
+     "h": 2160,
+     "fps": 30
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 113,
+     "vfov": 61,
+     "dfov": 131
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/sony-starvis-imx715-low-light-gmsl2-camera-module.asp",
+   "notes": "Array size 3840x2160 vs active 3848x2168; output RAW 10/12-bit."
+  },
+  {
+   "id": "gmsl2-13mp-rgb-rs",
+   "display_name": "13 MP GMSL2 RGB",
+   "sensor_maker": "onsemi",
+   "sensor_part": "AR1335",
+   "optical_format": "1/3.2\"",
+   "active_px": [
+    4208,
+    3120
+   ],
+   "pixel_um": 1.1,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 69,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 4208,
+     "h": 3120,
+     "fps": 10
+    },
+    {
+     "w": 1280,
+     "h": 720,
+     "fps": 72
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 86,
+     "vfov": 64,
+     "dfov": 110
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/ar1335-13mp-gmsl2-camera-module.asp",
+   "notes": "69 dB is sensor dynamic range; 13MP mode dims inferred; custom ROI up to 816 fps."
+  },
+  {
+   "id": "gmsl2-20mp-rgb-rs",
+   "display_name": "20 MP GMSL2 RGB",
+   "sensor_maker": "onsemi",
+   "sensor_part": "AR2020",
+   "optical_format": "1/1.8\"",
+   "active_px": [
+    5120,
+    3840
+   ],
+   "pixel_um": 1.4,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": null,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 5120,
+     "h": 3840,
+     "fps": 24
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 90.28,
+     "vfov": 65.98,
+     "dfov": 118.81
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/20mp-onsemi-ar2020-gmsl2-camera-module.asp",
+   "notes": "Shutter: rolling with global reset mode; output RAW Bayer."
+  },
+  {
+   "id": "gmsl2-2mp-rgb-lowlight-rs",
+   "display_name": "2 MP GMSL2 Low-Light RGB",
+   "sensor_maker": "Sony",
+   "sensor_part": "IMX462",
+   "optical_format": "1/2.8\"",
+   "active_px": [
+    1945,
+    1097
+   ],
+   "pixel_um": 2.9,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 71.4,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 1920,
+     "h": 1080,
+     "fps": 60
+    },
+    {
+     "w": 1280,
+     "h": 720,
+     "fps": 60
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": 12,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 113,
+     "vfov": 61,
+     "dfov": 132
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/sony-starvis-imx462-low-light-gmsl2-camera-module.asp",
+   "notes": "71.4 dB is sensor dynamic range; fps mode dims inferred from FHD/HD."
+  },
+  {
+   "id": "usb3-3mp-rgb-120db-rs",
+   "display_name": "3 MP USB3 HDR RGB",
+   "sensor_maker": "Sony",
+   "sensor_part": "ISX031",
+   "optical_format": "1/2.42\"",
+   "active_px": [
+    1937,
+    1553
+   ],
+   "pixel_um": 3.0,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 120,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 1920,
+     "h": 1080,
+     "fps": 30
+    },
+    {
+     "w": 1920,
+     "h": 1536,
+     "fps": 30
+    }
+   ],
+   "interface": "USB 3.2 Gen 1 (UVC)",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "wide (default)",
+     "hfov": 128.7,
+     "vfov": 98.7,
+     "dfov": 170.1
+    },
+    {
+     "label": "narrow",
+     "hfov": 54.04,
+     "vfov": 42.86,
+     "dfov": 70.17
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/usb-cameras/sony-isx031-120db-hdr-camera.asp",
+   "notes": "Active area 1937x1553 per page; fps mode dims inferred from FHD/3MP."
+  },
+  {
+   "id": "usb3-8mp-rgb-100db-rs",
+   "display_name": "8 MP USB3 HDR RGB",
+   "sensor_maker": "onsemi",
+   "sensor_part": "AR0821",
+   "optical_format": "1/1.7\"",
+   "active_px": [
+    3848,
+    2168
+   ],
+   "pixel_um": 2.1,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 100,
+   "lfm": null,
+   "fps_modes": [
+    {
+     "w": 3840,
+     "h": 2160,
+     "fps": 30
+    },
+    {
+     "w": 1920,
+     "h": 1080,
+     "fps": 60
+    }
+   ],
+   "interface": "USB 3.1 Gen 1 (UVC)",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 104.8,
+     "vfov": 58.7,
+     "dfov": 120
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/usb-cameras/ar0821-8mp-4k-hdr-camera.asp",
+   "notes": "4K@30 HDR or linear; FHD@60 linear only; fps mode dims inferred."
+  },
+  {
+   "id": "multi-3mp-gs-hdr120",
+   "display_name": "3.2 MP Global Shutter HDR",
+   "sensor_maker": "Sony",
+   "sensor_part": "IMX900",
+   "optical_format": "1/3.1\"",
+   "active_px": [
+    2064,
+    1552
+   ],
+   "pixel_um": 2.25,
+   "shutter": "global",
+   "chroma": null,
+   "hdr_db": 120,
+   "lfm": null,
+   "fps_modes": [],
+   "interface": "MIPI CSI-2 / GMSL2 / USB 3.0 / 10G HSB",
+   "output_bits": null,
+   "lens_options": [],
+   "source_url": "https://www.e-consystems.com/camera-modules/3mp-sony-pregius-imx900-global-shutter-camera-module.asp",
+   "notes": "fps stated as 117 (3MP) and 79 (5MP); color and mono variants; DR is Quad HDR."
+  },
+  {
+   "id": "gmsl2-2mp-rgb-120db-lfm-rs",
+   "display_name": "FHD GMSL2 HDR RGB (LFM)",
+   "sensor_maker": "onsemi",
+   "sensor_part": "AR0233AT",
+   "optical_format": "1/2.5\"",
+   "active_px": [
+    2048,
+    1280
+   ],
+   "pixel_um": 3.0,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 120,
+   "lfm": true,
+   "fps_modes": [
+    {
+     "w": 1920,
+     "h": 1080,
+     "fps": 30
+    },
+    {
+     "w": 640,
+     "h": 480,
+     "fps": 60
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": null,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 98.22,
+     "vfov": 50.34,
+     "dfov": 113.83
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/camera-modules/ip67-ar0233-gmsl2-hdr-camera.asp",
+   "notes": "fps mode dims inferred from FHD/VGA labels."
+  },
+  {
+   "id": "gmsl2-8mp-rgb-150db-lfm-rs",
+   "display_name": "8 MP GMSL2 HDR RGB (LFM)",
+   "sensor_maker": "onsemi",
+   "sensor_part": "AR0823AT",
+   "optical_format": "1/1.8\"",
+   "active_px": [
+    3840,
+    2160
+   ],
+   "pixel_um": 2.1,
+   "shutter": "rolling",
+   "chroma": "rgb",
+   "hdr_db": 150,
+   "lfm": true,
+   "fps_modes": [
+    {
+     "w": 3840,
+     "h": 2160,
+     "fps": 30
+    }
+   ],
+   "interface": "GMSL2",
+   "output_bits": 12,
+   "lens_options": [
+    {
+     "label": "standard",
+     "hfov": 121.2,
+     "vfov": 67.2,
+     "dfov": 140.1
+    }
+   ],
+   "source_url": "https://www.e-consystems.com/automotive-cameras/4k-ar0823at-ip69k-gmsl2-150db-hdr-camera.asp",
+   "notes": "fps mode dims inferred from '8MP'."
+  }
+ ]
+}

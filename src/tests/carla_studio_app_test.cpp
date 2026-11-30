@@ -14,15 +14,29 @@
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QGuiApplication>
+#include <QProgressBar>
 #include <QSet>
 #include <QVector>
 #include <QVector3D>
 #include <cmath>
+#include <cstring>
 
+#include "sensors/camera_presets.h"
+
+#include "input/gamepad.h"
+#include "input/gamepad_evdev.h"
 #include "traffic/player_slots.h"
 #include "vehicle/mount/sensor_mount_key.h"
 #include "core/studio_app_context.h"
 #include "utils/resource_fit.h"
+#include "setup/prereq_probe.h"
+#include "sensors/bandwidth_shares.h"
+#include <QFileInfo>
+#include <QStandardPaths>
+#include "setup/carla_branches.h"
+#include "setup/patch_apply.h"
+#include "utils/carla_app_bundle.h"
 #include "vehicle/import/bp_autopicker.h"
 #include "vehicle/import/mesh_aabb.h"
 #include "vehicle/import/mesh_analysis.h"
@@ -33,6 +47,67 @@
 #include "vehicle/import/name_sanitizer.h"
 #include "vehicle/import/obj_sanitizer.h"
 #include "vehicle/import/vehicle_spec.h"
+#include "setup/build_progress.h"
+#include "setup/setup_wizard_dialog.h"
+#include "utils/system_stats.h"
+
+namespace {
+
+using namespace carla_studio::input;
+
+bool nearTo(double a, double b, double tol = 0.01) { return std::abs(a - b) <= tol; }
+
+EvdevCaps makeCaps(std::initializer_list<int> keys, std::initializer_list<int> axes, AxisRange stickRange,
+                   AxisRange triggerRange, std::initializer_list<int> triggerAxes = {2, 5}) {
+  EvdevCaps caps;
+  for (int k : keys) caps.keys.set(static_cast<size_t>(k));
+  for (int a : axes) {
+    caps.abs.set(static_cast<size_t>(a));
+    caps.range[static_cast<size_t>(a)] = stickRange;
+  }
+  for (int a : triggerAxes) {
+    if (caps.abs.test(static_cast<size_t>(a))) caps.range[static_cast<size_t>(a)] = triggerRange;
+  }
+  for (int hat : {0x10, 0x11}) {
+    if (caps.abs.test(static_cast<size_t>(hat))) caps.range[static_cast<size_t>(hat)] = {-1, 1};
+  }
+  return caps;
+}
+
+const std::initializer_list<int> kPadKeys = {0x130, 0x131, 0x133, 0x134, 0x136, 0x137, 0x13a,
+                                              0x13b, 0x13c, 0x13d, 0x13e};
+
+RawEvdevEvent ev(int type, int code, int value) {
+  RawEvdevEvent e;
+  e.type = static_cast<std::uint16_t>(type);
+  e.code = static_cast<std::uint16_t>(code);
+  e.value = value;
+  return e;
+}
+
+RawEvdevEvent syn() { return ev(0, 0, 0); }
+
+int feedAll(EvdevDecoder &d, std::initializer_list<RawEvdevEvent> events) {
+  int commits = 0;
+  for (const RawEvdevEvent &e : events) {
+    if (d.feed(e)) ++commits;
+  }
+  return commits;
+}
+
+EvdevDecoder makeDecoder(std::uint16_t vid, std::uint16_t pid, const EvdevCaps &caps,
+                         const QVector<ProfileOverride> &overrides = {}) {
+  return EvdevDecoder(resolveProfile(vid, pid, caps, overrides), caps.range);
+}
+
+class FakeBackend final : public GamepadBackend {
+public:
+  QString name() const override { return QStringLiteral("fake"); }
+  std::vector<GamepadSample> poll() override { return samples; }
+  std::vector<GamepadSample> samples;
+};
+
+}  // namespace
 
 class CarlaStudioAppTest : public QObject {
   Q_OBJECT
@@ -94,8 +169,9 @@ private slots:
     const QString source = readSource();
     QVERIFY2(!source.isEmpty(), "Unable to read app carla_studio.cpp");
 
-    QVERIFY2(source.contains("rx->setRange(0.0, 359.0)"), "rx range is not 0..359");
-    QVERIFY2(source.contains("ry->setRange(0.0, 359.0)"), "ry range is not 0..359");
+    // The three rotation spin boxes of the sensor assembly dialog (rxSpin / rySpin / rz).
+    QVERIFY2(source.contains("rxSpin->setRange(0.0, 359.0)"), "rx range is not 0..359");
+    QVERIFY2(source.contains("rySpin->setRange(0.0, 359.0)"), "ry range is not 0..359");
     QVERIFY2(source.contains("rz->setRange(0.0, 359.0)"), "rz range is not 0..359");
   }
 
@@ -147,6 +223,210 @@ private slots:
     std::int64_t free = 0;
     carla_studio::utils::detail::detect_ram(&total, &free);
     QVERIFY2(total > 0, qPrintable(QString("ram total bytes=%1").arg(total)));
+  }
+
+  // --- CARLA_ROOT may be the macOS .app itself -----------------------------------------------
+  void mac_app_bundle_resolves_executable() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    auto touchExe = [](const QString &path) {
+      QDir().mkpath(QFileInfo(path).absolutePath());
+      QFile f(path);
+      QVERIFY(f.open(QIODevice::WriteOnly));
+      f.write("#!/bin/sh\n");
+      f.close();
+      f.setPermissions(QFile::permissions(path) | QFile::ExeUser);
+    };
+    // Executable named like the bundle.
+    const QString named = tmp.path() + "/CarlaUnreal-Mac-Shipping.app";
+    touchExe(named + "/Contents/MacOS/CarlaUnreal-Mac-Shipping");
+    QCOMPARE(studio::utils::macAppExecutable(named), named + "/Contents/MacOS/CarlaUnreal-Mac-Shipping");
+    QCOMPARE(studio::utils::macAppExecutable(named + "/"), named + "/Contents/MacOS/CarlaUnreal-Mac-Shipping");
+    // A different name, but the only executable.
+    const QString single = tmp.path() + "/Renamed.app";
+    touchExe(single + "/Contents/MacOS/Game");
+    QCOMPARE(studio::utils::macAppExecutable(single), single + "/Contents/MacOS/Game");
+    // Several executables: the Carla* one wins; none of them Carla*: ambiguous, so nothing.
+    const QString many = tmp.path() + "/Many.app";
+    touchExe(many + "/Contents/MacOS/helper");
+    touchExe(many + "/Contents/MacOS/CarlaUnreal");
+    QCOMPARE(studio::utils::macAppExecutable(many), many + "/Contents/MacOS/CarlaUnreal");
+    const QString ambiguous = tmp.path() + "/Ambiguous.app";
+    touchExe(ambiguous + "/Contents/MacOS/a");
+    touchExe(ambiguous + "/Contents/MacOS/b");
+    QVERIFY(studio::utils::macAppExecutable(ambiguous).isEmpty());
+  }
+
+  void mac_app_bundle_rejects_non_bundles() {
+    QTemporaryDir tmp;
+    QVERIFY(tmp.isValid());
+    QVERIFY(studio::utils::macAppExecutable(QString()).isEmpty());
+    QVERIFY(studio::utils::macAppExecutable(tmp.path()).isEmpty());                    // plain folder
+    QVERIFY(studio::utils::macAppExecutable(tmp.path() + "/Missing.app").isEmpty());   // not there
+    QVERIFY(QDir().mkpath(tmp.path() + "/Empty.app/Contents/MacOS"));
+    QVERIFY(studio::utils::macAppExecutable(tmp.path() + "/Empty.app").isEmpty());     // no executable
+  }
+
+  // --- applying Studio's macOS port patches (setup/patch_apply.h) ------------------------------
+  static QString readAll(const QString &path) {
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? QString::fromUtf8(f.readAll()) : QString();
+  }
+  static bool writeAll(const QString &path, const QString &text) {
+    QDir().mkpath(QFileInfo(path).absolutePath());
+    QFile f(path);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+    f.write(text.toUtf8());
+    return true;
+  }
+  static QString samplePatch() {
+    return QStringLiteral(
+        "--- a/src/a.txt\n+++ b/src/a.txt\n@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"
+        "--- /dev/null\n+++ b/src/new.txt\n@@ -0,0 +1,2 @@\n+created\n+by patch\n");
+  }
+
+  void patch_apply_is_idempotent_and_exact() {
+    if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+    using namespace studio::setup;
+    QTemporaryDir tree;
+    QTemporaryDir other;
+    QVERIFY(tree.isValid() && other.isValid());
+    QVERIFY(writeAll(tree.path() + "/src/a.txt", "one\ntwo\nthree\n"));
+    const QString patchFile = other.path() + "/sample.patch";
+    QVERIFY(writeAll(patchFile, samplePatch()));
+    QString why;
+
+    QCOMPARE(static_cast<int>(applyPatchFile(patchFile, tree.path(), &why)), static_cast<int>(PatchResult::Applied));
+    QCOMPARE(readAll(tree.path() + "/src/a.txt"), QStringLiteral("one\nTWO\nthree\n"));
+    QCOMPARE(readAll(tree.path() + "/src/new.txt"), QStringLiteral("created\nby patch\n"));   // a new file too
+
+    // Second time: recognised as already there, nothing touched.
+    QCOMPARE(static_cast<int>(applyPatchFile(patchFile, tree.path(), &why)), static_cast<int>(PatchResult::AlreadyApplied));
+    QCOMPARE(readAll(tree.path() + "/src/a.txt"), QStringLiteral("one\nTWO\nthree\n"));
+  }
+
+  void patch_apply_refuses_a_tree_it_does_not_fit() {
+    if (QStandardPaths::findExecutable("git").isEmpty()) QSKIP("git not installed");
+    using namespace studio::setup;
+    QTemporaryDir tree;
+    QTemporaryDir other;
+    QVERIFY(tree.isValid() && other.isValid());
+    const QString original = QStringLiteral("completely\ndifferent\ncontent\n");
+    QVERIFY(writeAll(tree.path() + "/src/a.txt", original));
+    const QString patchFile = other.path() + "/sample.patch";
+    QVERIFY(writeAll(patchFile, samplePatch()));
+    QString why;
+    QCOMPARE(static_cast<int>(applyPatchFile(patchFile, tree.path(), &why)), static_cast<int>(PatchResult::DoesNotApply));
+    QVERIFY(!why.isEmpty());
+    QCOMPARE(readAll(tree.path() + "/src/a.txt"), original);                 // left exactly as it was
+    QVERIFY(!QFileInfo(tree.path() + "/src/new.txt").exists());              // and no half-applied file
+    // Missing inputs are errors, not crashes.
+    QCOMPARE(static_cast<int>(applyPatchFile(other.path() + "/nope.patch", tree.path())), static_cast<int>(PatchResult::Error));
+    QCOMPARE(static_cast<int>(applyPatchFile(patchFile, tree.path() + "/nope")), static_cast<int>(PatchResult::Error));
+  }
+
+  // --- "Build from source" branches per platform ---------------------------------------------
+  void carla_branch_policy_per_platform() {
+    using namespace studio::setup;
+    const QStringList list = supportedCarlaBranches();
+    QVERIFY(!list.isEmpty());
+    QCOMPARE(defaultCarlaBranch(), list.first());
+#if defined(Q_OS_MACOS)
+    QCOMPARE(list, QStringList{QStringLiteral("1.0")});   // exactly one branch on a Mac
+    QVERIFY(carlaBranchAllowed("1.0"));           // Studio embeds the macOS port for it (src/patches/macos)
+    QVERIFY(!carlaBranchAllowed("ue5-dev-mac"));
+    QVERIFY(!carlaBranchAllowed("ue5-dev"));
+    QVERIFY(!carlaBranchAllowed("master"));
+    QVERIFY(!carlaBranchEditable());
+#else
+    QVERIFY(list.contains("1.0"));
+    QVERIFY(list.contains("ue5-dev"));            // what the organisation's CI builds
+    QVERIFY(!list.contains("ue5-dev-mac"));
+    QVERIFY(!list.contains("master"));            // UE4 lines are not offered
+    QVERIFY(carlaBranchAllowed("ue5-dev"));
+    QVERIFY(carlaBranchAllowed("some-future-5.9-branch"));   // typed branches are accepted
+    QVERIFY(!carlaBranchAllowed("  "));
+    QVERIFY(carlaBranchEditable());
+#endif
+  }
+
+  void bandwidth_severity_thresholds() {
+    using namespace studio::sensors;
+    auto sev = [](double p) { return static_cast<int>(severityForPercent(p)); };
+    const int normal = static_cast<int>(BandwidthSeverity::Normal);
+    const int warn   = static_cast<int>(BandwidthSeverity::Warning);
+    const int crit   = static_cast<int>(BandwidthSeverity::Critical);
+    QCOMPARE(sev(0.0), normal);
+    QCOMPARE(sev(69.99), normal);   // below 70 %: normal text
+    QCOMPARE(sev(70.0), warn);      // 70..90 %: yellow
+    QCOMPARE(sev(89.99), warn);
+    QCOMPARE(sev(90.0), warn);
+    QCOMPARE(sev(90.01), crit);     // above 90 %: red and flashing
+    QCOMPARE(sev(250.0), crit);
+  }
+
+  void bandwidth_shares_percentages_and_order() {
+    using namespace studio::sensors;
+    QList<BandwidthEntry> in = {
+      {"Camera Rear", 300.0, true}, {"Camera Front", 600.0, true},
+      {"Lidar", 100.0, true}, {"Camera Left", 500.0, false}};   // disabled: no bandwidth counted
+    const auto shares = computeBandwidthShares(in, 1000.0);
+    QCOMPARE(shares.size(), qsizetype(4));
+    QCOMPARE(shares[0].name, QStringLiteral("Camera Front"));
+    QCOMPARE(shares[1].name, QStringLiteral("Camera Rear"));
+    QCOMPARE(shares[2].name, QStringLiteral("Lidar"));
+    QCOMPARE(shares[3].name, QStringLiteral("Camera Left"));   // inactive rows last
+    QVERIFY(!shares[3].active);
+    QCOMPARE(shares[3].mbps, 0.0);
+    QCOMPARE(shares[0].percentOfCapacity, 60.0);
+    QCOMPARE(shares[1].percentOfCapacity, 30.0);
+    QCOMPARE(shares[0].percentOfTotal, 60.0);   // 600 of the 1000 Mbps the active previews take
+    QCOMPARE(shares[2].percentOfTotal, 10.0);
+    double sum = 0.0;
+    for (const auto &sh : shares) sum += sh.percentOfTotal;
+    QVERIFY(qAbs(sum - 100.0) < 1e-9);
+    QCOMPARE(totalActiveMbps(in), 1000.0);
+  }
+
+  void bandwidth_shares_edge_cases() {
+    using namespace studio::sensors;
+    QVERIFY(computeBandwidthShares({}, 1000.0).isEmpty());
+    const auto zeroCap = computeBandwidthShares({{"A", 50.0, true}}, 0.0);
+    QCOMPARE(zeroCap[0].percentOfCapacity, 0.0);      // no capacity: never divides by zero
+    QCOMPARE(zeroCap[0].percentOfTotal, 100.0);       // a lone sensor is all of the total
+    const auto over = computeBandwidthShares({{"A", 1500.0, true}}, 1000.0);
+    QCOMPARE(over[0].percentOfCapacity, 150.0);       // can exceed the capacity
+    QCOMPARE(QStringLiteral("%1").arg(formatMbps(662.64)), QStringLiteral("662.6 Mbps"));
+    QCOMPARE(formatMbps(1240.0), QStringLiteral("1.24 Gbps"));
+  }
+
+  void unreal_version_support_is_5_5_and_up_without_upper_bound() {
+    using carla_studio::setup_wizard::UnrealVersion;
+    using carla_studio::setup_wizard::unreal_version_supported;
+    const auto v = [](int ma, int mi) { UnrealVersion u; u.major = ma; u.minor = mi; return u; };
+    QVERIFY(!unreal_version_supported(v(4, 27)));
+    QVERIFY(!unreal_version_supported(v(5, 4)));
+    QVERIFY(unreal_version_supported(v(5, 5)));
+    QVERIFY(unreal_version_supported(v(5, 8)));
+    QVERIFY(unreal_version_supported(v(5, 9)));
+    QVERIFY(unreal_version_supported(v(5, 12)));
+    QVERIFY(unreal_version_supported(v(6, 0)));
+  }
+
+  void unreal_version_read_from_build_version_file() {
+    using namespace carla_studio::setup_wizard;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    QVERIFY(QDir().mkpath(dir.path() + "/Engine/Build"));
+    QFile f(dir.path() + "/Engine/Build/Build.version");
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    f.write(R"({"MajorVersion":5,"MinorVersion":9,"PatchVersion":1,"BranchName":"++UE5+Release-5.9"})");
+    f.close();
+    const UnrealVersion v = read_unreal_version(dir.path());
+    QVERIFY(v.valid());
+    QCOMPARE(v.text(), QStringLiteral("5.9.1"));
+    QVERIFY(unreal_version_supported(v));
+    QVERIFY(!read_unreal_version(dir.path() + "/missing").valid());
   }
 
   void studio_app_context_workspace_round_trip() {
@@ -383,7 +663,7 @@ private slots:
       auto wheel = [&](float cx, float cy, float cz, float r, float halfW, int base) {
         QVector<QVector3D> verts;
         for (int i = 0; i < 8; ++i) {
-          const float a = i * 6.283185f / 8.0f;
+          const float a = static_cast<float>(i) * 6.283185f / 8.0f;
           verts.append(QVector3D(cx + r * std::cos(a), cy - halfW, cz + r * std::sin(a)));
           verts.append(QVector3D(cx + r * std::cos(a), cy + halfW, cz + r * std::sin(a)));
         }
@@ -432,7 +712,7 @@ private slots:
       auto sphere = [&](float cx, float cy, float cz, float r, int base) {
         QVector<QVector3D> verts;
         for (int i = 0; i < 8; ++i) {
-          const float a = i * 6.283185f / 8.0f;
+          const float a = static_cast<float>(i) * 6.283185f / 8.0f;
           verts.append(QVector3D(cx + r * std::cos(a), cy, cz + r * std::sin(a)));
           verts.append(QVector3D(cx + r * std::cos(a), cy + 0.05f, cz + r * std::sin(a)));
         }
@@ -474,7 +754,7 @@ private slots:
     s << "f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n";
     auto wheel = [&](float cx, float cy, float cz, int base) {
       for (int i = 0; i < 8; ++i) {
-        const float a = i * 6.283185f / 8.0f;
+        const float a = static_cast<float>(i) * 6.283185f / 8.0f;
         s << "v " << cx + wheelR * std::cos(a) << " " << cy - wheelHalfW
           << " " << cz + wheelR * std::sin(a) << "\n";
         s << "v " << cx + wheelR * std::cos(a) << " " << cy + wheelHalfW
@@ -571,7 +851,7 @@ private slots:
     QCOMPARE(spec.name, QStringLiteral("my_truck"));
     QCOMPARE(spec.size_class, SizeClass::Sedan);
     QVERIFY(spec.has_four_wheels);
-    QCOMPARE(spec.mass, 1500.0f);
+    QCOMPARE(spec.mass, preset_for_size_class(SizeClass::Sedan).mass);   // the sedan preset (1600 kg)
     const QJsonObject j = spec_to_json(spec);
     QCOMPARE(j.value("vehicle_name").toString(), QStringLiteral("my_truck"));
     QCOMPARE(j.value("size_class").toString(),   QStringLiteral("sedan"));
@@ -803,7 +1083,450 @@ private slots:
       process.waitForFinished(3000);
     }
   }
+  void camera_presets_catalog_loads_and_resolves() {
+    QFile f(QStringLiteral(CARLA_STUDIO_SOURCE_DIR "/sensors/camera_presets.json"));
+    QVERIFY2(f.open(QIODevice::ReadOnly), "camera_presets.json missing");
+    QString err;
+    const auto presets = studio::sensors::parseCatalog(f.readAll(), &err);
+    QVERIFY2(err.isEmpty(), qPrintable(err));
+    QVERIFY(presets.size() >= 10);
+    QSet<QString> ids;
+    for (const auto &p : presets) {
+      QVERIFY2(!ids.contains(p.id), "duplicate preset id");
+      ids.insert(p.id);
+      QVERIFY(p.activeWidth > 0 && p.activeHeight > 0);
+      QVERIFY(p.shutter == "rolling" || p.shutter == "global");
+      const auto a = studio::sensors::toCarlaAttrs(p, 0, 0);
+      QVERIFY(a.imageSizeX > 0 && a.imageSizeY > 0);
+    }
+    QCOMPARE(studio::sensors::builtinProfileNames().size(), 9);
+    studio::sensors::CameraPreset wide;
+    wide.id = "w"; wide.activeWidth = 1920; wide.activeHeight = 1080;
+    studio::sensors::LensOption l; l.hfov = 190.0; wide.lensOptions.append(l);
+    QCOMPARE(studio::sensors::toCarlaAttrs(wide, 0, -1).blueprintId,
+             QStringLiteral("sensor.camera.rgb_fisheye"));
+  }
+  void gamepad_vid_pid_lookup() {
+    QCOMPARE(knownPadName(0x054c, 0x0ce6), QStringLiteral("Sony DualSense"));
+    QCOMPARE(knownPadName(0x054c, 0x0df2), QStringLiteral("Sony DualSense Edge"));
+    QVERIFY(findKnownPad(0x054c, 0x05c4) && findKnownPad(0x054c, 0x09cc));
+    for (int pid : {0x028e, 0x02d1, 0x02dd, 0x02e0, 0x02ea, 0x02fd, 0x0b00, 0x0b12, 0x0b13}) {
+      QVERIFY2(findKnownPad(0x045e, static_cast<std::uint16_t>(pid)), "missing Microsoft pad");
+    }
+    for (int pid : {0xc21d, 0xc21f, 0xc218, 0xc216, 0xc219, 0xc21e}) {
+      QVERIFY2(findKnownPad(0x046d, static_cast<std::uint16_t>(pid)), "missing Logitech pad");
+    }
+    QVERIFY(findKnownPad(0x057e, 0x2009));
+    QVERIFY(findKnownPad(0x2dc8, 0x6001));
+    QVERIFY(findKnownPad(0x1234, 0x5678) == nullptr);
+    QVERIFY(knownPadName(0x1234, 0x5678).isEmpty());
+    QCOMPARE(findKnownPad(0x046d, 0xc216)->layout, PadLayout::LogitechDirectInput);
+    QCOMPARE(findKnownPad(0x054c, 0x0ce6)->layout, PadLayout::PlayStation);
+  }
+
+  void gamepad_axis_and_trigger_normalisation() {
+    QVERIFY(nearTo(normalizeStick(0, 0, 255), -1.0));
+    QVERIFY(nearTo(normalizeStick(255, 0, 255), 1.0));
+    QVERIFY(nearTo(normalizeStick(128, 0, 255), 0.0, 0.01));
+    QVERIFY(nearTo(normalizeStick(-32768, -32768, 32767), -1.0));
+    QVERIFY(nearTo(normalizeStick(32767, -32768, 32767), 1.0));
+    QVERIFY(nearTo(normalizeStick(0, 0, 65535), -1.0));
+    QVERIFY(nearTo(normalizeStick(40000, -32768, 32767), 1.0));  // clamped
+    QCOMPARE(normalizeStick(5, 3, 3), 0.0);                       // degenerate range
+    QVERIFY(nearTo(normalizeTrigger(255, 0, 255), 1.0));
+    QVERIFY(nearTo(normalizeTrigger(1023, 0, 1023), 1.0));
+    QVERIFY(nearTo(normalizeTrigger(512, 0, 1023), 0.5, 0.01));
+    QVERIFY(nearTo(normalizeTrigger(-5, 0, 255), 0.0));
+    QVERIFY(nearTo(normalizeTrigger(127, -128, 127), 1.0));
+    QCOMPARE(normalizeTrigger(1, 0, 0), 0.0);
+  }
+
+  void gamepad_dead_zone_behaviour() {
+    double x = 0.05, y = 0.05;
+    applyStickDeadZone(x, y, 0.1);
+    QCOMPARE(x, 0.0);
+    QCOMPARE(y, 0.0);
+    x = 1.0; y = 0.0;
+    applyStickDeadZone(x, y, 0.1);
+    QVERIFY(nearTo(x, 1.0) && nearTo(y, 0.0));
+    x = 0.55; y = 0.0;
+    applyStickDeadZone(x, y, 0.1);
+    QVERIFY(nearTo(x, 0.5, 0.001));
+    x = 1.0; y = 1.0;
+    applyStickDeadZone(x, y, 0.1);
+    QVERIFY(nearTo(x, 0.7071) && nearTo(y, 0.7071));  // radial clamp
+    QCOMPARE(applyTriggerDeadZone(0.01, 0.05), 0.0);
+    QVERIFY(nearTo(applyTriggerDeadZone(1.0, 0.05), 1.0));
+    QVERIFY(nearTo(applyTriggerDeadZone(0.525, 0.05), 0.5, 0.001));
+    GamepadState s;
+    s.lx = 0.03; s.ly = -0.02; s.lt = 0.01; s.rt = 0.8; s.rx = -0.9;
+    GamepadConfig cfg;
+    const GamepadState out = applyDeadZones(s, cfg);
+    QCOMPARE(out.lx, 0.0);
+    QCOMPARE(out.ly, 0.0);
+    QCOMPARE(out.lt, 0.0);
+    QVERIFY(out.rt > 0.78 && out.rx < -0.85);
+    cfg.stickDeadZone = 0.0;
+    QVERIFY(applyDeadZones(s, cfg).lx > 0.0);
+  }
+
+  void gamepad_parse_input_event_structs() {
+    // 64-bit Linux: 16-byte timeval + type/code/value = 24 bytes.
+    QByteArray buf(24 * 2 + 10, '\0');
+    auto put = [&](int rec, std::size_t size, std::uint16_t type, std::uint16_t code, std::int32_t value) {
+      char *p = buf.data() + static_cast<qsizetype>(size) * rec;
+      std::memcpy(p + size - 8, &type, 2);
+      std::memcpy(p + size - 6, &code, 2);
+      std::memcpy(p + size - 4, &value, 4);
+    };
+    put(0, 24, 3, 0x11, -1);
+    put(1, 24, 1, 0x130, 1);
+    std::vector<RawEvdevEvent> out;
+    const auto data = reinterpret_cast<const unsigned char *>(buf.constData());
+    QCOMPARE(parseInputEvents(data, static_cast<std::size_t>(buf.size()), 24, out), std::size_t(2));
+    QCOMPARE(int(out[0].type), 3);
+    QCOMPARE(int(out[0].code), 0x11);
+    QCOMPARE(int(out[0].value), -1);
+    QCOMPARE(int(out[1].type), 1);
+    QCOMPARE(int(out[1].code), 0x130);
+    QCOMPARE(int(out[1].value), 1);
+    // 32-bit layout: 8-byte timeval, 16-byte records.
+    QByteArray buf32(16, '\0');
+    std::uint16_t t = 3, c = 2;
+    std::int32_t v = 1023;
+    std::memcpy(buf32.data() + 8, &t, 2);
+    std::memcpy(buf32.data() + 10, &c, 2);
+    std::memcpy(buf32.data() + 12, &v, 4);
+    out.clear();
+    QCOMPARE(parseInputEvents(reinterpret_cast<const unsigned char *>(buf32.constData()), 16, 16, out),
+             std::size_t(1));
+    QCOMPARE(int(out[0].value), 1023);
+    out.clear();
+    QCOMPARE(parseInputEvents(data, 23, 24, out), std::size_t(0));
+    QCOMPARE(parseInputEvents(nullptr, 24, 24, out), std::size_t(0));
+  }
+
+  void gamepad_evdev_dualsense_sequence() {
+    const EvdevCaps caps = makeCaps(kPadKeys, {0, 1, 2, 3, 4, 5, 0x10, 0x11}, {0, 255}, {0, 255});
+    QVERIFY(looksLikeGamepad(caps));
+    EvdevDecoder d = makeDecoder(0x054c, 0x0ce6, caps);
+    QCOMPARE(feedAll(d, {ev(3, 0, 255), ev(3, 1, 0), ev(3, 2, 255), ev(3, 5, 128),
+                         ev(1, 0x130, 1), ev(1, 0x134, 1), ev(1, 0x133, 1), ev(3, 0x11, -1), syn()}), 1);
+    const GamepadState &s = d.state();
+    QVERIFY(nearTo(s.lx, 1.0) && nearTo(s.ly, -1.0));
+    QVERIFY(nearTo(s.lt, 1.0) && nearTo(s.rt, 0.502));
+    QVERIFY(s.a && !s.b);
+    QVERIFY2(s.x && s.y, "PlayStation square->X and triangle->Y");
+    QVERIFY(s.dpadUp && !s.dpadDown);
+    // Unchanged frame commits nothing; release clears the button.
+    QCOMPARE(feedAll(d, {syn()}), 0);
+    QCOMPARE(feedAll(d, {ev(1, 0x130, 0), ev(1, 0x136, 1), ev(3, 0x10, 1), ev(3, 0x11, 0), syn()}), 1);
+    QVERIFY(!d.state().a && d.state().l1 && d.state().dpadRight && !d.state().dpadUp);
+    // Auto-repeat never toggles a key.
+    QCOMPARE(feedAll(d, {ev(1, 0x136, 2), syn()}), 0);
+    QVERIFY(d.state().l1);
+  }
+
+  void gamepad_evdev_dualsense_swaps_face_buttons_only_for_sony_and_nintendo() {
+    const EvdevCaps caps = makeCaps(kPadKeys, {0, 1, 2, 3, 4, 5, 0x10, 0x11}, {0, 255}, {0, 255});
+    EvdevDecoder xbox = makeDecoder(0x045e, 0x0b12, caps);
+    feedAll(xbox, {ev(1, 0x133, 1), syn()});
+    QVERIFY(xbox.state().x && !xbox.state().y);
+    EvdevDecoder pro = makeDecoder(0x057e, 0x2009, caps);
+    feedAll(pro, {ev(1, 0x133, 1), syn()});
+    QVERIFY(pro.state().y && !pro.state().x);
+  }
+
+  void gamepad_evdev_xbox_sequence_with_wide_trigger_range() {
+    const EvdevCaps caps = makeCaps(kPadKeys, {0, 1, 2, 3, 4, 5, 0x10, 0x11}, {-32768, 32767}, {0, 1023});
+    EvdevDecoder d = makeDecoder(0x045e, 0x02ea, caps);
+    feedAll(d, {ev(3, 0, -32768), ev(3, 1, 32767), ev(3, 3, 16384), ev(3, 2, 1023), ev(3, 5, 512),
+                ev(1, 0x137, 1), ev(1, 0x13d, 1), ev(1, 0x13b, 1), ev(1, 0x13a, 1), ev(1, 0x13c, 1), syn()});
+    const GamepadState &s = d.state();
+    QVERIFY(nearTo(s.lx, -1.0) && nearTo(s.ly, 1.0) && nearTo(s.rx, 0.5, 0.01));
+    QVERIFY(nearTo(s.lt, 1.0) && nearTo(s.rt, 0.5, 0.01));
+    QVERIFY(s.r1 && s.l3 && s.start && s.back && s.guide && !s.r3);
+    // Resting position: raw 0 in a symmetric range stays neutral.
+    feedAll(d, {ev(3, 0, 0), ev(3, 1, 0), ev(3, 2, 0), syn()});
+    QVERIFY(nearTo(d.state().lx, 0.0, 0.001) && nearTo(d.state().lt, 0.0));
+  }
+
+  void gamepad_evdev_logitech_direct_input_profile() {
+    const EvdevCaps caps = makeCaps({0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127, 0x128, 0x129, 0x12a, 0x12b},
+                                    {0, 1, 2, 5, 0x10, 0x11}, {0, 255}, {0, 255}, {});
+    QVERIFY(looksLikeGamepad(caps));
+    EvdevDecoder d = makeDecoder(0x046d, 0xc216, caps);
+    feedAll(d, {ev(3, 2, 255), ev(3, 5, 0), ev(1, 0x121, 1), ev(1, 0x126, 1), ev(1, 0x129, 1), ev(1, 0x12b, 1), syn()});
+    const GamepadState &s = d.state();
+    QVERIFY(nearTo(s.rx, 1.0) && nearTo(s.ry, -1.0));
+    QVERIFY2(s.a && s.start && s.r3 && nearTo(s.lt, 1.0) && nearTo(s.rt, 0.0), "F310 DInput layout");
+  }
+
+  void gamepad_evdev_generic_fallback_profiles() {
+    // Unknown pad with standard codes: standard profile.
+    const EvdevCaps std = makeCaps(kPadKeys, {0, 1, 2, 3, 4, 5, 0x10, 0x11}, {0, 255}, {0, 255});
+    const GamepadProfile p = resolveProfile(0x1234, 0x5678, std);
+    QCOMPARE(p.axisLT, 2);
+    QCOMPARE(p.axisRX, 3);
+    QCOMPARE(p.btnA, 0x130);
+    // No ABS_RX/RY but ABS_Z/RZ: right stick moves to Z/RZ, triggers become buttons.
+    const EvdevCaps zrz = makeCaps(kPadKeys, {0, 1, 2, 5, 0x10, 0x11}, {0, 255}, {0, 255}, {});
+    const GamepadProfile q = resolveProfile(0x1234, 0x5678, zrz);
+    QCOMPARE(q.axisRX, 2);
+    QCOMPARE(q.axisRY, 5);
+    QCOMPARE(q.axisLT, -1);
+    EvdevDecoder d(q, zrz.range);
+    feedAll(d, {ev(1, 0x138, 1), syn()});
+    QVERIFY(nearTo(d.state().lt, 1.0));
+    // D-pad as buttons (no hat axes), like hid-nintendo.
+    const EvdevCaps nodpad = makeCaps({0x130, 0x131, 0x220, 0x221, 0x222, 0x223}, {0, 1, 3, 4}, {0, 255}, {0, 255});
+    EvdevDecoder n = makeDecoder(0x1234, 0x5678, nodpad);
+    feedAll(n, {ev(1, 0x222, 1), ev(1, 0x221, 1), syn()});
+    QVERIFY(n.state().dpadLeft && n.state().dpadDown && !n.state().dpadUp);
+    // Pad without BTN_SOUTH uses joydev-style button indices (old js mapping).
+    const EvdevCaps legacy = makeCaps({0x120, 0x121, 0x122, 0x123, 0x124, 0x125, 0x126, 0x127, 0x128, 0x129, 0x12a},
+                                      {0, 1, 3, 4}, {0, 255}, {0, 255});
+    const GamepadProfile l = resolveProfile(0x1234, 0x5678, legacy);
+    QCOMPARE(l.btnA, 0x120);
+    QCOMPARE(l.btnR1, 0x125);
+    QCOMPARE(l.btnL3, 0x129);
+    QCOMPARE(l.btnR3, 0x12a);
+  }
+
+  void gamepad_looks_like_gamepad_rejects_other_devices() {
+    // IMU node of a DualSense: axes but no buttons.
+    QVERIFY(!looksLikeGamepad(makeCaps({}, {0, 1, 2, 3, 4, 5}, {-8192, 8191}, {-8192, 8191})));
+    // Touchpad: ABS_X/Y + BTN_TOUCH.
+    QVERIFY(!looksLikeGamepad(makeCaps({0x110, 0x14a}, {0, 1}, {0, 1920}, {0, 1920})));
+    // Keyboard.
+    QVERIFY(!looksLikeGamepad(makeCaps({30, 31, 32}, {}, {0, 0}, {0, 0})));
+    // Flight stick with BTN_TRIGGER.
+    QVERIFY(looksLikeGamepad(makeCaps({0x120}, {0, 1}, {0, 1023}, {0, 1023})));
+  }
+
+  void gamepad_evdev_syn_dropped_requests_resync() {
+    const EvdevCaps caps = makeCaps(kPadKeys, {0, 1, 2, 3, 4, 5, 0x10, 0x11}, {0, 255}, {0, 255});
+    EvdevDecoder d = makeDecoder(0x054c, 0x0ce6, caps);
+    feedAll(d, {ev(1, 0x130, 1), syn()});
+    QVERIFY(d.state().a);
+    // Events inside a dropped frame are discarded.
+    QCOMPARE(feedAll(d, {ev(0, 3, 0), ev(1, 0x130, 0), ev(1, 0x131, 1), syn()}), 0);
+    QVERIFY(d.needsResync());
+    QVERIFY(d.state().a && !d.state().b);
+    d.setKeyState(0x130, false);
+    d.setKeyState(0x131, true);
+    d.clearResync();
+    QVERIFY(d.commit());
+    QVERIFY(!d.state().a && d.state().b);
+    QCOMPARE(feedAll(d, {ev(1, 0x131, 0), syn()}), 1);
+  }
+
+  void gamepad_mapping_override_file_parsing() {
+    QVector<ProfileOverride> ov;
+    QString err;
+    const QByteArray json = R"({"devices":[{"vid":"0x1234","pid":"5678",
+      "axes":{"lx":2,"ly":"0x03","lt":-1},
+      "buttons":{"a":"0x131","start":300},
+      "invert":["ly"]}]})";
+    QVERIFY2(parseMappingOverrides(json, &ov, &err), qPrintable(err));
+    QCOMPARE(ov.size(), 1);
+    QCOMPARE(int(ov[0].vid), 0x1234);
+    QCOMPARE(int(ov[0].pid), 0x5678);
+    const EvdevCaps caps = makeCaps(kPadKeys, {0, 1, 2, 3, 4, 5, 0x10, 0x11}, {0, 255}, {0, 255});
+    const GamepadProfile p = resolveProfile(0x1234, 0x5678, caps, ov);
+    QCOMPARE(p.axisLX, 2);
+    QCOMPARE(p.axisLY, 3);
+    QCOMPARE(p.axisLT, -1);
+    QCOMPARE(p.btnA, 0x131);
+    QCOMPARE(p.btnStart, 300);
+    QVERIFY(p.invertLY && !p.invertLX);
+    // A different device is untouched.
+    QCOMPARE(resolveProfile(0x1234, 0x9999, caps, ov).axisLX, 0);
+    // The override flows through the decoder (inverted left Y).
+    EvdevDecoder d = makeDecoder(0x1234, 0x5678, caps, ov);
+    feedAll(d, {ev(3, 3, 255), syn()});
+    QVERIFY(nearTo(d.state().ly, -1.0));
+    // Known pad + override keeps the built-in name.
+    QCOMPARE(resolveProfile(0x054c, 0x0ce6, caps).name, QStringLiteral("Sony DualSense"));
+  }
+
+  void gamepad_mapping_override_rejects_bad_input() {
+    QVector<ProfileOverride> ov;
+    QString err;
+    QVERIFY(!parseMappingOverrides("not json", &ov, &err));
+    QVERIFY(!err.isEmpty());
+    QVERIFY(!parseMappingOverrides(R"({"devices":[{"pid":"1"}]})", &ov, &err));
+    QVERIFY(!parseMappingOverrides(R"({"devices":[{"vid":"1","pid":"2","axes":{"bogus":1}}]})", &ov, &err));
+    QVERIFY(!parseMappingOverrides(R"({"devices":[{"vid":"1","pid":"2","buttons":{"a":"x"}}]})", &ov, &err));
+    QVERIFY(!parseMappingOverrides(R"({"devices":[{"vid":"1","pid":"2","invert":["zz"]}]})", &ov, &err));
+    QVERIFY(ov.isEmpty());
+    QVERIFY(parseMappingOverrides(R"({"devices":[]})", &ov, &err));
+  }
+
+  void gamepad_legacy_js_event_mapping() {
+    GamepadState s;
+    QVERIFY(applyJsEvent(s, JsEventAxis, 0, 32767));
+    QVERIFY(applyJsEvent(s, JsEventAxis, 1, -32767));
+    QVERIFY(applyJsEvent(s, JsEventAxis, 2, 32767));
+    QVERIFY(applyJsEvent(s, JsEventAxis, 5, -32767));
+    QVERIFY(nearTo(s.lx, 1.0) && nearTo(s.ly, -1.0) && nearTo(s.lt, 1.0) && nearTo(s.rt, 0.0));
+    QVERIFY(applyJsEvent(s, JsEventAxis, 6, -32767));
+    QVERIFY(applyJsEvent(s, JsEventAxis, 7, 32767));
+    QVERIFY(s.dpadLeft && !s.dpadRight && s.dpadDown && !s.dpadUp);
+    QVERIFY(applyJsEvent(s, JsEventButton | JsEventInit, 9, 1));
+    QVERIFY(applyJsEvent(s, JsEventButton, 0, 1));
+    QVERIFY(s.l3 && s.a);
+    QVERIFY(!applyJsEvent(s, JsEventButton, 99, 1));
+    QVERIFY(!applyJsEvent(s, 0x7f, 0, 1));
+  }
+
+  void gamepad_manager_hotplug_and_dead_zone() {
+    auto backend = std::make_unique<FakeBackend>();
+    FakeBackend *fake = backend.get();
+    GamepadManager mgr(std::move(backend));
+    QCOMPARE(mgr.deviceCount(), 0);
+    QCOMPARE(mgr.backendName(), QStringLiteral("fake"));
+    QSignalSpy devicesSpy(&mgr, &GamepadManager::devicesChanged);
+    QSignalSpy stateSpy(&mgr, &GamepadManager::stateChanged);
+
+    GamepadSample a;
+    a.info.id = "a";
+    a.info.name = "Pad A";
+    a.state.lx = 0.03;
+    a.state.rt = 0.5;
+    fake->samples.push_back(a);
+    mgr.pollOnce();
+    QCOMPARE(devicesSpy.count(), 1);
+    QCOMPARE(mgr.deviceNames(), QStringList{"Pad A"});
+    QCOMPARE(mgr.state(0).lx, 0.0);  // inside the default dead zone
+    QVERIFY(mgr.state(0).rt > 0.4);
+    QCOMPARE(stateSpy.count(), 1);
+
+    mgr.pollOnce();  // no change
+    QCOMPARE(devicesSpy.count(), 1);
+    QCOMPARE(stateSpy.count(), 1);
+
+    GamepadSample b = a;
+    b.info.id = "b";
+    b.info.name = "Pad B";
+    b.state.a = true;
+    fake->samples.push_back(b);
+    mgr.pollOnce();
+    QCOMPARE(devicesSpy.count(), 2);
+    QCOMPARE(mgr.deviceCount(), 2);
+    QVERIFY(mgr.state(1).a && !mgr.state(0).a);
+    QVERIFY(mgr.state(7).rt == 0.0);  // out of range index
+
+    GamepadConfig cfg;
+    cfg.stickDeadZone = 0.0;
+    mgr.setConfig(cfg);
+    mgr.pollOnce();
+    QVERIFY(mgr.state(0).lx > 0.0);
+
+    fake->samples.clear();
+    mgr.pollOnce();
+    QCOMPARE(mgr.deviceCount(), 0);
+    QCOMPARE(devicesSpy.count(), 3);
+  }
+
+  void system_stats_parsers() {
+    namespace st = carla_studio_stats;
+    qint64 ppid = 0;
+    double ticks = 0;
+    QVERIFY(st::parseProcStat("1234 (my (odd) name) S 77 1 1 0 -1 4194304 100 0 0 0 150 50 0 0 20 0 1 0 1 1 1", ppid, ticks));
+    QCOMPARE(ppid, qint64(77));
+    QCOMPARE(ticks, 200.0);                                    // utime + stime
+    QVERIFY(!st::parseProcStat("garbage", ppid, ticks));
+    const auto pmon = st::parseNvidiaPmon("# gpu pid type sm mem enc dec command\n    0 4242 C 37 12 - - CarlaUnreal\n    0 99 G - - - - Xorg\n");
+    QCOMPARE(pmon.value(4242), 37.0);
+    QVERIFY(!pmon.contains(99));
+    const QString ioreg =
+      "    | |   |   |     \"AppUsage\" = ({\"API\"=\"Metal\",\"accumulatedGPUTime\"=2000000000},{\"API\"=\"Metal\",\"accumulatedGPUTime\"=500000000})\n"
+      "    | |   |   |     \"IOUserClientCreator\" = \"pid 431, WindowServer\"\n"
+      "    | |   |   |     \"IOUserClientCreator\" = \"pid 5, idle\"\n"
+      "  | |   \"model\" = \"Apple M5 Max\"\n";
+    const auto gpu = st::parseIoregGpuSeconds(ioreg);
+    QCOMPARE(gpu.value(431), 2.5);
+    QVERIFY(!gpu.contains(5));
+  }
+
+  void system_stats_counts_only_the_chosen_process_tree() {
+    namespace st = carla_studio_stats;
+    // 10 -> 11 -> 12 is one tree, 20 is unrelated, 30 is gone from the table.
+    const QHash<qint64, qint64> parentOf{{10, 1}, {11, 10}, {12, 11}, {20, 1}};
+    QList<qint64> got = st::descendantsOf({10, 30}, parentOf);
+    std::sort(got.begin(), got.end());
+    QCOMPARE(got, (QList<qint64>{10, 11, 12}));
+    QVERIFY(st::descendantsOf({}, parentOf).isEmpty());
+  }
+
+  void system_sampler_measures_a_busy_child_not_the_machine() {
+    // A child that burns one core must show about one core; this test process stays near idle.
+    QProcess busy;
+    busy.start("/bin/sh", {"-c", "while :; do :; done"});
+    QVERIFY(busy.waitForStarted(3000));
+    carla_studio_stats::ProcessSampler sampler;
+    (void)sampler.sample({busy.processId()});
+    QTest::qWait(1500);
+    const auto mine = sampler.sample({busy.processId()});
+    busy.kill();                                               // the test's own tree includes its children
+    busy.waitForFinished(3000);
+    carla_studio_stats::ProcessSampler other;
+    (void)other.sample({QCoreApplication::applicationPid()});
+    QTest::qWait(1000);
+    const auto self = other.sample({QCoreApplication::applicationPid()});
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+    QVERIFY(mine.valid && mine.processes >= 1);
+    QVERIFY2(mine.cores > 0.6 && mine.cores < 1.6, qPrintable(QString::number(mine.cores)));
+    QVERIFY2(self.cores < 0.6, qPrintable(QString::number(self.cores)));        // not the whole machine
+    QVERIFY(mine.memGb > 0 && mine.memGb < 1.0);                                // a shell, not the machine's RAM
+#endif
+    QVERIFY(mine.gpuPct <= 100);
+  }
+
+  void build_progress_reads_ninja_and_unreal_lines() {
+    namespace sw = carla_studio::setup_wizard;
+    const auto ue = sw::parseBuildProgress("[2158/2839] Compile [Apple] hoa_rotator_node.cc");
+    QVERIFY(ue.valid() && ue.unreal);
+    QCOMPARE(ue.done, 2158);
+    QCOMPARE(ue.total, 2839);
+    const auto link = sw::parseBuildProgress("[2382/2839] Link [Apple] libUnrealEditor-TurnkeySupport.dylib");
+    QVERIFY(link.valid() && link.unreal);
+    const auto ninja = sw::parseBuildProgress("[165/309] Building CXX object LibCarla/CMakeFiles/carla-client.dir/source/carla/StringUtil.cpp.o");
+    QVERIFY(ninja.valid() && !ninja.unreal);
+    QVERIFY(!sw::parseBuildProgress("[setup] Building target carla-client ...").valid());
+    QVERIFY(!sw::parseBuildProgress("Total time in Unreal Build Accelerator local executor: 1150.60 seconds").valid());
+    QVERIFY(!sw::parseBuildProgress("[9/5] impossible").valid());                      // done past total
+    QCOMPARE(sw::formatDuration(3900), QString("1h 05m"));
+    QCOMPARE(sw::formatDuration(420), QString("7m"));
+    QCOMPARE(sw::formatDuration(40), QString("40s"));
+  }
+
+  void setup_wizard_build_monitor_shows_progress_and_load() {
+    if (QGuiApplication::platformName() == QLatin1String("minimal")) QSKIP("needs a display or the offscreen platform");
+    carla_studio::setup_wizard::SetupWizardDialog dlg([](const QString &) {}, 1);
+    dlg.show();
+    QTest::qWait(2400);                                    // the load bars refresh once a second while it is visible
+    QProgressBar *progress = nullptr;
+    bool cpu = false, mem = false;
+    for (QProgressBar *b : dlg.findChildren<QProgressBar *>()) {
+      if (b->maximum() == 1000) progress = b;
+      if (b->format() == "CPU: no build running") cpu = true;       // idle: nothing of the build to measure,
+      if (b->format() == "Memory: no build running") mem = true;    // and never the whole machine's load
+    }
+    QVERIFY2(progress, "no progress bar");
+    QCOMPARE(progress->format(), QString("Idle"));
+    QVERIFY2(cpu && mem, "the load bars should say no build is running");
+    // Lines from a real build: Unreal's counter drives the bar, and ninja's outer one does not take it over.
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "on_build_line", Q_ARG(QString, "[2158/2839] Compile [Apple] hoa_rotator_node.cc")));
+    QCOMPARE(progress->format(), QString("2158 / 2839   (76.0%)"));
+    QCOMPARE(progress->value(), 760);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "on_build_line", Q_ARG(QString, "[7/10] cd /x/Build/Unreal && cmake -E env Build.sh")));
+    QCOMPARE(progress->format(), QString("2158 / 2839   (76.0%)"));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "on_build_line", Q_ARG(QString, "Result: Succeeded")));   // ordinary lines change nothing
+    QCOMPARE(progress->value(), 760);
+  }
 };
 
 QTEST_MAIN(CarlaStudioAppTest)
-#include "CarlaStudioAppTest.moc"
+#include "carla_studio_app_test.moc"

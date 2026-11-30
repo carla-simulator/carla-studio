@@ -13,8 +13,10 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QProcess>
+#include <QStorageInfo>
 #include <QString>
 #include <QStringList>
+#include "utils/carla_app_bundle.h"
 #include <QTextStream>
 
 #include "utils/resource_fit.h"
@@ -44,7 +46,7 @@ static CheckResult check_carla_rpc(const QString &host, int port) {
     const QString probe = run(
         QString("timeout 3 bash -c 'echo >>/dev/tcp/%1/%2' 2>&1").arg(host).arg(port), 5000);
     r.ok     = probe.isEmpty();
-    r.detail = r.ok ? "reachable" : "not reachable (start carla-studio start first)";
+    r.detail = r.ok ? "reachable (TCP)" : "not reachable (start carla-studio start first)";
     return r;
 }
 
@@ -89,9 +91,10 @@ static CheckResult check_disk() {
         r.detail = "CARLA_ROOT not set";
         return r;
     }
-    const QString df = run(QString("df -BG --output=avail '%1' 2>/dev/null | tail -1").arg(carla_root), 3000);
-    bool ok_conv = false;
-    const int avail_gb = QString(df).remove('G').trimmed().toInt(&ok_conv);
+    // Portable (df -BG --output is GNU-only): QStorageInfo works on Linux, macOS and Windows.
+    const QStorageInfo storage(carla_root);
+    const bool ok_conv = storage.isValid() && storage.isReady();
+    const qint64 avail_gb = ok_conv ? storage.bytesAvailable() / (1024LL * 1024LL * 1024LL) : 0;
     r.ok     = ok_conv && avail_gb > 10;
     r.detail = ok_conv ? QString("%1 GiB free at %2").arg(avail_gb).arg(carla_root)
                        : "cannot determine free space at " + carla_root;
@@ -103,7 +106,12 @@ static CheckResult check_carla_binary() {
     r.name = "CARLA binary";
     const QString root = QString::fromLocal8Bit(qgetenv("CARLA_ROOT")).trimmed();
     if (root.isEmpty()) { r.ok = false; r.detail = "CARLA_ROOT not set"; return r; }
+    if (const QString appExe = studio::utils::macAppExecutable(root); !appExe.isEmpty()) {
+      r.ok = true; r.detail = appExe; return r;   // macOS: CARLA_ROOT is the .app itself
+    }
     static const QStringList kBinaries = {
+        "CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping",
+        "CarlaUnreal.app/Contents/MacOS/CarlaUnreal",
         "CarlaUnreal-Linux-Shipping", "CarlaUnreal.sh",
         "CarlaUE5.sh", "CarlaUE4.sh", "LinuxNoEditor/CarlaUE4.sh",
     };
