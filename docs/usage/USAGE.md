@@ -72,6 +72,28 @@ follow the organisation's CI for each platform:
 | Linux, Windows | `1.0`, `ue5-dev` | `ue5-dev` is what the CARLA CI builds; `1.0` is the release (Unreal Engine 5.8). Other branches or tags can be typed in, for example a future release. |
 | macOS | `1.0` only | CARLA 1.0 on Unreal Engine 5.8. Studio embeds part of the macOS port for the time being and applies it while building, so you can try CARLA on a Mac quickly (see below). The box is not editable, and `carla-studio build --branch <other>` stops with the allowed list. |
 
+**macOS: build from source, start to finish.** In the Setup wizard's *Build from Source* tab, *Build* runs
+`carla-studio build` in a terminal window and asks before each step:
+
+1. Needs Xcode (the full app, from the App Store; opened once and its licence accepted) and Homebrew. Installs
+   git, git-lfs, cmake, ninja, Python 3.10 and, on Apple Silicon, Rosetta.
+2. Unreal Engine: if the engine folder is empty it clones the CarlaUnreal fork (branch `ue58-dev-carla`; your
+   GitHub account must be linked to Epic Games, *Sign in to GitHub* does the sign-in), then runs Setup and
+   GenerateProjectFiles.
+3. CARLA `1.0`: clones it and applies the macOS patches described below.
+4. Compiles CARLA and packages the app. The first time takes many hours and a few hundred GB; *Build settings*
+   (or `--jobs N`) sets how many cores it uses.
+5. Sets `CARLA_ROOT` to the finished `.app`.
+
+While *Build* runs in the wizard, the **Build monitor** shows how far it is (with time left) and what the build
+itself uses (CPU, memory, GPU), on macOS and Linux. The main window's CPU, memory and GPU cards likewise show only
+Studio and the processes it started.
+
+`--yes` answers every question, `--prepare-python` only prepares the private Python environment CARLA's Python API
+is built with (Studio does this itself before step 4), `--prereqs-only` stops after step 1, and `--prereqs-only --check` only reports what is missing (exit 1) without changing anything.
+
+In the wizard, *Clone CARLA* and *Clone Unreal* print their progress in the log. *Build* stays greyed until both checkouts check out (right ref, content present, Unreal 5.8 or newer for CARLA 1.0) and runs in the log when every prerequisite is already there; it opens a terminal only when something has to be installed. *Set as CARLA_ROOT* stays greyed until a build has produced the packaged simulator.
+
 **macOS: part of the port is embedded, for now.** To make trying CARLA on a Mac quick and easy,
 `carla-studio build` on a Mac applies Studio's own macOS patches to
 the two trees it builds, first to the Unreal Engine one (`--engine`, the CarlaUnreal fork on branch

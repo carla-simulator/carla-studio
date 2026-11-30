@@ -148,6 +148,25 @@ Sensor wiring, simulation control and process metrics hardening. Backward compat
 macOS support, game controllers on macOS, Linux and Windows, a sensor preview bandwidth bar, a `camera-test`
 command and headless screenshot capture. Backward compatible, so a minor release.
 
+### Build from source: prerequisites handled for you
+- The Setup wizard's Build and Install Prerequisites buttons now run `carla-studio build` in a terminal.
+  It checks Xcode, Homebrew, Rosetta and the build tools, offers to install what is missing, offers to clone
+  and set up the Unreal Engine fork, builds, and sets `CARLA_ROOT` to the result. `--yes` answers every
+  question, `--prereqs-only` stops after the tool check.
+- Build monitor in the Setup wizard: a progress bar read off the build output (ninja's and Unreal's `[done/total]`
+  counters) with the time elapsed and a time-left estimate, and CPU, memory and GPU bars for the build itself (the
+  build process and what it started, not the whole machine), so no `htop` is needed.
+- The main window's local CPU, memory and GPU cards now show Studio and the processes it started, not the whole
+  machine, and work on macOS (they were empty there). macOS reads per-process CPU, memory and GPU time from the
+  system; Linux reads `/proc` and `nvidia-smi pmon`.
+- CARLA's Python API is built with `python -m build` and numpy. Studio creates a private Python environment for it
+  (`~/.cache/carla-studio/pyenv`, no password, nothing else touched) when the system Python lacks them, since Homebrew
+  and recent Linux distributions refuse `pip install` into theirs. `--prepare-python` does just that step.
+
+- Build settings in the wizard (Low, Balanced, Max and a free slider) and `--jobs N`.
+- "Sign in to GitHub" (browser flow through the GitHub CLI) and "Sign in to Hugging Face" (opens the token
+  page, paste box) in the wizard; tokens are kept in Studio's config.
+
 ### Game controllers (macOS, Linux and Windows)
 - New `src/input/` module: platform-neutral controller state, mapping and
   dead-zone code with one thin backend per OS. The Joystick Control panel and

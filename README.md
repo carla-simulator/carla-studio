@@ -21,7 +21,7 @@ make            # build; the finished program is placed in app/
 make test       # build and run the tests
 ```
 
-`app/` holds the program as `carla-studio-<platform>-<arch>` (a `.app` bundle on macOS). Start it, then
+`app/` holds the program as `carla-studio-<platform>-<arch>`. On macOS it is `carla-studio-v<version>.app`, with `carla-studio.app` linked to it. Start it, then
 point it at your CARLA through the **CARLA root** field, or set `CARLA_ROOT` before launching:
 
 | Platform | `CARLA_ROOT` is |

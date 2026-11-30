@@ -28,6 +28,8 @@
 #include <QStringList>
 #include <QTextStream>
 #include <QThread>
+#include <unistd.h>
+#include "integrations/auth/github_auth.h"
 #include "setup/carla_branches.h"
 #include "setup/patch_apply.h"
 
@@ -43,6 +45,11 @@ static bool g_no_patch = false;    // --no-patch: do not apply Studio's macOS po
 static bool g_native = false;      // --native: CMake steps instead of CarlaSetup.sh (always on macOS)
 static bool g_build_only = false;  // --build-only: use <dir> as is, no clone or pull
 static bool g_progress = false;
+static int  g_jobs = 0;              // --jobs N: parallel build jobs (0 = automatic)
+static bool g_prepare_python = false;  // --prepare-python: create the private Python environment for the Python API, then stop
+static bool g_check = false;         // --check: only report what is missing, change nothing (exit 1 if any)
+static bool g_yes = false;           // --yes: answer every question with the default (yes)
+static bool g_prereqs_only = false;  // --prereqs-only: install/check tools, then stop
 
 static void log(const QString &line) { out() << "[setup] " << line << "\n"; out().flush(); }
 static void logErr(const QString &line) { err() << "[setup] ERROR: " << line << "\n"; err().flush(); }
@@ -63,13 +70,67 @@ static bool run_interactive(const QString &cmd) {
     return p.exitCode() == 0;
 }
 
+
+// Questions to the user (the GUI runs this in a terminal window). --yes answers them all;
+// with no terminal attached the answer is "no" so nothing is installed behind anyone's back.
+static bool ask(const QString &question) {
+    if (g_check) { log(question + " -> missing"); return false; }
+    if (g_yes) { log(question + " -> yes (--yes)"); return true; }
+    if (!isatty(0)) { log(question + " -> no (not interactive; pass --yes)"); return false; }
+    out() << "[setup] " << question << " [Y/n] "; out().flush();
+    char buf[16] = {0};
+    if (!fgets(buf, sizeof buf, stdin)) return false;
+    return buf[0] != 'n' && buf[0] != 'N';
+}
+
+static void wait_enter(const QString &what) {
+    if (g_yes || !isatty(0)) return;
+    out() << "[setup] " << what << "  Press Enter to continue. "; out().flush();
+    char buf[16]; (void)!fgets(buf, sizeof buf, stdin);
+}
+
+#ifdef Q_OS_MACOS
+// Everything a Mac needs before CARLA can be built: Xcode, Homebrew, Rosetta (Unreal's build
+// tool ships an Intel-only protoc), then the brew packages. Returns false if the user declines
+// or a step fails; each step says what to do by hand.
+static bool ensure_mac_toolchain() {
+    if (run_cmd("xcodebuild -version 2>/dev/null | head -1", 8000).isEmpty()) {
+        if (g_check) { log("Xcode is missing or not selected."); return false; }
+        log("Xcode (the full app, not only the command-line tools) is required to build Unreal Engine.");
+        run_cmd("open 'macappstore://apps.apple.com/app/xcode/id497799835' >/dev/null 2>&1", 5000);
+        wait_enter("Install Xcode from the App Store window that just opened, open it once, then");
+        if (run_interactive("sudo xcode-select -s /Applications/Xcode.app/Contents/Developer && "
+                            "sudo xcodebuild -license accept 2>&1") == false) {
+            logErr("Xcode is not usable yet. Install it, then run this again.");
+            return false;
+        }
+    }
+    if (run_cmd("command -v brew", 3000).isEmpty()) {
+        if (!ask("Homebrew is missing. Install it now?")) { logErr("Homebrew is required."); return false; }
+        if (!run_interactive("/bin/bash -c \"$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\" 2>&1")) {
+            logErr("Homebrew install failed."); return false;
+        }
+        qputenv("PATH", "/opt/homebrew/bin:/usr/local/bin:" + qgetenv("PATH"));
+    }
+    if (run_cmd("uname -m", 3000) == "arm64" && !QFileInfo::exists("/Library/Apple/usr/share/rosetta/rosetta")) {
+        if (g_check) { log("Rosetta is missing."); return false; }
+        if (ask("Rosetta is missing (Unreal's build tool needs it on Apple Silicon). Install it now?"))
+            run_interactive("sudo softwareupdate --install-rosetta --agree-to-license 2>&1");
+    }
+    return true;
+}
+#endif
+
 static bool ensure_prereqs() {
     using namespace carla_studio::setup_wizard;
+#ifdef Q_OS_MACOS
+    if (!ensure_mac_toolchain()) return false;
+#endif
     struct Tool { QString name; QString pkg; };
 #ifdef Q_OS_MACOS
     const QList<Tool> tools = {
         {"git", "git"}, {"git-lfs", "git-lfs"}, {"cmake", "cmake"}, {"ninja", "ninja"},
-        {"python3", "python@3.10"}, {"wget", "wget"}, {"curl", "curl"},
+        {"python3.10", "python@3.10"}, {"wget", "wget"}, {"curl", "curl"},
     };
 #else
     const QList<Tool> tools = {
@@ -90,13 +151,14 @@ static bool ensure_prereqs() {
         if (r.isEmpty()) missing << t.pkg;
     }
     if (missing.isEmpty()) { log("All prerequisites satisfied."); return true; }
-    log("Missing tools: " + missing.join(", ") + " — installing...");
+    log("Missing tools: " + missing.join(", "));
+    if (!ask("Install them now?")) { logErr("Cannot continue without them."); return false; }
     const QString pkgs = missing.join(' ');
 #ifdef Q_OS_MACOS
     const bool ok = run_interactive(QString("brew install %1 2>&1").arg(pkgs));
     if (!ok) { logErr("brew install failed. Install manually: brew install " + pkgs); return false; }
 #else
-    const bool ok = run_interactive(QString("sudo apt-get install -y %1 2>&1").arg(pkgs));
+    const bool ok = run_interactive(QString("sudo apt-get install -y %1 2>&1").arg(pkgs));  // asks for the sudo password in the terminal
     if (!ok) {
         logErr("apt-get install failed. Run as root or install manually: " + pkgs);
         return false;
@@ -122,7 +184,7 @@ static QList<ReleaseInfo> fetch_releases_from_github() {
     curlArgs << "-fsSL"
              << "-H" << "Accept: application/vnd.github+json"
              << "-H" << "X-GitHub-Api-Version: 2022-11-28";
-    const QString token = QString::fromLocal8Bit(qgetenv("GITHUB_TOKEN")).trimmed();
+    const QString token = carla_studio::integrations::auth::github_token();
     if (!token.isEmpty())
         curlArgs << "-H" << QStringLiteral("Authorization: Bearer %1").arg(token);
     curlArgs << "https://api.github.com/repos/carla-simulator/carla/releases?per_page=60";
@@ -341,6 +403,51 @@ static bool patch_def_symlinks_to_copies(const QString &directory) {
     return true;
 }
 
+
+// The engine is cloned (after asking) when the folder has no engine in it, then set up and its
+// build tool built, so a first-time user never has to run Setup / GenerateProjectFiles by hand.
+static bool ensure_engine(QString &engine_path, const QString &branch) {
+    if (engine_path.isEmpty()) engine_path = QDir::homePath() + "/UnrealEngine";
+    if (!QFileInfo(engine_path + "/Engine/Build/Build.version").exists()) {
+        const QString ref = branch == "1.0" ? QStringLiteral("ue58-dev-carla") : QStringLiteral("ue5-dev-carla");
+        log("No Unreal Engine in " + engine_path + ".");
+        log("  CARLA needs its Unreal Engine fork (CarlaUnreal/UnrealEngine, branch " + ref + ").");
+        log("  It is large (hours and hundreds of GB) and needs a GitHub account linked to Epic Games:");
+        log("  https://www.unrealengine.com/ee-on-github");
+        if (!ask("Clone it into " + engine_path + " now?")) return false;
+        if (run_cmd("command -v gh", 3000).isEmpty() == false &&
+            run_cmd("gh auth status >/dev/null 2>&1 && echo ok", 8000) != "ok") {
+            log("Sign in to GitHub so the clone is allowed:");
+            run_interactive("gh auth login 2>&1");
+        }
+        if (run_cmd("command -v gh", 3000).isEmpty() == false) run_cmd("gh auth setup-git 2>&1", 8000);
+        if (!run_interactive(QString("git clone --depth 1 -b %1 https://github.com/CarlaUnreal/UnrealEngine.git '%2' 2>&1")
+                                 .arg(ref, engine_path))) {
+            logErr("Clone failed. Check your GitHub account is linked to Epic Games, and that git can sign in "
+                   "(brew install gh && gh auth login), then run this again.");
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool ensure_engine_tools(const QString &engine_path) {
+    if (QFileInfo(engine_path + "/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll").exists()) return true;
+#ifdef Q_OS_MACOS
+    const char *setup = "Setup.command", *gen = "GenerateProjectFiles.command";
+#else
+    const char *setup = "Setup.sh", *gen = "GenerateProjectFiles.sh";
+#endif
+    log("Setting up the engine (downloads its dependencies, then builds its build tool)...");
+    if (!run_interactive(QString("cd '%1' && ./%2 </dev/null 2>&1").arg(engine_path, setup))) {
+        logErr("Engine setup failed."); return false;
+    }
+    if (!run_interactive(QString("cd '%1' && ./%2 2>&1").arg(engine_path, gen))) {
+        logErr("Engine project generation failed."); return false;
+    }
+    return QFileInfo(engine_path + "/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll").exists();
+}
+
 // Unreal 5.5 and every later version (5.8, 5.9, ...) is supported; the version
 // is only read to log it and to warn about a likely branch mismatch.
 static void check_engine(const QString &engine_path, const QString &branch) {
@@ -358,6 +465,59 @@ static void check_engine(const QString &engine_path, const QString &branch) {
         log("  note: CARLA 1.0 is built against Unreal 5.8 or newer.");
     if ((branch == "ue5-dev" || branch == "ue5-dev-mac") && v.major == 5 && v.minor != 5)
         log("  note: this CARLA branch was written for Unreal 5.5.");
+}
+
+
+// CARLA's CMake stops with "Missing CARLA content" without this folder, so a fresh tree needs it.
+static bool ensure_content(const QString &directory, const QString &branch) {
+    const QString content = directory + "/Unreal/CarlaUnreal/Content/Carla";
+    if (QFileInfo(content + "/Blueprints").isDir()) return true;  // the check CARLA's own CMake makes
+    run_cmd("git lfs install --skip-repo 2>&1", 15000);
+    if (QFileInfo(content + "/.git").exists()) {
+        log("Finishing the CARLA content in " + content + " ...");  // a half-written clone: complete it in place
+        if (!run_interactive(QString("git -C '%1' checkout -f HEAD && git -C '%1' lfs pull 2>&1").arg(content))) {
+            logErr("Could not finish the content.");
+            return false;
+        }
+        return true;
+    }
+    log("Cloning the CARLA content (large) into " + content + " ...");
+    const QString ref = branch == "1.0" ? QStringLiteral("-b ue58-dev-carla ") : QString();
+    QDir().mkpath(QFileInfo(content).absolutePath());
+    if (!run_interactive(QString("git clone --progress --depth 1 %1https://bitbucket.org/carla-simulator/carla-content.git '%2' 2>&1")
+                             .arg(ref, content))) {
+        logErr("Content clone failed.");
+        return false;
+    }
+    return true;
+}
+
+// CARLA packages its Python API with `python -m build` and wants numpy. Homebrew and recent Linux
+// distributions mark their Python as externally managed, so pip refuses to install into it: use a private
+// virtual environment instead (no password, nothing outside the cache folder is touched). Returns the Python
+// to build with; on any failure the original one, so the build still gets its chance.
+static QString ensure_python_env(const QString &py) {
+    auto has = [](const QString &exe) {
+        return run_cmd(QString("'%1' -c 'import build, numpy' >/dev/null 2>&1 && echo ok").arg(exe), 30000).endsWith("ok");
+    };
+    if (has(py)) return py;
+    const QString venv = QDir::homePath() + "/.cache/carla-studio/pyenv";
+    const QString vpy = venv + "/bin/python";
+    if (!QFileInfo(vpy).exists()) {
+        log("Creating a private Python environment for CARLA's Python API in " + venv);
+        if (!run_interactive(QString("'%1' -m venv '%2' 2>&1").arg(py, venv))) {
+            logErr("Could not create it (on Debian or Ubuntu: sudo apt install python3-venv). Continuing with " + py);
+            return py;
+        }
+    }
+    if (!has(vpy)) {
+        log("Installing build, numpy, wheel and setuptools into it ...");
+        if (!run_interactive(QString("'%1' -m pip install --upgrade pip build numpy wheel setuptools 2>&1").arg(vpy))) {
+            logErr("pip could not install them (is this machine online?). Continuing with " + py);
+            return py;
+        }
+    }
+    return vpy;
 }
 
 // Native build: run the CMake steps from here instead of CarlaSetup.sh (bash/apt oriented,
@@ -410,17 +570,7 @@ static int build_source_native(const QString &directory, const QString &engine_p
         if (g_patch_only) { log("Patches done (--patch-only): not building."); return 0; }
     }
 #endif
-    if (!QFileInfo(engine_path + "/Engine/Binaries/DotNET/UnrealBuildTool/UnrealBuildTool.dll").exists()) {
-        logErr("UnrealBuildTool is not built in " + engine_path + ".");
-#ifdef Q_OS_MACOS
-        log("  Run GenerateProjectFiles.command there first. On Apple Silicon without Rosetta, "
-            "Grpc.Tools' Intel protoc cannot run: use Grpc.Tools >= 2.85 (macosx_universal) and "
-            "set PROTOBUF_PROTOC and GRPC_PROTOC_PLUGIN to its protoc / grpc_csharp_plugin.");
-#else
-        log("  Run GenerateProjectFiles.sh there first.");
-#endif
-        return 1;
-    }
+    if (!ensure_engine_tools(engine_path)) return 1;
     QString py = python;
 #ifdef Q_OS_MACOS
     if (py.isEmpty()) py = run_cmd("command -v python3.10 2>/dev/null", 3000);
@@ -431,13 +581,15 @@ static int build_source_native(const QString &directory, const QString &engine_p
         logErr("Python not found (pass --python <exe>) - CARLA's package target builds the Python API.");
         return 1;
     }
+    py = ensure_python_env(py);
     // Same rule as the Studio Makefile: all cores, capped at ~2 GB of RAM per job.
 #ifdef Q_OS_MACOS
     const qint64 memGb = run_cmd("sysctl -n hw.memsize 2>/dev/null", 3000).toLongLong() / 1073741824LL;
 #else
     const qint64 memGb = run_cmd("awk '/MemTotal/{print $2}' /proc/meminfo 2>/dev/null", 3000).toLongLong() / 1048576LL;
 #endif
-    const int jobs = qMax(2, qMin(QThread::idealThreadCount(), static_cast<int>(memGb / 2)));
+    const int autoJobs = qMax(2, qMin(QThread::idealThreadCount(), static_cast<int>(memGb / 2)));
+    const int jobs = g_jobs > 0 ? g_jobs : autoJobs;
     const QString build = directory + "/Build";
     const QString env = (env_extra + QStringList{QString("CARLA_UNREAL_ENGINE_PATH='%1'").arg(engine_path)}).join(' ') + " ";
     log(QString("native build: engine=%1 python=%2 jobs=%3").arg(engine_path, py).arg(jobs));
@@ -463,6 +615,11 @@ static int build_source_native(const QString &directory, const QString &engine_p
     return 0;
 }
 
+static int build_source_with_engine(const QString &directory, const QString &branch,
+                                    const QString &engine_path, const QString &dlss,
+                                    const QString &tmpdir, const QString &python,
+                                    const QString &maps);
+
 static int build_source(const QString &directory, const QString &branch,
                         const QString &engine_path, const QString &dlss,
                         const QString &tmpdir, const QString &python,
@@ -473,7 +630,35 @@ static int build_source(const QString &directory, const QString &branch,
         .arg(directory));
 
     if (!ensure_prereqs()) return 1;
+    if (g_prereqs_only) { log("Prerequisites are in place."); return 0; }
+    if (g_prepare_python) {
+        QString py = python.isEmpty() ? run_cmd("command -v python3.10 python3 2>/dev/null | head -1", 3000) : python;
+        if (py.isEmpty()) { logErr("Python not found (pass --python <exe>)."); return 1; }
+        const QString used = ensure_python_env(py);
+        log("Python for the build: " + used);
+        return 0;
+    }
+#ifdef Q_OS_MACOS
+    const bool needEngine = true;
+#else
+    const bool needEngine = g_native;
+#endif
+    QString engine = engine_path;
+    if (needEngine && !ensure_engine(engine, branch)) return 1;
+    return build_source_with_engine(directory, branch, engine, dlss, tmpdir, python, maps);
+}
+
+static int build_source_with_engine(const QString &directory, const QString &branch,
+                                    const QString &engine_path, const QString &dlss,
+                                    const QString &tmpdir, const QString &python,
+                                    const QString &maps) {
     check_engine(engine_path, branch);
+#ifdef Q_OS_MACOS
+    const bool nativeBuild = true;
+#else
+    const bool nativeBuild = g_native;
+#endif
+    if (nativeBuild && !ensure_content(directory, branch)) return 1;
 
     if (g_build_only) {
         log("--build-only: using " + directory + " as is (no clone, no pull).");
@@ -545,6 +730,8 @@ static int build_source(const QString &directory, const QString &branch,
 int carla_cli_setup_main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     const QStringList args = app.arguments();
+    // Homebrew is not on the PATH of a GUI-launched terminal.
+    qputenv("PATH", "/opt/homebrew/bin:/usr/local/bin:" + qgetenv("PATH"));
 
     QString directory;
     QString release;
@@ -578,6 +765,11 @@ int carla_cli_setup_main(int argc, char **argv) {
         else if (a == "--native") {
             g_native = true;
         }
+        else if (a == "--jobs" && i + 1 < args.size()) { g_jobs = qMax(1, args[++i].toInt()); }
+        else if (a == "--yes" || a == "-y") { g_yes = true; }
+        else if (a == "--prereqs-only") { g_prereqs_only = true; }
+        else if (a == "--check") { g_check = true; }
+        else if (a == "--prepare-python") { g_prepare_python = true; }
         else if (a == "--no-patch") {
             g_no_patch = true;
         }
@@ -593,11 +785,11 @@ int carla_cli_setup_main(int argc, char **argv) {
     if (directory.isEmpty()) {
         err() << "Usage:\n"
               << "  carla-studio setup --directory <dir> --release <ver> [--progress]\n"
-              << "  carla-studio build --directory <dir> --branch <branch> [--engine <path>] [--dlss <path|disabled>] [--tmpdir <dir>] [--python <exe>] [--maps </Game/..+..>] [--native] [--no-patch] [--patch-only] [--progress]\n";
+              << "  carla-studio build --directory <dir> --branch <branch> [--engine <path>] [--dlss <path|disabled>] [--tmpdir <dir>] [--python <exe>] [--maps </Game/..+..>] [--native] [--no-patch] [--patch-only] [--jobs <n>] [--yes] [--prereqs-only] [--prepare-python] [--progress]\n";
         return 2;
     }
 
-    if (!branch.isEmpty() || build_only) {
+    if (!branch.isEmpty() || build_only || g_prereqs_only || g_prepare_python) {
         // --build-only uses the directory as it is (no clone), so any branch name is only a label.
         if (branch.isEmpty()) branch = build_only ? QStringLiteral("1.0") : studio::setup::defaultCarlaBranch();
         if (!build_only && !studio::setup::carlaBranchAllowed(branch)) {

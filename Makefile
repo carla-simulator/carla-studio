@@ -30,6 +30,11 @@ else
 endif
 
 _STUDIO := carla-studio-$(_PLATFORM)-$(_ARCH)$(_APP_EXT)
+_VERSION := $(shell sed -n 's/.*CARLA_STUDIO_VERSION "\([0-9.]*\)".*/\1/p' src/CMakeLists.txt | head -1)
+ifeq ($(_OS), Darwin)
+# macOS: one real bundle named after the version, and carla-studio.app as a link to it.
+_STUDIO := carla-studio-v$(subst .,-,$(_VERSION)).app
+endif
 _CLI    := carla-studio-test-suite-$(_PLATFORM)-$(_ARCH)$(_EXT)
 
 ifdef CARLA_DIR
@@ -123,12 +128,19 @@ _CARLA += -DCARLA_INSTALL_DIR="$(CARLA_INSTALL_DIR)"
 endif
 
 _build: $(BUILD)/CMakeCache.txt
+	@# a previous run leaves carla-studio.app as a link; rebuild it as a real bundle first
+	@if [ -L "$(BUILD)/carla-studio.app" ]; then rm "$(BUILD)/carla-studio.app"; fi
 	cmake --build "$(BUILD)" --target carla-studio -j$(JOBS)
 
 ifeq ($(_PLATFORM), macos)
+# Homebrew keeps some Qt frameworks (QtSvg, QtPdf, QtVirtualKeyboard, used by optional Qt plugins) in its
+# own lib folder, which macdeployqt does not search by itself. The first pass copies the plugins (quietly,
+# it cannot resolve those yet); the second one, given that folder, resolves and bundles them.
+_BREW_LIB := $(shell brew --prefix 2>/dev/null || echo /opt/homebrew)/lib
 _deploy: _build
 	@command -v macdeployqt >/dev/null 2>&1 \
-	  && macdeployqt "$(BUILD)/carla-studio.app" \
+	  && { macdeployqt "$(BUILD)/carla-studio.app" -verbose=0 >/dev/null 2>&1; \
+	       macdeployqt "$(BUILD)/carla-studio.app" -libpath="$(_BREW_LIB)"; } \
 	  || echo "[!] macdeployqt not found - Qt libs not bundled"
 	@# macdeployqt bundles only the cocoa platform. Add Qt's offscreen platform too, so screenshot
 	@# capture and the CLI automation also run where there is no window server (SSH, CI), then re-sign.
@@ -140,7 +152,9 @@ _deploy: _build
 	  && codesign --force --deep --sign - "$(BUILD)/carla-studio.app" >/dev/null 2>&1 \
 	  && echo "[deploy] added offscreen platform plugin"; \
 	else echo "[!] offscreen platform plugin not found - capture needs a window server on this Mac"; fi
-	cp -r "$(BUILD)/carla-studio.app" "$(BUILD)/$(_STUDIO)"
+	@# ditto keeps the framework symlinks and the signature; cp -r would follow them and break the bundle.
+	rm -rf "$(BUILD)/$(_STUDIO)" && ditto "$(BUILD)/carla-studio.app" "$(BUILD)/$(_STUDIO)"
+	rm -rf "$(BUILD)/carla-studio.app" && ln -s "$(_STUDIO)" "$(BUILD)/carla-studio.app"
 
 else ifeq ($(_PLATFORM), windows)
 _deploy: _build

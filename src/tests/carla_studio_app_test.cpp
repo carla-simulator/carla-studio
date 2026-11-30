@@ -14,6 +14,8 @@
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QTextStream>
+#include <QGuiApplication>
+#include <QProgressBar>
 #include <QSet>
 #include <QVector>
 #include <QVector3D>
@@ -45,6 +47,9 @@
 #include "vehicle/import/name_sanitizer.h"
 #include "vehicle/import/obj_sanitizer.h"
 #include "vehicle/import/vehicle_spec.h"
+#include "setup/build_progress.h"
+#include "setup/setup_wizard_dialog.h"
+#include "utils/system_stats.h"
 
 namespace {
 
@@ -1422,6 +1427,104 @@ private slots:
     mgr.pollOnce();
     QCOMPARE(mgr.deviceCount(), 0);
     QCOMPARE(devicesSpy.count(), 3);
+  }
+
+  void system_stats_parsers() {
+    namespace st = carla_studio_stats;
+    qint64 ppid = 0;
+    double ticks = 0;
+    QVERIFY(st::parseProcStat("1234 (my (odd) name) S 77 1 1 0 -1 4194304 100 0 0 0 150 50 0 0 20 0 1 0 1 1 1", ppid, ticks));
+    QCOMPARE(ppid, qint64(77));
+    QCOMPARE(ticks, 200.0);                                    // utime + stime
+    QVERIFY(!st::parseProcStat("garbage", ppid, ticks));
+    const auto pmon = st::parseNvidiaPmon("# gpu pid type sm mem enc dec command\n    0 4242 C 37 12 - - CarlaUnreal\n    0 99 G - - - - Xorg\n");
+    QCOMPARE(pmon.value(4242), 37.0);
+    QVERIFY(!pmon.contains(99));
+    const QString ioreg =
+      "    | |   |   |     \"AppUsage\" = ({\"API\"=\"Metal\",\"accumulatedGPUTime\"=2000000000},{\"API\"=\"Metal\",\"accumulatedGPUTime\"=500000000})\n"
+      "    | |   |   |     \"IOUserClientCreator\" = \"pid 431, WindowServer\"\n"
+      "    | |   |   |     \"IOUserClientCreator\" = \"pid 5, idle\"\n"
+      "  | |   \"model\" = \"Apple M5 Max\"\n";
+    const auto gpu = st::parseIoregGpuSeconds(ioreg);
+    QCOMPARE(gpu.value(431), 2.5);
+    QVERIFY(!gpu.contains(5));
+  }
+
+  void system_stats_counts_only_the_chosen_process_tree() {
+    namespace st = carla_studio_stats;
+    // 10 -> 11 -> 12 is one tree, 20 is unrelated, 30 is gone from the table.
+    const QHash<qint64, qint64> parentOf{{10, 1}, {11, 10}, {12, 11}, {20, 1}};
+    QList<qint64> got = st::descendantsOf({10, 30}, parentOf);
+    std::sort(got.begin(), got.end());
+    QCOMPARE(got, (QList<qint64>{10, 11, 12}));
+    QVERIFY(st::descendantsOf({}, parentOf).isEmpty());
+  }
+
+  void system_sampler_measures_a_busy_child_not_the_machine() {
+    // A child that burns one core must show about one core; this test process stays near idle.
+    QProcess busy;
+    busy.start("/bin/sh", {"-c", "while :; do :; done"});
+    QVERIFY(busy.waitForStarted(3000));
+    carla_studio_stats::ProcessSampler sampler;
+    (void)sampler.sample({busy.processId()});
+    QTest::qWait(1500);
+    const auto mine = sampler.sample({busy.processId()});
+    busy.kill();                                               // the test's own tree includes its children
+    busy.waitForFinished(3000);
+    carla_studio_stats::ProcessSampler other;
+    (void)other.sample({QCoreApplication::applicationPid()});
+    QTest::qWait(1000);
+    const auto self = other.sample({QCoreApplication::applicationPid()});
+#if defined(Q_OS_MACOS) || defined(Q_OS_LINUX)
+    QVERIFY(mine.valid && mine.processes >= 1);
+    QVERIFY2(mine.cores > 0.6 && mine.cores < 1.6, qPrintable(QString::number(mine.cores)));
+    QVERIFY2(self.cores < 0.6, qPrintable(QString::number(self.cores)));        // not the whole machine
+    QVERIFY(mine.memGb > 0 && mine.memGb < 1.0);                                // a shell, not the machine's RAM
+#endif
+    QVERIFY(mine.gpuPct <= 100);
+  }
+
+  void build_progress_reads_ninja_and_unreal_lines() {
+    namespace sw = carla_studio::setup_wizard;
+    const auto ue = sw::parseBuildProgress("[2158/2839] Compile [Apple] hoa_rotator_node.cc");
+    QVERIFY(ue.valid() && ue.unreal);
+    QCOMPARE(ue.done, 2158);
+    QCOMPARE(ue.total, 2839);
+    const auto link = sw::parseBuildProgress("[2382/2839] Link [Apple] libUnrealEditor-TurnkeySupport.dylib");
+    QVERIFY(link.valid() && link.unreal);
+    const auto ninja = sw::parseBuildProgress("[165/309] Building CXX object LibCarla/CMakeFiles/carla-client.dir/source/carla/StringUtil.cpp.o");
+    QVERIFY(ninja.valid() && !ninja.unreal);
+    QVERIFY(!sw::parseBuildProgress("[setup] Building target carla-client ...").valid());
+    QVERIFY(!sw::parseBuildProgress("Total time in Unreal Build Accelerator local executor: 1150.60 seconds").valid());
+    QVERIFY(!sw::parseBuildProgress("[9/5] impossible").valid());                      // done past total
+    QCOMPARE(sw::formatDuration(3900), QString("1h 05m"));
+    QCOMPARE(sw::formatDuration(420), QString("7m"));
+    QCOMPARE(sw::formatDuration(40), QString("40s"));
+  }
+
+  void setup_wizard_build_monitor_shows_progress_and_load() {
+    if (QGuiApplication::platformName() == QLatin1String("minimal")) QSKIP("needs a display or the offscreen platform");
+    carla_studio::setup_wizard::SetupWizardDialog dlg([](const QString &) {}, 1);
+    dlg.show();
+    QTest::qWait(2400);                                    // the load bars refresh once a second while it is visible
+    QProgressBar *progress = nullptr;
+    bool cpu = false, mem = false;
+    for (QProgressBar *b : dlg.findChildren<QProgressBar *>()) {
+      if (b->maximum() == 1000) progress = b;
+      if (b->format() == "CPU: no build running") cpu = true;       // idle: nothing of the build to measure,
+      if (b->format() == "Memory: no build running") mem = true;    // and never the whole machine's load
+    }
+    QVERIFY2(progress, "no progress bar");
+    QCOMPARE(progress->format(), QString("Idle"));
+    QVERIFY2(cpu && mem, "the load bars should say no build is running");
+    // Lines from a real build: Unreal's counter drives the bar, and ninja's outer one does not take it over.
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "on_build_line", Q_ARG(QString, "[2158/2839] Compile [Apple] hoa_rotator_node.cc")));
+    QCOMPARE(progress->format(), QString("2158 / 2839   (76.0%)"));
+    QCOMPARE(progress->value(), 760);
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "on_build_line", Q_ARG(QString, "[7/10] cd /x/Build/Unreal && cmake -E env Build.sh")));
+    QCOMPARE(progress->format(), QString("2158 / 2839   (76.0%)"));
+    QVERIFY(QMetaObject::invokeMethod(&dlg, "on_build_line", Q_ARG(QString, "Result: Succeeded")));   // ordinary lines change nothing
+    QCOMPARE(progress->value(), 760);
   }
 };
 

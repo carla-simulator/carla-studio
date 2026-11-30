@@ -221,6 +221,7 @@ target_link_libraries (
 add_library (
   carla-studio-utils STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/utils/resource_fit.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/utils/system_stats.cpp
 )
 
 target_include_directories (
@@ -288,12 +289,14 @@ target_link_libraries (
 add_library (
   carla-studio-integ STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/integrations/hf/hugging_face.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/integrations/auth/github_auth.cpp
 )
 
 target_include_directories (
   carla-studio-integ PUBLIC
   ${CARLA_STUDIO_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/integrations/hf
+  ${CMAKE_CURRENT_SOURCE_DIR}/integrations/auth
 )
 
 target_link_libraries (
@@ -319,10 +322,18 @@ target_include_directories (
   ${CARLA_STUDIO_SOURCE_DIR}
 )
 
+# Where this Studio was built from, so the wizard can rebuild Studio against a CARLA tree it just built.
+target_compile_definitions (
+  carla-studio-setup-wizard PRIVATE
+  "CARLA_STUDIO_REPO_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
+)
+
 target_link_libraries (
   carla-studio-setup-wizard PUBLIC
   ${CARLA_STUDIO_QT_WIDGETS_TARGET}
   ${CARLA_STUDIO_QT_NETWORK_TARGET}
+  carla-studio-integ     # the sign-in buttons store their tokens through it
+  carla-studio-utils     # the build monitor's CPU, memory and GPU readings
 )
 
 add_library (
@@ -581,6 +592,11 @@ target_sources (carla-studio PRIVATE
 )
 
 if (APPLE)
+  # The static libraries reference each other, so the linker sees some twice; that is intended.
+  target_link_options (carla-studio PRIVATE -Wl,-no_warn_duplicate_libraries)
+endif ()
+
+if (APPLE)
   # Inside a .app, Contents/MacOS may only hold signed code; data goes to Resources.
   set (CARLA_STUDIO_CFG_DIR "$<TARGET_FILE_DIR:carla-studio>/../Resources/cfg")
 else ()
@@ -644,7 +660,8 @@ if (TARGET carla-client)
     endif ()
   endforeach ()
 else ()
-  carla_warning ("carla-client target is unavailable; configure from the CARLA workspace root with BUILD_CARLA_CLIENT=ON and BUILD_CARLA_STUDIO=ON for full LibCarla integration.")
+  # A standalone build is normal; libCARLA is optional (make all CARLA_DIR=...).
+  message (STATUS "CARLA: libCARLA not linked (standalone build, using the Python API driver).")
 endif ()
 
 if (CARLA_STUDIO_QT3D_AVAILABLE)

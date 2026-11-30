@@ -72,6 +72,7 @@
 #include <QJsonParseError>
 #include <QSet>
 #include <QSettings>
+#include "integrations/auth/github_auth.h"
 #include <chrono>
 #include <thread>
 #include <QPalette>
@@ -359,6 +360,7 @@ private:
 #endif
 
 #include "traffic/player_slots.h"
+#include "utils/system_stats.h"
 #include "sensors/camera_presets.h"
 #include "sensors/bandwidth_bar.h"
 #include <QInputDialog>
@@ -3846,8 +3848,6 @@ int main(int argc, char *argv[]) {
   qint64  remoteGpuLastMemUsedMiB = -1;
   qint64  remoteGpuLastMemTotalMiB = -1;
   // Local /proc CPU sampling state
-  qint64  localCpuPrevIdle  = 0;
-  qint64  localCpuPrevTotal = 0;
   // carla-studio self-CPU sampling (/proc/self/stat jiffies)
   qint64  selfCpuPrevJiffies = 0;
   qint64  selfCpuPrevWallMs  = 0;
@@ -3873,95 +3873,40 @@ int main(int argc, char *argv[]) {
     gpuCard->setVisible(isRemote);
     netCard->setVisible(isRemote);
 
-    // ── Local machine /proc stats (always updated regardless of remote) ─────
-    {
-      // CPU from /proc/stat
-      QFile cpuF("/proc/stat");
-      if (cpuF.open(QIODevice::ReadOnly)) {
-        const QString ln = QString::fromLocal8Bit(cpuF.readLine()).trimmed();
-        if (ln.startsWith("cpu ")) {
-          const QStringList tok = ln.mid(4).split(' ', Qt::SkipEmptyParts);
-          if (tok.size() >= 4) {
-            const qint64 user  = tok[0].toLongLong();
-            const qint64 nice  = tok[1].toLongLong();
-            const qint64 sys   = tok[2].toLongLong();
-            const qint64 idle  = tok[3].toLongLong();
-            qint64 total = user + nice + sys + idle;
-            for (int i = 4; i < tok.size(); ++i) total += tok[i].toLongLong();
-            if (localCpuPrevTotal > 0) {
-              const qint64 diffIdle  = idle  - localCpuPrevIdle;
-              const qint64 diffTotal = total - localCpuPrevTotal;
-              const double pct = (diffTotal > 0)
-                ? (1.0 - double(diffIdle) / double(diffTotal)) * 100.0 : 0.0;
-              totalCpuBarL->setValue(int(pct));
-              cpuValueLabelL->setText(QString("%1%").arg(pct, 0, 'f', 1));
-              cpuSubLabelL->setText(QString("≈ %1 cores").arg(
-                pct / 100.0 * QThread::idealThreadCount(), 0, 'f', 1));
-              cpuSparklineL->addSample(pct);
-            } else {
-              cpuValueLabelL->setText(QStringLiteral("…"));
-            }
-            localCpuPrevIdle  = idle;
-            localCpuPrevTotal = total;
-          }
-        }
+    // ── Local usage: Studio itself and the processes it started, not the whole machine ──
+    if (!isRemote) {
+      static carla_studio_stats::ProcessSampler localSampler;
+      QList<qint64> roots;
+      roots << QCoreApplication::applicationPid();
+      for (qint64 pid : trackedCarlaPids) roots << pid;
+      const carla_studio_stats::Usage u = localSampler.sample(roots);
+      const QString who = QString("Studio and the %1 process(es) it started or runs").arg(std::max(0, u.processes - 1));
+      for (QWidget *w : {static_cast<QWidget *>(cpuCardL), static_cast<QWidget *>(memCardL), static_cast<QWidget *>(gpuCardL)})
+        if (w) w->setToolTip(who);
+      if (u.valid) {
+        totalCpuBarL->setValue(int(u.cpuPct));
+        cpuValueLabelL->setText(QString("%1%").arg(u.cpuPct, 0, 'f', 1));
+        cpuSubLabelL->setText(QString("≈ %1 cores").arg(u.cores, 0, 'f', 1));
+        cpuSparklineL->addSample(u.cpuPct);
+      } else {
+        cpuValueLabelL->setText(QStringLiteral("…"));
       }
-      // MEM from /proc/meminfo (readAll + regex — avoids line-read timing issues)
-      {
-        QFile memF("/proc/meminfo");
-        if (memF.open(QIODevice::ReadOnly)) {
-          const QString content = QString::fromLocal8Bit(memF.readAll());
-          static const QRegularExpression reTot(R"(MemTotal:\s+(\d+))");
-          static const QRegularExpression reAvail(R"(MemAvailable:\s+(\d+))");
-          const auto mTot   = reTot.match(content);
-          const auto mAvail = reAvail.match(content);
-          if (mTot.hasMatch() && mAvail.hasMatch()) {
-            const qint64 memTotal = mTot.captured(1).toLongLong();
-            const qint64 memAvail = mAvail.captured(1).toLongLong();
-            if (memTotal > 0) {
-              const double pct    = (1.0 - double(memAvail) / double(memTotal)) * 100.0;
-              const double usedGB = double(memTotal - memAvail) / 1048576.0;
-              const double totGB  = double(memTotal) / 1048576.0;
-              totalMemBarL->setValue(int(pct));
-              memValueLabelL->setText(QString("%1 GB").arg(usedGB, 0, 'f', 1));
-              memSubLabelL->setText(QString("%1 / %2 GB  (%3%)")
-                .arg(usedGB, 0, 'f', 1).arg(totGB, 0, 'f', 1).arg(pct, 0, 'f', 1));
-              memSparklineL->addSample(pct);
-            }
-          }
-        }
-      }
-    }  // ── end local /proc stats block ──────────────────────────────────
-
-      // GPU (L) from local nvidia-smi (non-blocking, 500ms max).
-      // Skip while in remote runtime to avoid excessive local probe churn.
-      if (!isRemote) {
-        QProcess localGpu;
-        localGpu.start("nvidia-smi",
-          {"--query-gpu=utilization.gpu,memory.used,memory.total",
-           "--format=csv,noheader,nounits"});
-        if (localGpu.waitForFinished(500)) {
-          const QStringList gp = QString::fromLocal8Bit(
-            localGpu.readAllStandardOutput()).trimmed().split(',');
-          if (gp.size() >= 3) {
-            const double gUtil  = gp[0].trimmed().toDouble();
-            const double gUsed  = gp[1].trimmed().toDouble();
-            const double gTotal = gp[2].trimmed().toDouble();
-            totalGpuBarL->setValue(static_cast<int>(gUtil));
-            gpuValueLabelL->setText(QString("%1%").arg(gUtil, 0, 'f', 1));
-            gpuSubLabelL->setText(QString("%1 / %2 MiB")
-              .arg(qint64(gUsed)).arg(qint64(gTotal)));
-            gpuSparklineL->addSample(gUtil);
-          }
-        } else {
-          localGpu.kill();
-          localGpu.waitForFinished(500);
-          gpuValueLabelL->setText(QStringLiteral("n/a"));
-        }
+      totalMemBarL->setValue(int(u.memPct));
+      memValueLabelL->setText(QString("%1 GB").arg(u.memGb, 0, 'f', 1));
+      memSubLabelL->setText(QString("%1 / %2 GB  (%3%)").arg(u.memGb, 0, 'f', 1).arg(u.memTotalGb, 0, 'f', 0).arg(u.memPct, 0, 'f', 1));
+      memSparklineL->addSample(u.memPct);
+      if (u.gpuPct >= 0) {
+        totalGpuBarL->setValue(int(u.gpuPct));
+        gpuValueLabelL->setText(QString("%1%").arg(u.gpuPct, 0, 'f', 1));
+        gpuSubLabelL->setText(u.gpuName);
+        gpuSparklineL->addSample(u.gpuPct);
       } else {
         gpuValueLabelL->setText(QStringLiteral("n/a"));
-        gpuSubLabelL->setText(QStringLiteral("remote runtime"));
       }
+    } else {
+      gpuValueLabelL->setText(QStringLiteral("n/a"));
+      gpuSubLabelL->setText(QStringLiteral("remote runtime"));
+    }
     if (!isRemote) discoverCarlaSimPids();
     totalCpuBar->setValue(0);
     totalMemBar->setValue(0);
@@ -6211,7 +6156,7 @@ int main(int argc, char *argv[]) {
     QStringList args;
     args << "-fsSL"
          << "-H" << "Accept: application/vnd.github+json";
-    const QString gh_token = QString::fromLocal8Bit(qgetenv("GITHUB_TOKEN")).trimmed();
+    const QString gh_token = carla_studio::integrations::auth::github_token();
     if (!gh_token.isEmpty()) {
       args << "-H" << QStringLiteral("Authorization: Bearer %1").arg(gh_token);
     }
