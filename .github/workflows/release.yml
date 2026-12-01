@@ -1,0 +1,171 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+jobs:
+  release-info:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check tag against project version
+        id: version
+        shell: bash
+        run: |
+          version="$(sed -nE 's/^[[:space:]]*set[[:space:]]*\([[:space:]]*CARLA_STUDIO_VERSION[[:space:]]+"([^"]+)"\).*/\1/p' src/CMakeLists.txt | head -n 1)"
+          if [[ -z "$version" ]]; then
+            echo "Could not read CARLA_STUDIO_VERSION from src/CMakeLists.txt" >&2
+            exit 1
+          fi
+          if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match project version v$version" >&2
+            exit 1
+          fi
+          echo "value=$version" >> "$GITHUB_OUTPUT"
+
+  package:
+    name: Package ${{ matrix.platform }}
+    needs: release-info
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux
+            runner: ubuntu-24.04
+          - platform: macos
+            runner: macos-latest
+          - platform: windows
+            runner: windows-2022
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ make qt6-base-dev qt6-3d-dev
+
+      - name: Install macOS dependencies
+        if: matrix.platform == 'macos'
+        run: |
+          brew install qt boost
+          echo "$(brew --prefix qt)/bin" >> "$GITHUB_PATH"
+          echo "CMAKE_PREFIX_PATH=$(brew --prefix qt)" >> "$GITHUB_ENV"
+          echo "QT_QPA_PLATFORM=offscreen" >> "$GITHUB_ENV"
+
+      - name: Install Windows Qt
+        if: matrix.platform == 'windows'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: 6.8.3
+          host: windows
+          target: desktop
+          arch: win64_msvc2022_64
+          modules: qt3d
+          cache: true
+
+      - name: Test and package Linux
+        if: matrix.platform == 'linux'
+        env:
+          VERSION: ${{ needs.release-info.outputs.version }}
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          make test
+          make
+          package="carla-studio-linux-v${VERSION}"
+          package_dir="${RUNNER_TEMP}/${package}"
+          mkdir -p "$package_dir" dist
+          cp "app/carla-studio-linux-$(uname -m)" "${package_dir}/carla-studio"
+          cp -R app/cfg "${package_dir}/cfg"
+          cp LICENSE CITATION.cff "${package_dir}/"
+          cp docs/THIRD_PARTY.md "${package_dir}/"
+          tar -czf "dist/${package}.tar.gz" -C "$RUNNER_TEMP" "$package"
+
+      - name: Test and package macOS
+        if: matrix.platform == 'macos'
+        env:
+          VERSION: ${{ needs.release-info.outputs.version }}
+        run: |
+          make test
+          make
+          bundle="$(find app -maxdepth 1 -type d -name 'carla-studio*.app' -print -quit)"
+          if [[ -z "$bundle" ]]; then
+            echo "No macOS .app bundle was created" >&2
+            exit 1
+          fi
+          staged_bundle="$RUNNER_TEMP/carla-studio-v${VERSION}.app"
+          ditto "$bundle" "$staged_bundle"
+          mkdir -p dist
+          ditto -c -k --sequesterRsrc --keepParent \
+            "$staged_bundle" \
+            "dist/carla-studio-macos-v${VERSION}.zip"
+
+      - name: Configure Windows
+        if: matrix.platform == 'windows'
+        run: cmake -S src -B build -A x64 -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
+
+      - name: Build and test Windows
+        if: matrix.platform == 'windows'
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          cmake --build build --config Release --target carla-studio carla-studio-tests carla-studio-test-suite --parallel 2
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Package Windows
+        if: matrix.platform == 'windows'
+        env:
+          VERSION: ${{ needs.release-info.outputs.version }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'carla-studio'
+          New-Item -ItemType Directory -Force -Path $stage, dist | Out-Null
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'build/Release/carla-studio.exe'
+          Copy-Item $exe $stage
+          Copy-Item (Join-Path $env:GITHUB_WORKSPACE 'build/Release/cfg') $stage -Recurse
+          & (Join-Path $env:QT_ROOT_DIR 'bin/windeployqt.exe') --release --no-translations --compiler-runtime --dir $stage $exe
+          if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+          }
+          Copy-Item LICENSE, CITATION.cff, docs/THIRD_PARTY.md $stage
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath "dist/carla-studio-windows-v$env:VERSION.zip" -CompressionLevel Optimal
+
+      - name: Upload platform package
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    needs: [release-info, package]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: CARLA Studio v${{ needs.release-info.outputs.version }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*

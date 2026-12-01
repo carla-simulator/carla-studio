@@ -226,21 +226,34 @@ cmake --build . -j$(nproc)
 
 ## CI/CD Integration
 
-### GitHub Actions
-```yaml
-- name: Build CARLA Studio
-  run: |
-    make CARLA_DIR=/tmp/carla
+GitHub Actions uses hosted Linux and Windows runners for pull-request checks. A
+version tag (`vX.Y.Z`) that matches `CARLA_STUDIO_VERSION` in
+`src/CMakeLists.txt` builds and tests Linux, macOS, and Windows, then publishes
+one release asset per platform:
+
+- `carla-studio-linux-vX.Y.Z.tar.gz` contains the Linux executable, its `cfg`
+  files, and license information. Qt runtime libraries are not bundled on Linux.
+- `carla-studio-macos-vX.Y.Z.zip` contains the versioned `.app` bundle. The
+  unversioned `carla-studio.app` symlink is not included.
+- `carla-studio-windows-vX.Y.Z.zip` contains the executable, Qt runtime
+  dependencies, configuration, and license information.
+
+The macOS `.app` is a directory bundle, so it must be archived to attach it as a
+GitHub Release asset. The ZIP preserves the single app bundle; it is not an
+additional app or installer.
+
+To publish a release after merging the version's changes:
+
+```bash
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-### Jenkins
-```groovy
-stage('Build Studio') {
-  steps {
-    sh 'make CARLA_DIR=${CARLA_HOME}'
-  }
-}
-```
+The repository must allow GitHub Actions to create releases with
+`contents: write` permission. GitHub-hosted runner selection is configured in
+the workflow with `runs-on`; repository contributors do not need to own the
+organization to select hosted Linux, Windows, or macOS runners. Organization
+policy may still restrict Actions or release permissions.
 
 ## Verification
 
