@@ -141,7 +141,12 @@ int main(int argc, char *argv[]) {
             QTextStream(stdout) << "[test-suite] skipping --update-documentation (GUI tests did not pass)\n";
         } else {
             const QString screenshotsDir = repoRoot + "/docs/usage/tabs";
-            const bool captured = captureScreenshots(bin_dir + "/carla-studio",
+#ifdef CARLA_STUDIO_BINARY_PATH
+            const QString studioBin = QStringLiteral(CARLA_STUDIO_BINARY_PATH);
+#else
+            const QString studioBin = bin_dir + "/carla-studio";
+#endif
+            const bool captured = captureScreenshots(studioBin,
                                                      screenshotsDir, display);
             if (captured) {
                 patchUsageMd(repoRoot + "/docs/USAGE.md", screenshotsDir, repoRoot);
