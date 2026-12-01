@@ -71,7 +71,9 @@
 #include <chrono>
 #include <thread>
 #include <QPalette>
+#include <QPointer>
 #include <QStyleFactory>
+#include <QStyleHints>
 #include <QImage>
 #include <QPixmap>
 #include <QMetaObject>
@@ -214,6 +216,13 @@ private:
 #include <sys/ioctl.h>
 #include <unistd.h>
 #define CARLA_STUDIO_HAS_LINUX_JOYSTICK 1
+#endif
+
+#if defined(__APPLE__)
+#include <ctime>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include "utils/platform_proc.h"
@@ -2271,11 +2280,14 @@ int main(int argc, char *argv[]) {
   bool l1Pressed = false, r1Pressed = false;
   bool l3Pressed = false, r3Pressed = false;
   bool dpadUpPressed = false, dpadDownPressed = false, dpadLeftPressed = false, dpadRightPressed = false;
+#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
   int jsFd = -1;
   QString jsName;
+#endif
   std::vector<QWidget *> joystickMirrorWindows;
   std::vector<QLabel *> joystickMirrorTelemetryLabels;
 
+#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
   auto scanJoystickDevices = [&]() -> QStringList {
     QStringList names;
 #ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
@@ -2338,6 +2350,7 @@ int main(int argc, char *argv[]) {
       joystickMirrorTelemetryLabels.push_back(mirrorTelemetry);
     }
   };
+#endif
 
   auto updateTelemetry = [&]() {
     leftUpLabel->setText("↑");
@@ -2933,7 +2946,7 @@ int main(int argc, char *argv[]) {
     QMap<qint64, double> gpuMemPctByPid;
     QMap<qint64, qint64> gpuMemMiBByPid;
 
-#if !defined(Q_OS_MAC) && !defined(__APPLE__)
+#if !defined(__APPLE__)
     {
       QProcess smProbe;
       smProbe.start("/bin/bash", QStringList() << "-lc"
@@ -4292,7 +4305,7 @@ int main(int argc, char *argv[]) {
       {"CarlaUE4.exe",                   false},
       {"WindowsNoEditor/CarlaUE4.exe",   false},
     };
-#elif defined(Q_OS_MACOS) || defined(Q_OS_MAC)
+#elif defined(__APPLE__)
     static const Candidate kCandidates[] = {
       {"CarlaUE4.app/Contents/MacOS/CarlaUE4", false},
       {"CarlaUE5.app/Contents/MacOS/CarlaUE5", false},
@@ -4430,7 +4443,7 @@ int main(int argc, char *argv[]) {
         }
       }
 
-      QTimer::singleShot(launchDelayMs, &window, [=, &window]() {
+      QTimer::singleShot(launchDelayMs, &window, [=]() {
         launchSelectedDriverMode(rootPath, target, launchPort, scenarioName);
       });
 
@@ -4489,7 +4502,7 @@ int main(int argc, char *argv[]) {
     } else {
     }
 
-    QTimer::singleShot(1500, &window, [=, &window]() {
+    QTimer::singleShot(1500, &window, [=]() {
       int detectedPort = scanCarlaPort();
       if (detectedPort > 0) {
         portSpin->setValue(detectedPort);
@@ -8451,7 +8464,7 @@ int main(int argc, char *argv[]) {
   applyL5InputLockout(saeBtnGroup->checkedId());
 
   if (l1LaneKeepBtn && l1AccBtn) {
-    auto onL1FeaturePicked = [&, l1LaneKeepBtn, l1AccBtn]() {
+    auto onL1FeaturePicked = [&, l1LaneKeepBtn]() {
       l1FeatureIsLaneKeep = l1LaneKeepBtn->isChecked();
       QSettings().setValue("actuate/sae_l1_feature",
                            l1FeatureIsLaneKeep ? "lanekeep" : "acc");
@@ -11010,6 +11023,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(mapLoadBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#endif
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     const QString m = mapCombo->currentText();
     if (m.isEmpty() || m.startsWith("(")) {
@@ -11028,6 +11044,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(mapReloadBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#endif
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     auto c = scenarioConnectClient();
     if (!c) return;
@@ -11080,6 +11099,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(xodrImportBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#endif
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     const QString path = xodrPath->text().trimmed();
     if (path.isEmpty()) { scenarioLogLine("✗ no XODR file selected"); return; }
@@ -11102,6 +11124,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(xodrExportBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#endif
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     auto c = scenarioConnectClient();
     if (!c) return;
@@ -13097,7 +13122,7 @@ int main(int argc, char *argv[]) {
     }
     if (s.cpu.isEmpty()) s.cpu = "n/a";
 
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(__APPLE__)
     s.gpu = run_cmd(
       "system_profiler SPDisplaysDataType 2>/dev/null "
       "| awk -F': *' '/Chipset Model:/ { name=$2 } "

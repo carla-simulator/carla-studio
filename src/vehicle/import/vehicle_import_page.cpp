@@ -1047,7 +1047,7 @@ void VehicleImportPage::on_import() {
     capturedRR = QVector3D(m_detected_spec->wheels[3].x, m_detected_spec->wheels[3].y, m_detected_spec->wheels[3].z);
   }
 
-  auto sendNow = [=]() {
+  auto sendNow = [=, this]() {
     if (!log_ptr) return;
     log_ptr->appendPlainText(QString("[%1]  Sending spec to UE Editor…").arg(stamp()));
     if (statusPtr) statusPtr->setText("UE Editor: sending …");
@@ -1055,9 +1055,9 @@ void VehicleImportPage::on_import() {
       progressPtr->setRange(0, 0);
       progressPtr->setFormat("importing in UE Editor…");
     }
-    Q_UNUSED(QtConcurrent::run([=]() {
+    Q_UNUSED(QtConcurrent::run([=, this]() {
       const QString response = send_json(spec);
-      QMetaObject::invokeMethod(qApp, [=]() {
+      QMetaObject::invokeMethod(qApp, [=, this]() {
         if (!log_ptr) return;
         if (btn_ptr) btn_ptr->setEnabled(true);
         if (progressPtr) progressPtr->setRange(0, 100);
@@ -1317,7 +1317,7 @@ void VehicleImportPage::on_drop() {
   const QString            model     = reg.model;
 
   QPointer<QProgressBar> progPtr = m_progress;
-  Q_UNUSED(QtConcurrent::run([=]() {
+  Q_UNUSED(QtConcurrent::run([=, this]() {
     RegisterResult rr;
     DeployResult   dr;
     SpawnResult    sr;
@@ -1369,7 +1369,7 @@ void VehicleImportPage::on_drop() {
       unhandled = "unknown C++ exception";
     }
 
-    QMetaObject::invokeMethod(qApp, [=]() {
+    QMetaObject::invokeMethod(qApp, [=, this]() {
       if (!unhandled.isEmpty()) {
         if (log_ptr) log_ptr->appendPlainText(QString(
           "[%1]  Drive: caught %2 - likely API mismatch between this Studio's "
@@ -1566,7 +1566,7 @@ void VehicleImportPage::on_export() {
   QPointer<QPlainTextEdit> log_ptr  = m_log;
   const QString            engineRoot = qEnvironmentVariable("CARLA_UNREAL_ENGINE_PATH");
 
-  Q_UNUSED(QtConcurrent::run([=]() {
+  Q_UNUSED(QtConcurrent::run([=, this]() {
     DeployResult dr;
     QString unhandled;
     try {
@@ -1612,7 +1612,7 @@ void VehicleImportPage::on_export() {
       }
     }
 
-    QMetaObject::invokeMethod(qApp, [=]() {
+    QMetaObject::invokeMethod(qApp, [=, this]() {
       if (btn_ptr) btn_ptr->setEnabled(true);
       if (!log_ptr) return;
       if (!unhandled.isEmpty()) {

@@ -1,8 +1,41 @@
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   cmake_minimum_required (VERSION 3.16)
-  project (carla_studio_app LANGUAGES CXX)
+  if (CARLA_DIR)
+    project (carla_studio_app LANGUAGES C CXX ASM)
+  else ()
+    project (carla_studio_app LANGUAGES CXX)
+  endif ()
   get_filename_component (CARLA_WORKSPACE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 endif ()
+
+if (CARLA_DIR AND NOT TARGET carla-client)
+  if (NOT IS_DIRECTORY "${CARLA_DIR}" OR
+      NOT EXISTS "${CARLA_DIR}/CMakeLists.txt" OR
+      NOT IS_DIRECTORY "${CARLA_DIR}/LibCarla")
+    message (FATAL_ERROR "CARLA_DIR must point to a CARLA source tree: ${CARLA_DIR}")
+  endif ()
+  if (CMAKE_VERSION VERSION_LESS 3.27.2)
+    message (FATAL_ERROR "Building with CARLA 1.0 requires CMake 3.27.2 or newer.")
+  endif ()
+
+  set (BUILD_CARLA_CLIENT ON CACHE BOOL "" FORCE)
+  set (BUILD_CARLA_SERVER OFF CACHE BOOL "" FORCE)
+  set (BUILD_LIBCARLA_TESTS OFF CACHE BOOL "" FORCE)
+  set (BUILD_PYTHON_API ON CACHE BOOL "" FORCE)
+  set (BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set (BUILD_CARLA_UNREAL OFF CACHE BOOL "" FORCE)
+  set (BUILD_OSM_WORLD_RENDERER OFF CACHE BOOL "" FORCE)
+  set (ENABLE_ROS2 OFF CACHE BOOL "" FORCE)
+  set (INSTALL_LIBCARLA OFF CACHE BOOL "" FORCE)
+
+  add_subdirectory ("${CARLA_DIR}" "${CMAKE_BINARY_DIR}/carla")
+  if (NOT TARGET carla-client)
+    message (FATAL_ERROR "CARLA_DIR did not define the carla-client target.")
+  endif ()
+endif ()
+
+set (CMAKE_CXX_STANDARD 20)
+set (CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if (MSVC)
   add_compile_options (/W4 /WX /wd4068
@@ -12,7 +45,7 @@ else ()
     -Wall -Wextra -Werror
     -Wno-unused-result -Wno-missing-field-initializers
     -Wshadow -Wconversion -Wsign-conversion
-    -Wdouble-promotion -Wundef -Wnull-dereference -Wformat=2
+    -Wundef -Wnull-dereference -Wformat=2
     -fstack-protector-all
     -fno-omit-frame-pointer
   )
@@ -29,9 +62,11 @@ else ()
       -Wl,-z,noexecstack
     )
   endif ()
-  add_compile_options (-fstack-clash-protection)
-  if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i[3-9]86)$")
-    add_compile_options (-fcf-protection=full)
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_compile_options (-fstack-clash-protection)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i[3-9]86)$")
+      add_compile_options (-fcf-protection=full)
+    endif ()
   endif ()
 endif ()
 
