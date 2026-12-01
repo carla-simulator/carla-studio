@@ -91,7 +91,10 @@ cmake --build app --target carla-studio
 
 CARLA 1.0 requires CMake 3.27.2 or newer. The client-only build does not require
 Unreal Engine or a CARLA binary package. CI uses this integration on Linux and
-Windows; the macOS release remains standalone.
+Windows; the macOS release remains standalone. With Visual Studio generators,
+configure only the Release configuration (`-DCMAKE_CONFIGURATION_TYPES=Release`)
+and build with `--config Release`; CARLA 1.0's Python API configuration
+generates a shared file that is not compatible with multiple configurations.
 
 ## Qt Version Selection
 

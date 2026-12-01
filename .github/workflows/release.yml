@@ -175,7 +175,7 @@ jobs:
 
       - name: Configure Windows Studio
         if: matrix.platform == 'windows'
-        run: cmake -S src -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DCARLA_DIR="$env:GITHUB_WORKSPACE/carla"
+        run: cmake -S src -B build -A x64 -DCMAKE_BUILD_TYPE=Release -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR" -DCARLA_DIR="$env:GITHUB_WORKSPACE/carla"
 
       - name: Build and test Windows
         if: matrix.platform == 'windows'
