@@ -229,18 +229,28 @@ cmake --build . -j$(nproc)
 GitHub Actions uses hosted Linux and Windows runners for pull-request checks. A
 version tag (`vX.Y.Z`) that matches `CARLA_STUDIO_VERSION` in
 `src/CMakeLists.txt` builds and tests Linux, macOS, and Windows, then publishes
-one release asset per platform:
+one release asset per platform. The release workflow resolves CARLA's latest
+stable release once, requires version 1.0 or newer, and checks out that source
+tag for Linux and macOS, where it builds the LibCarla client from source. It
+does not consume artifacts from CARLA's CI or build the Unreal simulator.
 
 - `carla-studio-linux-vX.Y.Z.tar.gz` contains the Linux executable, its `cfg`
-  files, and license information. Qt runtime libraries are not bundled on Linux.
+  files, and license information. It links LibCarla; Qt runtime libraries are
+  not bundled on Linux.
 - `carla-studio-macos-vX.Y.Z.zip` contains the versioned `.app` bundle. The
-  unversioned `carla-studio.app` symlink is not included.
+  unversioned `carla-studio.app` symlink is not included. It links LibCarla.
 - `carla-studio-windows-vX.Y.Z.zip` contains the executable, Qt runtime
-  dependencies, configuration, and license information.
+  dependencies, configuration, and license information. It is built standalone
+  because the current LibCarla integration does not support the Windows MSVC
+  toolchain.
 
 The macOS `.app` is a directory bundle, so it must be archived to attach it as a
 GitHub Release asset. The ZIP preserves the single app bundle; it is not an
 additional app or installer.
+
+The CARLA release tag used for a release is shown in the GitHub Release notes.
+Pull-request checks remain standalone; the tagged release build requires Studio
+source that includes the standalone LibCarla integration.
 
 To publish a release after merging the version's changes:
 

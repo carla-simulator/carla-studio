@@ -14,6 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.version.outputs.value }}
+      carla_tag: ${{ steps.carla-release.outputs.tag }}
+      carla_version: ${{ steps.carla-release.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -32,6 +34,36 @@ jobs:
           fi
           echo "value=$version" >> "$GITHUB_OUTPUT"
 
+      - name: Require LibCarla integration support
+        run: |
+          if ! grep -q 'CARLA_INSTALL_DIR' src/CMakeLists.txt; then
+            echo "This Studio version does not contain the standalone LibCarla integration." >&2
+            exit 1
+          fi
+
+      - name: Resolve latest stable CARLA release
+        id: carla-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release_json="$(curl --fail --silent --show-error \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            https://api.github.com/repos/carla-simulator/carla/releases/latest)"
+          tag="$(printf '%s' "$release_json" | jq -er '.tag_name')"
+          version="${tag#v}"
+          if [[ ! "$version" =~ ^[0-9]+([.][0-9]+)*$ ]]; then
+            echo "Latest CARLA release tag is not a stable numeric version: $tag" >&2
+            exit 1
+          fi
+          minimum="$(printf '%s\n' 1.0 "$version" | sort -V | head -n 1)"
+          if [[ "$minimum" != "1.0" ]]; then
+            echo "Latest CARLA release $tag is older than the supported 1.0 baseline" >&2
+            exit 1
+          fi
+          echo "Using CARLA release $tag for all platform builds"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
   package:
     name: Package ${{ matrix.platform }}
     needs: release-info
@@ -49,18 +81,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/checkout@v4
+        if: matrix.platform != 'windows'
+        with:
+          repository: carla-simulator/carla
+          ref: ${{ needs.release-info.outputs.carla_tag }}
+          path: carla
+
       - name: Install Linux dependencies
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake g++ make qt6-base-dev qt6-3d-dev
+          sudo apt-get install -y cmake g++ make python3-dev libboost-dev libboost-system-dev qt6-base-dev qt6-3d-dev
 
       - name: Install macOS dependencies
         if: matrix.platform == 'macos'
         run: |
-          brew install qt boost
+          brew install qt boost python@3.12
           echo "$(brew --prefix qt)/bin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix python@3.12)/bin" >> "$GITHUB_PATH"
           echo "CMAKE_PREFIX_PATH=$(brew --prefix qt)" >> "$GITHUB_ENV"
+          echo "CARLA_PYTHON_EXECUTABLE=$(brew --prefix python@3.12)/bin/python3.12" >> "$GITHUB_ENV"
           echo "QT_QPA_PLATFORM=offscreen" >> "$GITHUB_ENV"
 
       - name: Install Windows Qt
@@ -78,10 +119,13 @@ jobs:
         if: matrix.platform == 'linux'
         env:
           VERSION: ${{ needs.release-info.outputs.version }}
+          CARLA_VERSION: ${{ needs.release-info.outputs.carla_version }}
           QT_QPA_PLATFORM: offscreen
         run: |
-          make test
-          make
+          echo "Building against CARLA ${CARLA_VERSION}"
+          python="$(command -v python3)"
+          make test CARLA_DIR="$GITHUB_WORKSPACE/carla" CARLA_PYTHON_EXECUTABLE="$python"
+          make CARLA_DIR="$GITHUB_WORKSPACE/carla" CARLA_PYTHON_EXECUTABLE="$python"
           package="carla-studio-linux-v${VERSION}"
           package_dir="${RUNNER_TEMP}/${package}"
           mkdir -p "$package_dir" dist
@@ -95,9 +139,11 @@ jobs:
         if: matrix.platform == 'macos'
         env:
           VERSION: ${{ needs.release-info.outputs.version }}
+          CARLA_VERSION: ${{ needs.release-info.outputs.carla_version }}
         run: |
-          make test
-          make
+          echo "Building against CARLA ${CARLA_VERSION}"
+          make test CARLA_DIR="$GITHUB_WORKSPACE/carla" CARLA_PYTHON_EXECUTABLE="$CARLA_PYTHON_EXECUTABLE"
+          make CARLA_DIR="$GITHUB_WORKSPACE/carla" CARLA_PYTHON_EXECUTABLE="$CARLA_PYTHON_EXECUTABLE"
           bundle="$(find app -maxdepth 1 -type d -name 'carla-studio*.app' -print -quit)"
           if [[ -z "$bundle" ]]; then
             echo "No macOS .app bundle was created" >&2
@@ -110,7 +156,7 @@ jobs:
             "$staged_bundle" \
             "dist/carla-studio-macos-v${VERSION}.zip"
 
-      - name: Configure Windows
+      - name: Configure Windows Studio
         if: matrix.platform == 'windows'
         run: cmake -S src -B build -A x64 -DCMAKE_PREFIX_PATH="$env:QT_ROOT_DIR"
 
@@ -166,6 +212,7 @@ jobs:
         with:
           tag_name: ${{ github.ref_name }}
           name: CARLA Studio v${{ needs.release-info.outputs.version }}
+          body: "Linux and macOS were built against CARLA release `${{ needs.release-info.outputs.carla_tag }}`. Windows is built standalone."
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: dist/*
