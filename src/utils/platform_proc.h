@@ -17,7 +17,7 @@
 
 #include <cerrno>
 
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(Q_OS_MACOS) || defined(__APPLE__)
 #include <csignal>
 #include <sys/sysctl.h>
 #include <sys/types.h>
@@ -31,7 +31,7 @@
 namespace carla_studio_proc {
 
 inline qint64 system_total_ram_mib() {
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(Q_OS_MACOS) || defined(__APPLE__)
   uint64_t bytes = 0;
   size_t   len   = sizeof(bytes);
   if (sysctlbyname("hw.memsize", &bytes, &len, nullptr, 0) == 0)
@@ -52,7 +52,7 @@ inline qint64 system_total_ram_mib() {
 }
 
 inline QString cpu_model_string() {
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(Q_OS_MACOS) || defined(__APPLE__)
   char   buf[256] = {0};
   size_t len      = sizeof(buf);
   if (sysctlbyname("machdep.cpu.brand_string", buf, &len, nullptr, 0) == 0)
@@ -65,16 +65,16 @@ inline QString cpu_model_string() {
   for (const QByteArray &line : all.split('\n')) {
     const qsizetype colon = line.indexOf(':');
     if (colon < 0) continue;
-    const QByteArray key = line.left(colon).trimmed();
+    const QByteArray key = line.left(static_cast<int>(colon)).trimmed();
     if (key == "model name")
-      return QString::fromLocal8Bit(line.mid(colon + 1).trimmed());
+      return QString::fromLocal8Bit(line.mid(static_cast<int>(colon + 1)).trimmed());
   }
   return {};
 #endif
 }
 
 inline int cpu_logical_count() {
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(Q_OS_MACOS) || defined(__APPLE__)
   int n = 0;
   size_t len = sizeof(n);
   if (sysctlbyname("hw.logicalcpu", &n, &len, nullptr, 0) == 0 && n > 0)
@@ -84,7 +84,7 @@ inline int cpu_logical_count() {
 }
 
 inline double cpu_clock_ghz() {
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(Q_OS_MACOS) || defined(__APPLE__)
   uint64_t hz = 0;
   size_t   sz = sizeof(hz);
   if (sysctlbyname("hw.cpufrequency", &hz, &sz, nullptr, 0) == 0 && hz > 0)
@@ -99,7 +99,7 @@ inline double cpu_clock_ghz() {
       const qsizetype colon = line.indexOf(':');
       if (colon < 0) continue;
       bool ok = false;
-      const double mhz = QByteArray(line.mid(colon + 1)).trimmed().toDouble(&ok);
+      const double mhz = QByteArray(line.mid(static_cast<int>(colon + 1))).trimmed().toDouble(&ok);
       if (ok && mhz > 0.0) return mhz / 1000.0;
     }
   }
@@ -111,7 +111,7 @@ inline bool pid_is_alive(qint64 pid) {
   if (pid <= 0) return false;
 #if defined(Q_OS_LINUX) || defined(__linux__)
   return QFileInfo(QStringLiteral("/proc/%1").arg(pid)).exists();
-#elif defined(Q_OS_MAC) || defined(__APPLE__) || defined(Q_OS_UNIX)
+#elif defined(Q_OS_MACOS) || defined(__APPLE__) || defined(Q_OS_UNIX)
   if (::kill(static_cast<pid_t>(pid), 0) == 0) return true;
   return errno != ESRCH;
 #else
@@ -121,7 +121,7 @@ inline bool pid_is_alive(qint64 pid) {
 }
 
 inline bool platform_has_nvidia_smi() {
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(Q_OS_MACOS) || defined(__APPLE__)
   return false;
 #else
   return true;

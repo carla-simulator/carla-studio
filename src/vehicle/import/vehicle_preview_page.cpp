@@ -7,7 +7,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include "vehicle_preview_page.h"
-#include "view_gizmo.h"
 
 #ifndef CARLA_STUDIO_WITH_QT3D
 namespace carla_studio::vehicle_import {
@@ -42,10 +41,14 @@ void VehiclePreviewPage::mirror_y() {}
 void VehiclePreviewPage::recenter_mesh() {}
 void VehiclePreviewPage::reset_mesh_transform() {}
 void VehiclePreviewPage::apply_adjustment(const QString&) {}
+void VehiclePreviewPage::apply_to_spec() {}
+void VehiclePreviewPage::capture_window() {}
+bool VehiclePreviewPage::eventFilter(QObject *, QEvent *) { return false; }
 }
 #else
 
 #include "mesh_geometry.h"
+#include "view_gizmo.h"
 
 #include <QClipboard>
 #include <QDateTime>
@@ -71,6 +74,7 @@ void VehiclePreviewPage::apply_adjustment(const QString&) {}
 #include <Qt3DCore/QEntity>
 #include <Qt3DCore/QTransform>
 #include <Qt3DExtras/Qt3DWindow>
+#include "utils/qt3d_support.h"
 #include <Qt3DExtras/QOrbitCameraController>
 #include <Qt3DExtras/QPhongMaterial>
 #include <Qt3DExtras/QPhongAlphaMaterial>
@@ -609,6 +613,7 @@ VehiclePreviewPage::VehiclePreviewPage(QWidget *parent) : QWidget(parent)
   mainRow->setSpacing(0);
   mainRow->addWidget(m_left_stack,  0);
   mainRow->addWidget(m_container,  1);
+  if (QWidget *ph = studio::utils::hideUnusableQt3d(m_container, this)) mainRow->addWidget(ph, 1);
   mainRow->addWidget(m_right_stack, 0);
   outer->addLayout(mainRow, 1);
 
@@ -888,6 +893,23 @@ static bool installMeshGeometry(Qt3DCore::QEntity *meshEntity,
   posAttr->setByteStride(3 * sizeof(float));
   posAttr->setCount(static_cast<uint>(nV));
   geom->addAttribute(posAttr);
+
+  if (g.has_normals()) {
+    QByteArray nBuf;
+    nBuf.resize(nV * 3 * static_cast<int>(sizeof(float)));
+    std::memcpy(nBuf.data(), g.normals.data(), static_cast<size_t>(nBuf.size()));
+    auto *nBuffer = new QBuffer(geom);
+    nBuffer->setData(nBuf);
+    auto *normAttr = new QAttribute(geom);
+    normAttr->setName(QAttribute::defaultNormalAttributeName());
+    normAttr->setVertexBaseType(QAttribute::Float);
+    normAttr->setVertexSize(3);
+    normAttr->setAttributeType(QAttribute::VertexAttribute);
+    normAttr->setBuffer(nBuffer);
+    normAttr->setByteStride(3 * sizeof(float));
+    normAttr->setCount(static_cast<uint>(nV));
+    geom->addAttribute(normAttr);
+  }
 
   const int nF = g.face_count();
   QByteArray iBuf;
