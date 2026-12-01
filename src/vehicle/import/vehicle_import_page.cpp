@@ -35,6 +35,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHostAddress>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -50,9 +51,7 @@
 #include <QStandardPaths>
 #include <QTime>
 #include <QTimer>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <QTcpSocket>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
 #include <algorithm>
@@ -1454,14 +1453,10 @@ void VehicleImportPage::on_drop() {
             const QString            mk   = make;
             const QString            md   = model;
             auto probePort2000 = []() {
-              int s = ::socket(AF_INET, SOCK_STREAM, 0);
-              if (s < 0) return false;
-              sockaddr_in addr{};
-              addr.sin_family = AF_INET;
-              addr.sin_port   = htons(2000);
-              ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-              const bool up = ::connect(s, (sockaddr*)&addr, sizeof(addr)) == 0;
-              ::close(s);
+              QTcpSocket socket;
+              socket.connectToHost(QHostAddress::LocalHost, quint16{2000});
+              const bool up = socket.waitForConnected(250);
+              socket.abort();
               return up;
             };
             connect(poll, &QTimer::timeout, this, [=]() {
