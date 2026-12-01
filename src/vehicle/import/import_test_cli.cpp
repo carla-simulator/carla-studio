@@ -7,6 +7,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 
+#include <QCoreApplication>
+#include <QTextStream>
+
+#if !defined(Q_OS_WIN)
+
 #include "vehicle/import/carla_spawn.h"
 #include "vehicle/import/importer_client.h"
 #include "vehicle/import/import_pipeline.h"
@@ -1504,3 +1509,14 @@ int runVehicleImportCli(int argc, char **argv)
           && deployPasses == importPasses
           && spawnPasses  == deployPasses) ? 0 : 1;
 }
+
+#else
+
+int runVehicleImportCli(int argc, char **argv)
+{
+  QCoreApplication app(argc, argv);
+  QTextStream(stderr) << "vehicle-import integration tests require Linux CARLA tooling.\n";
+  return 2;
+}
+
+#endif
