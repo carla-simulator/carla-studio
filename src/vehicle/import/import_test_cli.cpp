@@ -35,6 +35,8 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
+#include <limits>
 #include <unistd.h>
 
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
@@ -780,6 +782,11 @@ int runVehicleImportCli(int argc, char **argv)
     return 0;
   }
 
+  if (carla_port < 1 || carla_port > std::numeric_limits<std::uint16_t>::max()) {
+    out << "Invalid --carla-port value: " << carla_port << "\n";
+    return 2;
+  }
+
   if (portOpen(port) || portOpen(carla_port)) {
     out << "[cleanup] reclaiming ports - killing leftover UnrealEditor / "
            "CarlaUnreal-Linux-Shipping from a prior run …\n";
@@ -1123,7 +1130,7 @@ int runVehicleImportCli(int argc, char **argv)
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     if (r.spawned) {
       try {
-        carla::client::Client client("localhost", carla_port);
+        carla::client::Client client("localhost", static_cast<std::uint16_t>(carla_port));
         client.SetTimeout(std::chrono::seconds(20));
         auto world = client.GetWorld();
         std::shared_ptr<carla::client::Actor> ours;

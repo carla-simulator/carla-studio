@@ -3890,8 +3890,8 @@ int main(int argc, char *argv[]) {
         for (int xi = 0; xi < 4; ++xi) {
           for (int yi = 0; yi < 11; ++yi) {
             if ((xi + yi) % 2 != 0) continue;
-            const float x0 = 88.0f + xi * 1.0f;
-            const float y0 = -5.5f + yi * 1.0f;
+            const float x0 = 88.0f + static_cast<float>(xi);
+            const float y0 = -5.5f + static_cast<float>(yi);
             for (float dy = 0.0f; dy <= 1.0f; dy += 0.12f) {
               dbg.DrawLine(cg::Location(x0,        y0 + dy, 0.12f),
                            cg::Location(x0 + 1.0f, y0 + dy, 0.12f),
@@ -10055,8 +10055,11 @@ int main(int argc, char *argv[]) {
                     const double ang = std::atan2(double(p.y), double(p.x));
                     const double hue = (ang + M_PI) / (2.0 * M_PI);
                     const double sat = std::min(1.0, mag / maxMag);
-                    const QColor c = QColor::fromHsvF(hue, sat, 1.0);
-                    L[x*3+0] = c.red(); L[x*3+1] = c.green(); L[x*3+2] = c.blue();
+                    const QColor c = QColor::fromHsvF(
+                        static_cast<float>(hue), static_cast<float>(sat), 1.0f);
+                    L[x*3+0] = static_cast<uchar>(c.red());
+                    L[x*3+1] = static_cast<uchar>(c.green());
+                    L[x*3+2] = static_cast<uchar>(c.blue());
                   }
                 }
                 postImageToSink(tab, frame);
@@ -10389,8 +10392,10 @@ int main(int argc, char *argv[]) {
         if (!bp) continue;
 
         const SensorMountConfig mount = getOrCreateSensorMount(name);
-        cg::Location loc(mount.tx, mount.ty, mount.tz);
-        cg::Rotation rot(mount.ry, mount.rz, mount.rx);
+        cg::Location loc(static_cast<float>(mount.tx), static_cast<float>(mount.ty),
+                         static_cast<float>(mount.tz));
+        cg::Rotation rot(static_cast<float>(mount.ry), static_cast<float>(mount.rz),
+                         static_cast<float>(mount.rx));
         cg::Transform tr(loc, rot);
 
         for (int k = 0; k < counts[i]; ++k) {
@@ -11366,9 +11371,10 @@ int main(int argc, char *argv[]) {
           std::iota(idx.begin(), idx.end(), 0);
           std::shuffle(idx.begin(), idx.end(), rng);
 
-          const int target = std::min<int>(wantVehicles, int(idx.size()));
+          const size_t target = std::min(
+              static_cast<size_t>(std::max(0, wantVehicles)), idx.size());
           std::uniform_int_distribution<size_t> bpDist(0, vehicleBps->size() - 1);
-          for (int i = 0; i < target; ++i) {
+          for (size_t i = 0; i < target; ++i) {
             auto bp = vehicleBps->at(bpDist(rng));
             if (bp.ContainsAttribute("color")) {
               const auto colorAttr = bp.GetAttribute("color");
@@ -11474,10 +11480,10 @@ int main(int argc, char *argv[]) {
       };
       for (const auto &pair : topology) {
         if (!pair.first || !pair.second) continue;
-        const auto l1 = pair.first->GetTransform().location;
-        const auto l2 = pair.second->GetTransform().location;
-        grow(l1.x, l1.y);
-        grow(l2.x, l2.y);
+        const auto locA = pair.first->GetTransform().location;
+        const auto locB = pair.second->GetTransform().location;
+        grow(locA.x, locA.y);
+        grow(locB.x, locB.y);
       }
       for (const auto &tr : spawns) {
         grow(tr.location.x, tr.location.y);
@@ -11491,9 +11497,9 @@ int main(int argc, char *argv[]) {
       topoPen.setWidthF(0);
       for (const auto &pair : topology) {
         if (!pair.first || !pair.second) continue;
-        const auto l1 = pair.first->GetTransform().location;
-        const auto l2 = pair.second->GetTransform().location;
-        previewScene->addLine(l1.x, -l1.y, l2.x, -l2.y, topoPen);
+        const auto locA = pair.first->GetTransform().location;
+        const auto locB = pair.second->GetTransform().location;
+        previewScene->addLine(locA.x, -locA.y, locB.x, -locB.y, topoPen);
       }
 
       const double r = std::max(1.5, (std::max(maxX - minX, maxY - minY)) / 300.0);
