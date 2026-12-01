@@ -71,7 +71,9 @@
 #include <chrono>
 #include <thread>
 #include <QPalette>
+#include <QPointer>
 #include <QStyleFactory>
+#include <QStyleHints>
 #include <QImage>
 #include <QPixmap>
 #include <QMetaObject>
@@ -91,6 +93,7 @@
 #include <QMouseEvent>
 #include <QClipboard>
 #include <QProcessEnvironment>
+#include <QTcpSocket>
 #include <QToolButton>
 #include <QStyledItemDelegate>
 #include <QButtonGroup>
@@ -214,6 +217,13 @@ private:
 #include <sys/ioctl.h>
 #include <unistd.h>
 #define CARLA_STUDIO_HAS_LINUX_JOYSTICK 1
+#endif
+
+#if defined(__APPLE__)
+#include <ctime>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include "utils/platform_proc.h"
@@ -838,6 +848,7 @@ private:
   std::function<void(int, bool)> callback_;
 };
 
+#if defined(Q_OS_LINUX) || defined(__APPLE__)
 static void carla_studio_signal_trace(int sig) {
   void *frames[64];
   const int n = backtrace(frames, 64);
@@ -855,6 +866,7 @@ static void carla_studio_signal_trace(int sig) {
   std::signal(sig, SIG_DFL);
   std::raise(sig);
 }
+#endif
 
 namespace {
 
@@ -887,6 +899,29 @@ bool dispatchSubcommand(int argc, char *argv[]) {
   else if (sub == "keepalive")               std::exit(carla_cli_keepalive_main(sub_argc, sub_argv.data()));
   else if (sub == "stack")                   std::exit(carla_cli_stack_main(sub_argc, sub_argv.data()));
   else if (sub == "run-test-suite") {
+#if defined(Q_OS_WIN)
+    const QString suitePath =
+        QFileInfo(QString::fromLocal8Bit(argv[0])).absolutePath()
+        + "/carla-studio-test-suite.exe";
+    QStringList testArgs;
+    for (int i = 1; i < sub_argc; ++i)
+      testArgs.push_back(QString::fromLocal8Bit(sub_argv[static_cast<size_t>(i)]));
+    QProcess testSuite;
+    testSuite.start(suitePath, testArgs);
+    if (!testSuite.waitForStarted()) {
+      QTextStream(stderr) << "carla-studio: failed to start test suite '"
+                          << suitePath << "': " << testSuite.errorString() << "\n";
+      std::_Exit(127);
+    }
+    if (!testSuite.waitForFinished(-1)) {
+      QTextStream(stderr) << "carla-studio: test suite failed: "
+                          << testSuite.errorString() << "\n";
+      std::_Exit(126);
+    }
+    std::exit(testSuite.exitStatus() == QProcess::NormalExit
+                  ? testSuite.exitCode()
+                  : 128);
+#else
     char selfPath[4096] = {0};
     const ssize_t n = ::readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1);
     std::string dir = (n > 0) ? (selfPath[n] = '\0', std::string(selfPath)) : std::string(".");
@@ -897,6 +932,7 @@ bool dispatchSubcommand(int argc, char *argv[]) {
     std::fprintf(stderr, "carla-studio: failed to exec test suite '%s': %s\n",
                  fullPath.c_str(), std::strerror(errno));
     std::_Exit(126);
+#endif
   }
   else if (sub == "help" || sub == "--help" || sub == "-h") {
     std::printf(
@@ -972,9 +1008,11 @@ static void applyEnvironmentDefaults() {
 int main(int argc, char *argv[]) {
   if (dispatchSubcommand(argc, argv)) return 0;
 
+#if defined(Q_OS_LINUX) || defined(__APPLE__)
   for (int s : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) {
     std::signal(s, carla_studio_signal_trace);
   }
+#endif
 
   std::set_terminate([]() {
     std::fprintf(stderr,
@@ -2271,11 +2309,14 @@ int main(int argc, char *argv[]) {
   bool l1Pressed = false, r1Pressed = false;
   bool l3Pressed = false, r3Pressed = false;
   bool dpadUpPressed = false, dpadDownPressed = false, dpadLeftPressed = false, dpadRightPressed = false;
+#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
   int jsFd = -1;
   QString jsName;
+#endif
   std::vector<QWidget *> joystickMirrorWindows;
   std::vector<QLabel *> joystickMirrorTelemetryLabels;
 
+#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
   auto scanJoystickDevices = [&]() -> QStringList {
     QStringList names;
 #ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
@@ -2338,6 +2379,7 @@ int main(int argc, char *argv[]) {
       joystickMirrorTelemetryLabels.push_back(mirrorTelemetry);
     }
   };
+#endif
 
   auto updateTelemetry = [&]() {
     leftUpLabel->setText("↑");
@@ -2933,7 +2975,7 @@ int main(int argc, char *argv[]) {
     QMap<qint64, double> gpuMemPctByPid;
     QMap<qint64, qint64> gpuMemMiBByPid;
 
-#if !defined(Q_OS_MAC) && !defined(__APPLE__)
+#if !defined(__APPLE__)
     {
       QProcess smProbe;
       smProbe.start("/bin/bash", QStringList() << "-lc"
@@ -3415,18 +3457,11 @@ int main(int argc, char *argv[]) {
                 << "\")\n";
 
       auto tcpOpen = [&hostStr, port]() -> bool {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) return false;
-        ::fcntl(fd, F_SETFL, O_NONBLOCK);
-        struct sockaddr_in sa{};
-        sa.sin_family = AF_INET;
-        sa.sin_port = htons(static_cast<uint16_t>(port));
-        ::inet_pton(AF_INET, hostStr.c_str(), &sa.sin_addr);
-        ::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa));
-        fd_set ws; FD_ZERO(&ws); FD_SET(fd, &ws);
-        struct timeval tv{0, 100'000};
-        const bool open = ::select(fd + 1, nullptr, &ws, nullptr, &tv) == 1;
-        ::close(fd);
+        QTcpSocket socket;
+        socket.connectToHost(QString::fromStdString(hostStr),
+                             static_cast<quint16>(port));
+        const bool open = socket.waitForConnected(100);
+        socket.abort();
         return open;
       };
 
@@ -3877,8 +3912,8 @@ int main(int argc, char *argv[]) {
         for (int xi = 0; xi < 4; ++xi) {
           for (int yi = 0; yi < 11; ++yi) {
             if ((xi + yi) % 2 != 0) continue;
-            const float x0 = 88.0f + xi * 1.0f;
-            const float y0 = -5.5f + yi * 1.0f;
+            const float x0 = 88.0f + static_cast<float>(xi);
+            const float y0 = -5.5f + static_cast<float>(yi);
             for (float dy = 0.0f; dy <= 1.0f; dy += 0.12f) {
               dbg.DrawLine(cg::Location(x0,        y0 + dy, 0.12f),
                            cg::Location(x0 + 1.0f, y0 + dy, 0.12f),
@@ -4292,7 +4327,7 @@ int main(int argc, char *argv[]) {
       {"CarlaUE4.exe",                   false},
       {"WindowsNoEditor/CarlaUE4.exe",   false},
     };
-#elif defined(Q_OS_MACOS) || defined(Q_OS_MAC)
+#elif defined(__APPLE__)
     static const Candidate kCandidates[] = {
       {"CarlaUE4.app/Contents/MacOS/CarlaUE4", false},
       {"CarlaUE5.app/Contents/MacOS/CarlaUE5", false},
@@ -4430,7 +4465,7 @@ int main(int argc, char *argv[]) {
         }
       }
 
-      QTimer::singleShot(launchDelayMs, &window, [=, &window]() {
+      QTimer::singleShot(launchDelayMs, &window, [=]() {
         launchSelectedDriverMode(rootPath, target, launchPort, scenarioName);
       });
 
@@ -4489,7 +4524,7 @@ int main(int argc, char *argv[]) {
     } else {
     }
 
-    QTimer::singleShot(1500, &window, [=, &window]() {
+    QTimer::singleShot(1500, &window, [=]() {
       int detectedPort = scanCarlaPort();
       if (detectedPort > 0) {
         portSpin->setValue(detectedPort);
@@ -8451,7 +8486,7 @@ int main(int argc, char *argv[]) {
   applyL5InputLockout(saeBtnGroup->checkedId());
 
   if (l1LaneKeepBtn && l1AccBtn) {
-    auto onL1FeaturePicked = [&, l1LaneKeepBtn, l1AccBtn]() {
+    auto onL1FeaturePicked = [&, l1LaneKeepBtn]() {
       l1FeatureIsLaneKeep = l1LaneKeepBtn->isChecked();
       QSettings().setValue("actuate/sae_l1_feature",
                            l1FeatureIsLaneKeep ? "lanekeep" : "acc");
@@ -10042,8 +10077,11 @@ int main(int argc, char *argv[]) {
                     const double ang = std::atan2(double(p.y), double(p.x));
                     const double hue = (ang + M_PI) / (2.0 * M_PI);
                     const double sat = std::min(1.0, mag / maxMag);
-                    const QColor c = QColor::fromHsvF(hue, sat, 1.0);
-                    L[x*3+0] = c.red(); L[x*3+1] = c.green(); L[x*3+2] = c.blue();
+                    const QColor c = QColor::fromHsvF(
+                        static_cast<float>(hue), static_cast<float>(sat), 1.0f);
+                    L[x*3+0] = static_cast<uchar>(c.red());
+                    L[x*3+1] = static_cast<uchar>(c.green());
+                    L[x*3+2] = static_cast<uchar>(c.blue());
                   }
                 }
                 postImageToSink(tab, frame);
@@ -10376,8 +10414,10 @@ int main(int argc, char *argv[]) {
         if (!bp) continue;
 
         const SensorMountConfig mount = getOrCreateSensorMount(name);
-        cg::Location loc(mount.tx, mount.ty, mount.tz);
-        cg::Rotation rot(mount.ry, mount.rz, mount.rx);
+        cg::Location loc(static_cast<float>(mount.tx), static_cast<float>(mount.ty),
+                         static_cast<float>(mount.tz));
+        cg::Rotation rot(static_cast<float>(mount.ry), static_cast<float>(mount.rz),
+                         static_cast<float>(mount.rx));
         cg::Transform tr(loc, rot);
 
         for (int k = 0; k < counts[i]; ++k) {
@@ -11010,6 +11050,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(mapLoadBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#endif
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     const QString m = mapCombo->currentText();
     if (m.isEmpty() || m.startsWith("(")) {
@@ -11028,6 +11071,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(mapReloadBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#endif
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     auto c = scenarioConnectClient();
     if (!c) return;
@@ -11080,6 +11126,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(xodrImportBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#endif
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     const QString path = xodrPath->text().trimmed();
     if (path.isEmpty()) { scenarioLogLine("✗ no XODR file selected"); return; }
@@ -11102,6 +11151,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(xodrExportBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#endif
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     auto c = scenarioConnectClient();
     if (!c) return;
@@ -11341,9 +11393,10 @@ int main(int argc, char *argv[]) {
           std::iota(idx.begin(), idx.end(), 0);
           std::shuffle(idx.begin(), idx.end(), rng);
 
-          const int target = std::min<int>(wantVehicles, int(idx.size()));
+          const size_t target = std::min(
+              static_cast<size_t>(std::max(0, wantVehicles)), idx.size());
           std::uniform_int_distribution<size_t> bpDist(0, vehicleBps->size() - 1);
-          for (int i = 0; i < target; ++i) {
+          for (size_t i = 0; i < target; ++i) {
             auto bp = vehicleBps->at(bpDist(rng));
             if (bp.ContainsAttribute("color")) {
               const auto colorAttr = bp.GetAttribute("color");
@@ -11449,10 +11502,10 @@ int main(int argc, char *argv[]) {
       };
       for (const auto &pair : topology) {
         if (!pair.first || !pair.second) continue;
-        const auto l1 = pair.first->GetTransform().location;
-        const auto l2 = pair.second->GetTransform().location;
-        grow(l1.x, l1.y);
-        grow(l2.x, l2.y);
+        const auto locA = pair.first->GetTransform().location;
+        const auto locB = pair.second->GetTransform().location;
+        grow(locA.x, locA.y);
+        grow(locB.x, locB.y);
       }
       for (const auto &tr : spawns) {
         grow(tr.location.x, tr.location.y);
@@ -11466,9 +11519,9 @@ int main(int argc, char *argv[]) {
       topoPen.setWidthF(0);
       for (const auto &pair : topology) {
         if (!pair.first || !pair.second) continue;
-        const auto l1 = pair.first->GetTransform().location;
-        const auto l2 = pair.second->GetTransform().location;
-        previewScene->addLine(l1.x, -l1.y, l2.x, -l2.y, topoPen);
+        const auto locA = pair.first->GetTransform().location;
+        const auto locB = pair.second->GetTransform().location;
+        previewScene->addLine(locA.x, -locA.y, locB.x, -locB.y, topoPen);
       }
 
       const double r = std::max(1.5, (std::max(maxX - minX, maxY - minY)) / 300.0);
@@ -13097,7 +13150,7 @@ int main(int argc, char *argv[]) {
     }
     if (s.cpu.isEmpty()) s.cpu = "n/a";
 
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(__APPLE__)
     s.gpu = run_cmd(
       "system_profiler SPDisplaysDataType 2>/dev/null "
       "| awk -F': *' '/Chipset Model:/ { name=$2 } "

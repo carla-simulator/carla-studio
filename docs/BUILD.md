@@ -74,28 +74,27 @@ cmake --build . -j4
 ./build/bin/carla-studio
 ```
 
-## Integrated Build
+## Build with LibCarla
 
-### Step 1: Link into CARLA
+Pass the CARLA source checkout to CMake or the Makefile. Studio adds CARLA's
+client target to the build, disables the simulator/server and Unreal targets,
+and links against `carla-client` and its CMake dependencies:
+
 ```bash
-cd /tmp/carla-studio-clean
-make integrate CARLA_DIR=/path/to/carla
+make test CARLA_DIR=/path/to/carla
+# or
+cmake -S src -B app \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCARLA_DIR=/path/to/carla
+cmake --build app --target carla-studio
 ```
 
-This creates `/path/to/carla/Apps/CarlaStudio → carla-studio/` symlink.
-
-### Step 2: Build Main CARLA
-```bash
-cd /path/to/carla
-mkdir -p Build && cd Build
-cmake .. -DBUILD_CARLA_STUDIO=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build . --target carla-studio -j4
-```
-
-### Step 3: Run
-```bash
-./Build/bin/carla-studio
-```
+CARLA 1.0 requires CMake 3.27.2 or newer. The client-only build does not require
+Unreal Engine or a CARLA binary package. CI uses this integration on Linux and
+Windows; the macOS release remains standalone. With Visual Studio generators,
+configure only the Release configuration (`-DCMAKE_CONFIGURATION_TYPES=Release`)
+and build with `--config Release`; CARLA 1.0's Python API configuration
+generates a shared file that is not compatible with multiple configurations.
 
 ## Qt Version Selection
 
@@ -124,9 +123,9 @@ cmake .. -DCARLA_STUDIO_FETCH_ASSIMP=ON
 ### LibCarla Integration
 For full CARLA C++ API access:
 ```bash
-cmake .. \
-  -DCMAKE_PREFIX_PATH="/path/to/carla/Build/install" \
-  -DBUILD_CARLA_CLIENT=ON
+cmake -S src -B app \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCARLA_DIR=/path/to/carla
 ```
 
 ### Joystick/Gamepad Support
@@ -177,18 +176,6 @@ sudo apt install -y libassimp-dev  # Ubuntu
 brew install assimp                # macOS
 ```
 
-### LibCarla Linking
-
-If integration build fails with LibCarla:
-```bash
-# Rebuild LibCarla first
-cd /path/to/carla/Build
-cmake --build . --target carla-client -j4
-
-# Then retry Studio build
-cmake .. -DCMAKE_PREFIX_PATH="/path/to/carla/Build/install"
-```
-
 ## Runtime Issues
 
 ### Sensor Preview Blank
@@ -226,21 +213,45 @@ cmake --build . -j$(nproc)
 
 ## CI/CD Integration
 
-### GitHub Actions
-```yaml
-- name: Build CARLA Studio
-  run: |
-    make CARLA_DIR=/tmp/carla
+GitHub Actions uses hosted Ubuntu 22.04 and 24.04 runners plus Windows runners
+for pull-request checks. Both Linux versions and Windows resolve and build
+against CARLA's latest stable release (1.0 or newer), building LibCarla's
+`carla-client` target from source. A version tag
+(`vX.Y.Z`) that matches `CARLA_STUDIO_VERSION` in `src/CMakeLists.txt` builds
+and tests Linux, macOS, and Windows, then publishes one release asset per
+platform. The Linux release asset is built on Ubuntu 22.04, the older CARLA
+supported baseline, and CI also tests it on Ubuntu 24.04. The release workflow
+resolves the CARLA tag once so Linux and Windows use the same source revision;
+macOS remains standalone. It does not consume artifacts from CARLA's CI or
+build the Unreal simulator.
+
+- `carla-studio-linux-vX.Y.Z.tar.gz` contains the Linux executable, its `cfg`
+  files, and license information. It links LibCarla; Qt runtime libraries are
+  not bundled on Linux.
+- `carla-studio-macos-vX.Y.Z.zip` contains the versioned `.app` bundle. The
+  unversioned `carla-studio.app` symlink is not included. It is built standalone.
+- `carla-studio-windows-vX.Y.Z.zip` contains the executable, Qt runtime
+  dependencies, configuration, and license information. It links LibCarla,
+  built from source with the MSVC 2022 toolchain.
+
+The macOS `.app` is a directory bundle, so it must be archived to attach it as a
+GitHub Release asset. The ZIP preserves the single app bundle; it is not an
+additional app or installer.
+
+The CARLA release tag used for a release is shown in the GitHub Release notes.
+
+To publish a release after merging the version's changes:
+
+```bash
+git tag vX.Y.Z
+git push origin vX.Y.Z
 ```
 
-### Jenkins
-```groovy
-stage('Build Studio') {
-  steps {
-    sh 'make CARLA_DIR=${CARLA_HOME}'
-  }
-}
-```
+The repository must allow GitHub Actions to create releases with
+`contents: write` permission. GitHub-hosted runner selection is configured in
+the workflow with `runs-on`; repository contributors do not need to own the
+organization to select hosted Linux, Windows, or macOS runners. Organization
+policy may still restrict Actions or release permissions.
 
 ## Verification
 

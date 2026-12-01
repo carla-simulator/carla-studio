@@ -14,11 +14,15 @@
 #include <QFileInfo>
 #include <QList>
 
+#if defined(Q_OS_LINUX)
 #include <signal.h>
 #include <sys/types.h>
 #include <unistd.h>
+#endif
 
 namespace carla_studio::vehicle_import {
+
+#if defined(Q_OS_LINUX)
 
 namespace {
 
@@ -133,5 +137,31 @@ bool kill_editor(qint64 pid, int timeout_ms) {
   }
   return !isAlive(pid);
 }
+
+#else
+
+EditorProcessInfo find_editor_for_uproject(const QString &uproject_path) {
+  Q_UNUSED(uproject_path);
+  return {};
+}
+
+qint64 plugin_so_mtime_unix(const QString &uproject_path) {
+  Q_UNUSED(uproject_path);
+  return 0;
+}
+
+bool editor_is_stale(const EditorProcessInfo &info, const QString &uproject_path) {
+  Q_UNUSED(info);
+  Q_UNUSED(uproject_path);
+  return false;
+}
+
+bool kill_editor(qint64 pid, int timeout_ms) {
+  Q_UNUSED(pid);
+  Q_UNUSED(timeout_ms);
+  return true;
+}
+
+#endif
 
 }

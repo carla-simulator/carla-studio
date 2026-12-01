@@ -35,6 +35,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHostAddress>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -50,9 +51,7 @@
 #include <QStandardPaths>
 #include <QTime>
 #include <QTimer>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <QTcpSocket>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
 #include <algorithm>
@@ -1047,7 +1046,7 @@ void VehicleImportPage::on_import() {
     capturedRR = QVector3D(m_detected_spec->wheels[3].x, m_detected_spec->wheels[3].y, m_detected_spec->wheels[3].z);
   }
 
-  auto sendNow = [=]() {
+  auto sendNow = [=, this]() {
     if (!log_ptr) return;
     log_ptr->appendPlainText(QString("[%1]  Sending spec to UE Editor…").arg(stamp()));
     if (statusPtr) statusPtr->setText("UE Editor: sending …");
@@ -1055,9 +1054,9 @@ void VehicleImportPage::on_import() {
       progressPtr->setRange(0, 0);
       progressPtr->setFormat("importing in UE Editor…");
     }
-    Q_UNUSED(QtConcurrent::run([=]() {
+    auto importTask = QtConcurrent::run([=, this]() {
       const QString response = send_json(spec);
-      QMetaObject::invokeMethod(qApp, [=]() {
+      QMetaObject::invokeMethod(qApp, [=, this]() {
         if (!log_ptr) return;
         if (btn_ptr) btn_ptr->setEnabled(true);
         if (progressPtr) progressPtr->setRange(0, 100);
@@ -1116,7 +1115,8 @@ void VehicleImportPage::on_import() {
           log_ptr->appendPlainText(QString("[%1]  Failed: %2").arg(stamp(), err));
         }
       }, Qt::QueuedConnection);
-    }));
+    });
+    Q_UNUSED(importTask);
   };
 
   const QString uprojectEarly = resolved_uproject();
@@ -1317,7 +1317,7 @@ void VehicleImportPage::on_drop() {
   const QString            model     = reg.model;
 
   QPointer<QProgressBar> progPtr = m_progress;
-  Q_UNUSED(QtConcurrent::run([=]() {
+  auto driveTask = QtConcurrent::run([=, this]() {
     RegisterResult rr;
     DeployResult   dr;
     SpawnResult    sr;
@@ -1369,7 +1369,7 @@ void VehicleImportPage::on_drop() {
       unhandled = "unknown C++ exception";
     }
 
-    QMetaObject::invokeMethod(qApp, [=]() {
+    QMetaObject::invokeMethod(qApp, [=, this]() {
       if (!unhandled.isEmpty()) {
         if (log_ptr) log_ptr->appendPlainText(QString(
           "[%1]  Drive: caught %2 - likely API mismatch between this Studio's "
@@ -1454,14 +1454,10 @@ void VehicleImportPage::on_drop() {
             const QString            mk   = make;
             const QString            md   = model;
             auto probePort2000 = []() {
-              int s = ::socket(AF_INET, SOCK_STREAM, 0);
-              if (s < 0) return false;
-              sockaddr_in addr{};
-              addr.sin_family = AF_INET;
-              addr.sin_port   = htons(2000);
-              ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-              const bool up = ::connect(s, (sockaddr*)&addr, sizeof(addr)) == 0;
-              ::close(s);
+              QTcpSocket socket;
+              socket.connectToHost(QHostAddress::LocalHost, quint16{2000});
+              const bool up = socket.waitForConnected(250);
+              socket.abort();
               return up;
             };
             connect(poll, &QTimer::timeout, this, [=]() {
@@ -1537,7 +1533,8 @@ void VehicleImportPage::on_drop() {
           break;
       }
     }, Qt::QueuedConnection);
-  }));
+  });
+  Q_UNUSED(driveTask);
 }
 
 void VehicleImportPage::on_export() {
@@ -1566,7 +1563,7 @@ void VehicleImportPage::on_export() {
   QPointer<QPlainTextEdit> log_ptr  = m_log;
   const QString            engineRoot = qEnvironmentVariable("CARLA_UNREAL_ENGINE_PATH");
 
-  Q_UNUSED(QtConcurrent::run([=]() {
+  auto exportTask = QtConcurrent::run([=, this]() {
     DeployResult dr;
     QString unhandled;
     try {
@@ -1612,7 +1609,7 @@ void VehicleImportPage::on_export() {
       }
     }
 
-    QMetaObject::invokeMethod(qApp, [=]() {
+    QMetaObject::invokeMethod(qApp, [=, this]() {
       if (btn_ptr) btn_ptr->setEnabled(true);
       if (!log_ptr) return;
       if (!unhandled.isEmpty()) {
@@ -1628,7 +1625,8 @@ void VehicleImportPage::on_export() {
         log_ptr->appendPlainText(QString("[%1]  Export: zip failed - %2").arg(stamp(), zipDetail));
       }
     }, Qt::QueuedConnection);
-  }));
+  });
+  Q_UNUSED(exportTask);
 }
 
 }

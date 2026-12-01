@@ -8,9 +8,12 @@
 
 #include <QCoreApplication>
 #include <QProcess>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
+
+#if !defined(Q_OS_WIN)
 
 #include <signal.h>
 #include <sys/types.h>
@@ -148,3 +151,14 @@ int carla_cli_cleanup_main(int argc, char **argv)
   out << "[cleanup] all clear.\n";
   return 0;
 }
+
+#else
+
+int carla_cli_cleanup_main(int argc, char **argv)
+{
+  QCoreApplication app(argc, argv);
+  QTextStream(stderr) << "cleanup is not supported on Windows.\n";
+  return 2;
+}
+
+#endif
