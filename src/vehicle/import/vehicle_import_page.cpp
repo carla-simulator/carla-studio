@@ -1054,7 +1054,7 @@ void VehicleImportPage::on_import() {
       progressPtr->setRange(0, 0);
       progressPtr->setFormat("importing in UE Editor…");
     }
-    Q_UNUSED(QtConcurrent::run([=, this]() {
+    auto importTask = QtConcurrent::run([=, this]() {
       const QString response = send_json(spec);
       QMetaObject::invokeMethod(qApp, [=, this]() {
         if (!log_ptr) return;
@@ -1115,7 +1115,8 @@ void VehicleImportPage::on_import() {
           log_ptr->appendPlainText(QString("[%1]  Failed: %2").arg(stamp(), err));
         }
       }, Qt::QueuedConnection);
-    }));
+    });
+    Q_UNUSED(importTask);
   };
 
   const QString uprojectEarly = resolved_uproject();
@@ -1316,7 +1317,7 @@ void VehicleImportPage::on_drop() {
   const QString            model     = reg.model;
 
   QPointer<QProgressBar> progPtr = m_progress;
-  Q_UNUSED(QtConcurrent::run([=, this]() {
+  auto driveTask = QtConcurrent::run([=, this]() {
     RegisterResult rr;
     DeployResult   dr;
     SpawnResult    sr;
@@ -1532,7 +1533,8 @@ void VehicleImportPage::on_drop() {
           break;
       }
     }, Qt::QueuedConnection);
-  }));
+  });
+  Q_UNUSED(driveTask);
 }
 
 void VehicleImportPage::on_export() {
@@ -1561,7 +1563,7 @@ void VehicleImportPage::on_export() {
   QPointer<QPlainTextEdit> log_ptr  = m_log;
   const QString            engineRoot = qEnvironmentVariable("CARLA_UNREAL_ENGINE_PATH");
 
-  Q_UNUSED(QtConcurrent::run([=, this]() {
+  auto exportTask = QtConcurrent::run([=, this]() {
     DeployResult dr;
     QString unhandled;
     try {
@@ -1623,7 +1625,8 @@ void VehicleImportPage::on_export() {
         log_ptr->appendPlainText(QString("[%1]  Export: zip failed - %2").arg(stamp(), zipDetail));
       }
     }, Qt::QueuedConnection);
-  }));
+  });
+  Q_UNUSED(exportTask);
 }
 
 }
