@@ -32,6 +32,18 @@ if (CARLA_DIR AND NOT TARGET carla-client)
   if (NOT TARGET carla-client)
     message (FATAL_ERROR "CARLA_DIR did not define the carla-client target.")
   endif ()
+  if (WIN32 AND TARGET zlibstatic)
+    get_target_property (_carla_zlib_binary_dir zlibstatic BINARY_DIR)
+    if (_carla_zlib_binary_dir)
+      # CARLA 1.0 links zlib from this flat path; Visual Studio normally adds a
+      # configuration subdirectory that would leave the linker's path missing.
+      foreach (_config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+        set_target_properties (zlibstatic PROPERTIES
+          "ARCHIVE_OUTPUT_DIRECTORY_${_config}" "${_carla_zlib_binary_dir}"
+        )
+      endforeach ()
+    endif ()
+  endif ()
   set_property (TARGET carla-client PROPERTY SYSTEM TRUE)
 endif ()
 
