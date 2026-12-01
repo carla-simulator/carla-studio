@@ -30,6 +30,8 @@
 #include <carla/client/ActorList.h>
 #include <carla/geom/Transform.h>
 #include <chrono>
+#include <cstdint>
+#include <limits>
 #include <thread>
 #include <stdexcept>
 #endif
@@ -380,8 +382,13 @@ SpawnResult spawn_in_running_carla(const QString &make, const QString &model,
   sr.detail = "Studio was built without LibCarla.";
   return sr;
 #else
+  if (port < 1 || port > std::numeric_limits<std::uint16_t>::max()) {
+    sr.detail = QString("Invalid CARLA RPC port: %1").arg(port);
+    return sr;
+  }
+  const auto rpcPort = static_cast<std::uint16_t>(port);
   try {
-    auto client = carla::client::Client(host.toStdString(), port);
+    auto client = carla::client::Client(host.toStdString(), rpcPort);
     client.SetTimeout(std::chrono::seconds(60));
     client.GetServerVersion();
     auto world  = client.GetWorld();
@@ -520,8 +527,13 @@ DriveTestResult drive_test_vehicle(const QString &make, const QString &model,
   r.detail = "Studio built without LibCarla.";
   return r;
 #else
+  if (port < 1 || port > std::numeric_limits<std::uint16_t>::max()) {
+    r.detail = QString("Invalid CARLA RPC port: %1").arg(port);
+    return r;
+  }
+  const auto rpcPort = static_cast<std::uint16_t>(port);
   try {
-    auto client = carla::client::Client(host.toStdString(), port);
+    auto client = carla::client::Client(host.toStdString(), rpcPort);
     client.SetTimeout(std::chrono::seconds(60));
     client.GetServerVersion();
     auto world = client.GetWorld();

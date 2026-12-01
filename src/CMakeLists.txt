@@ -32,6 +32,7 @@ if (CARLA_DIR AND NOT TARGET carla-client)
   if (NOT TARGET carla-client)
     message (FATAL_ERROR "CARLA_DIR did not define the carla-client target.")
   endif ()
+  set_property (TARGET carla-client PROPERTY SYSTEM TRUE)
 endif ()
 
 set (CMAKE_CXX_STANDARD 20)
