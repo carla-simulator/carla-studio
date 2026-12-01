@@ -8,8 +8,11 @@
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
+#include <QByteArray>
 #include <QTimer>
 #include <QtTest/QtTest>
+
+#include <vector>
 
 extern void runCliPipelineTests(int argc, char **argv, int &exit_code);
 extern void runGuiMatrixTests(int argc, char **argv, int &exit_code);
@@ -92,6 +95,19 @@ int main(int argc, char *argv[]) {
 
     const QStringList args = app.arguments();
     const bool updateDocs = args.contains("--update-documentation");
+    std::vector<QByteArray> testArgStorage;
+    testArgStorage.reserve(static_cast<size_t>(args.size()));
+    for (const QString &arg : args) {
+        if (arg != "--update-documentation") {
+            testArgStorage.push_back(arg.toLocal8Bit());
+        }
+    }
+    std::vector<char *> testArgv;
+    testArgv.reserve(testArgStorage.size());
+    for (QByteArray &arg : testArgStorage) {
+        testArgv.push_back(arg.data());
+    }
+    const int testArgc = static_cast<int>(testArgv.size());
 
     const QString display = qEnvironmentVariable("DISPLAY", ":0");
     QTextStream(stdout) << "[test-suite] DISPLAY=" << display << "\n";
@@ -113,11 +129,11 @@ int main(int argc, char *argv[]) {
     int exit_code = 0;
 
     QTextStream(stdout) << "\n=== CLI pipeline tests ===\n";
-    runCliPipelineTests(argc, argv, exit_code);
+    runCliPipelineTests(testArgc, testArgv.data(), exit_code);
 
     int gui_code = 0;
     QTextStream(stdout) << "\n=== GUI matrix tests ===\n";
-    runGuiMatrixTests(argc, argv, gui_code);
+    runGuiMatrixTests(testArgc, testArgv.data(), gui_code);
     exit_code |= gui_code;
 
     if (updateDocs) {
