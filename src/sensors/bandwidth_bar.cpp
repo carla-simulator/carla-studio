@@ -123,6 +123,16 @@ BandwidthBar::BandwidthBar(QWidget *parent) : QWidget(parent) {
                 "Normal below 70 %, yellow 70-90 %, red and flashing above 90 %."));
 }
 
+void BandwidthBar::setRowsVisible(bool visible) {
+  m_rowsVisible = visible;
+  setEntries(m_lastEntries);
+}
+
+void BandwidthBar::setLinkLabel(const QString &label) {
+  m_linkLabel = label.isEmpty() ? QStringLiteral("link") : label;
+  setEntries(m_lastEntries);
+}
+
 void BandwidthBar::setCapacityMbps(double mbps) {
   m_capacityMbps = mbps > 0.0 ? mbps : 1000.0;
   setEntries(m_lastEntries);
@@ -191,6 +201,7 @@ void BandwidthBar::setEntries(const QList<BandwidthEntry> &entries) {
       m_rows->removeWidget(row.widget);
       m_rows->insertWidget(pos, row.widget);
     }
+    row.widget->setVisible(m_rowsVisible);
     ++pos;
 
     row.active = s.active;
@@ -244,8 +255,8 @@ void BandwidthBar::refreshStyles() {
         ? QString("color:white; background:%1; border-radius:3px; padding:0 4px;").arg(kCritColor.name())
         : QString("color:%1; padding:0 4px;").arg(kCritColor.name());
   m_header->setStyleSheet(headerStyle);
-  m_header->setText(tr("<b>Preview bandwidth</b> %1 of %2 link &mdash; <b>%3</b>")
-                        .arg(formatMbps(m_totalMbps), formatMbps(m_capacityMbps), percentText(totalPct)));
+  m_header->setText(tr("<b>Bandwidth:</b> %1 of %2 %4 &mdash; <b>%3</b>")
+                        .arg(formatMbps(m_totalMbps), formatMbps(m_capacityMbps), percentText(totalPct), m_linkLabel.toHtmlEscaped()));
 
   QList<BandwidthStackedBar::Segment> segs;
   for (const BandwidthShare &s : std::as_const(m_shares)) {

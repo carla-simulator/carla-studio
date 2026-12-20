@@ -32,6 +32,9 @@ struct RunOptions {
   QString recordName;     // start of the file name, for example "ccr-stationary_ccrs-50-kph"; empty derives it
   QString variantNote;    // written into the run's .json: which standard's values these are, and their source
   std::function<void()> onEgoReady;   // manual mode: called on the runner's thread once the hero exists
+  // Both modes: called on the runner's thread with the hero's actor id once it is spawned, so the
+  // caller can show it (a headless simulator has no window following it).
+  std::function<void(unsigned actorId)> onEgoSpawned;
   std::function<void(const QString &)> log;
   std::function<bool()> cancelled;
 };

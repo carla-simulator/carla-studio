@@ -37,6 +37,10 @@ class BandwidthBar : public QWidget {
 
   void setCapacityMbps(double mbps);
   double capacityMbps() const { return m_capacityMbps; }
+  // What the capacity is, shown after it: "link" by default, e.g. "loopback (measured)" or "en0".
+  void setLinkLabel(const QString &label);
+  // Hide the per-sensor rows and keep only the header and the stacked bar (default: shown).
+  void setRowsVisible(bool visible);
   void setEntries(const QList<BandwidthEntry> &entries);
 
  signals:
@@ -66,6 +70,8 @@ class BandwidthBar : public QWidget {
   QList<BandwidthShare> m_shares;
   QStringList           m_namesSorted;
   double                m_capacityMbps = 1000.0;
+  QString               m_linkLabel = QStringLiteral("link");
+  bool                  m_rowsVisible = true;
   double                m_totalMbps = 0.0;
   bool                  m_flashOn = false;
 };

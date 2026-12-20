@@ -403,6 +403,7 @@ RunResult runScenario(const Scenario &sc, const RunOptions &opt)
     if (!egoActor) { res.error = "Could not place the ego vehicle on the road."; return res; }
     spawned.push_back(egoActor);
     auto ego = std::static_pointer_cast<cc::Vehicle>(egoActor);
+    if (opt.onEgoSpawned) opt.onEgoSpawned(unsigned(egoActor->GetId()));
     say(QString("Ego: %1 at %2 km/h.").arg(QString::fromStdString(egoBp.GetId())).arg(sc.egoKph));
 
     std::optional<carla::rpc::WeatherParameters> savedWeather;
