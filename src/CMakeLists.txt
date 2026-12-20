@@ -235,6 +235,10 @@ target_link_libraries (
   carla-studio-utils PUBLIC
   ${CARLA_STUDIO_QT_CORE_TARGET}
 )
+if (WIN32)
+  # Process list (Toolhelp32, GetProcessMemoryInfo) and network interfaces (GetIfTable2, inet_pton).
+  target_link_libraries (carla-studio-utils PUBLIC psapi iphlpapi ws2_32)
+endif ()
 
 # Game controllers: platform-neutral state/mapping/evdev decoding plus one thin
 # backend per OS (GameController.framework on macOS, evdev + legacy js on
