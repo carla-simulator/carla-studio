@@ -753,6 +753,7 @@ private:
 #include "vehicle/import/vehicle_import_container.h"
 #include "core/cli_entry_points.h"
 #include "utils/carla_version.h"
+#include "codegen/codegen.h"
 
 int runVehicleImportCli(int argc, char **argv);
 
@@ -1910,6 +1911,7 @@ bool dispatchSubcommand(int argc, char *argv[]) {
   else if (sub == "keepalive")               std::exit(carla_cli_keepalive_main(sub_argc, sub_argv.data()));
   else if (sub == "camera-test")             std::exit(carla_cli_camera_test_main(sub_argc, sub_argv.data()));
   else if (sub == "stack")                   std::exit(carla_cli_stack_main(sub_argc, sub_argv.data()));
+  else if (sub == "codegen")                 std::exit(carla_cli_codegen_main(sub_argc, sub_argv.data()));
   else if (sub == "run-test-suite") {
     char selfPath[4096] = {0};
     const ssize_t n = ::readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1);
@@ -1948,6 +1950,7 @@ bool dispatchSubcommand(int argc, char *argv[]) {
       "  carla-studio scenario [--scenario <s>]        TeraSim scenario\n"
       "  carla-studio keepalive [disable|enable|status|run]  system keepalive\n"
       "  carla-studio camera-test [--list|--preset ID|--vendor NAME|--modes all]  stream camera presets, print bandwidth\n"
+      "  carla-studio codegen templates|sensor-rig|dbc [...]  generate code from editable templates\n"
       "  carla-studio stack [--terminator]             launch full cosim stack\n"
       "  carla-studio stop --full                      stop full stack\n"
       "  carla-studio help                              this message\n");
@@ -17991,6 +17994,146 @@ int main(int argc, char *argv[]) {
     act->setToolTip(QString::fromUtf8(s.tip));
   }
   sensorPresetsMenu->setToolTipsVisible(true);
+  // Sense › Cfg › Generate code: the rig set up here, or a DBC file, as source code from editable
+  // templates (src/codegen/templates). "Copy the templates to edit" puts them in a folder; from then
+  // on Studio uses that folder's files wherever they exist.
+  QMenu *codegenMenu = senseCfgMenu->addMenu(QStringLiteral("Generate code"));
+  auto codegenTemplateDir = []() { return QSettings().value("codegen/templates_dir").toString(); };
+  auto showGenerated = [&window](const QString &title, const QString &outDir, const QStringList &written) {
+    QMessageBox box(&window);
+    box.setWindowTitle(title);
+    box.setText(QString("%1 files written to\n%2").arg(written.size()).arg(QDir::toNativeSeparators(outDir)));
+    QStringList names;
+    for (const QString &f : written) names << QDir(outDir).relativeFilePath(f);
+    box.setDetailedText(names.join('\n'));
+    QPushButton *open = box.addButton(QStringLiteral("Open folder"), QMessageBox::ActionRole);
+    box.addButton(QMessageBox::Close);
+    box.exec();
+    if (box.clickedButton() == open) QDesktopServices::openUrl(QUrl::fromLocalFile(outDir));
+  };
+  // The rig as Sense and Assembly have it: every ticked sensor and instance, its mount in CARLA's
+  // actor frame, and its Sensor Characteristics.
+  auto buildRig = [&]() {
+    studio::codegen::Rig rig;
+    rig.vehicle = QSettings().value("vehicle/blueprint", rig.vehicle).toString().trimmed();
+    const struct { std::vector<QCheckBox *> *checks; std::vector<int> *counts; } categories[] = {
+      {&cameraChecks, &cameraSensorCounts}, {&radarChecks, &radarSensorCounts}, {&lidarChecks, &lidarSensorCounts},
+      {&navChecks, &navSensorCounts}, {&gtChecks, &gtSensorCounts}, {&sonarChecks, &sonarSensorCounts},
+    };
+    QSet<QString> ids;
+    QSettings attrStore;
+    for (const auto &c : categories) {
+      for (size_t i = 0; i < c.checks->size(); ++i) {
+        QCheckBox *check = (*c.checks)[i];
+        if (!check || !check->isChecked()) continue;
+        const QString sn = check->property("sensor_name").toString();
+        const int count = std::max(1, (*c.counts)[i]);
+        const QStringList directions = kDirectionalSensors.value(sn);
+        // Fisheye is a 120° RGB camera in CARLA (Studio applies the fisheye look in software).
+        QString blueprint = kSensorCatalog.value(sn).blueprintId;
+        if (blueprint.isEmpty() || blueprint == QLatin1String("sensor.camera.rgb_fisheye")) blueprint = QStringLiteral("sensor.camera.rgb");
+        QList<QPair<QString, QString>> attrs;
+        for (const SensorAttrSpec &a : sensorAttributeSpecs(sn)) {
+          const double v = attrStore.value(QString("sensorAttrs/%1/%2").arg(sn, QLatin1String(a.name)), a.def).toDouble();
+          attrs.append({QString::fromLatin1(a.name),
+                        a.type == 'b' ? QString(v != 0.0 ? "true" : "false")
+                        : a.type == 'i' ? QString::number(qint64(v)) : QString::number(v, 'g', 10)});
+        }
+        for (int inst = 1; inst <= count; ++inst) {
+          const QString key = sensor_mount_key(sn, inst);
+          const SensorMountConfig m = sensor_mount_configs.contains(key) ? sensor_mount_configs.value(key)
+                                                                         : getOrCreateSensorMount(sn);
+          const auto origin = frameOriginRearBaselink(m.framePreset);
+          const auto centre = frameOriginRearBaselink(QStringLiteral("Vehicle Center"));
+          studio::codegen::RigSensor s;
+          const QString label = inst <= directions.size() ? directions[inst - 1]
+                              : (count > 1 ? QString("%1 %2").arg(sn).arg(inst) : sn);
+          s.id = studio::codegen::identifier(label);
+          for (int n = 2; ids.contains(s.id); ++n) s.id = studio::codegen::identifier(label) + QString("_%1").arg(n);
+          ids.insert(s.id);
+          s.sense = sn;
+          s.blueprint = blueprint;
+          s.x = origin.first + m.tx - centre.first;
+          s.y = m.ty;
+          s.z = origin.second + m.tz - centre.second;
+          s.roll = m.rx; s.pitch = m.ry; s.yaw = m.rz;
+          s.attributes = attrs;
+          rig.sensors.append(s);
+        }
+      }
+    }
+    return rig;
+  };
+  codegenMenu->addAction(QStringLiteral("Sensor rig: Python, C++ and ROS 2…"), &window, [&, buildRig, codegenTemplateDir, showGenerated]() {
+    const studio::codegen::Rig rig = buildRig();
+    if (rig.sensors.isEmpty()) {
+      QMessageBox::information(&window, QStringLiteral("Generate code"), QStringLiteral("Tick at least one sensor in Sense first."));
+      return;
+    }
+    const QString outDir = QFileDialog::getExistingDirectory(&window, QStringLiteral("Folder for the generated sensor-rig code"),
+        QSettings().value("codegen/last_out", QDir::homePath()).toString());
+    if (outDir.isEmpty()) return;
+    QSettings().setValue("codegen/last_out", outDir);
+    QString error;
+    QStringList written;
+    const auto files = studio::codegen::generate("sensor_rig", studio::codegen::rigContext(rig), codegenTemplateDir(), &error);
+    QFile rigFile(QDir(outDir).filePath("rig.json"));   // read back by `carla-studio codegen sensor-rig --rig`
+    if (files.isEmpty() || !studio::codegen::writeFiles(files, outDir, &written, &error)
+        || !rigFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+      QMessageBox::warning(&window, QStringLiteral("Generate code"), error.isEmpty() ? QStringLiteral("Cannot write rig.json") : error);
+      return;
+    }
+    rigFile.write(QJsonDocument(studio::codegen::rigToJson(rig)).toJson(QJsonDocument::Indented));
+    written << rigFile.fileName();
+    showGenerated(QStringLiteral("Sensor rig code"), outDir, written);
+  });
+  codegenMenu->addAction(QStringLiteral("CAN codec from a DBC file…"), &window, [&, codegenTemplateDir, showGenerated]() {
+    const QString dbcPath = QFileDialog::getOpenFileName(&window, QStringLiteral("DBC file"),
+        QSettings().value("codegen/last_dbc", QDir::homePath()).toString(), QStringLiteral("DBC (*.dbc);;All files (*)"));
+    if (dbcPath.isEmpty()) return;
+    QSettings().setValue("codegen/last_dbc", QFileInfo(dbcPath).absolutePath());
+    QFile in(dbcPath);
+    studio::codegen::Dbc dbc;
+    QString error;
+    if (!in.open(QIODevice::ReadOnly) || !studio::codegen::parseDbc(QString::fromLatin1(in.readAll()), &dbc, &error)) {
+      QMessageBox::warning(&window, QStringLiteral("Generate code"), QString("%1: %2").arg(QFileInfo(dbcPath).fileName(), error.isEmpty() ? QStringLiteral("cannot read") : error));
+      return;
+    }
+    const QString outDir = QFileDialog::getExistingDirectory(&window, QStringLiteral("Folder for the generated codec"),
+        QSettings().value("codegen/last_out", QFileInfo(dbcPath).absolutePath()).toString());
+    if (outDir.isEmpty()) return;
+    QSettings().setValue("codegen/last_out", outDir);
+    QStringList written;
+    const auto files = studio::codegen::generate("dbc_codec",
+        studio::codegen::dbcContext(dbc, QFileInfo(dbcPath).completeBaseName(), QFileInfo(dbcPath).fileName()), codegenTemplateDir(), &error);
+    if (files.isEmpty() || !studio::codegen::writeFiles(files, outDir, &written, &error)) {
+      QMessageBox::warning(&window, QStringLiteral("Generate code"), error);
+      return;
+    }
+    showGenerated(QStringLiteral("CAN codec"), outDir, written);
+  });
+  codegenMenu->addSeparator();
+  QAction *useBuiltInTemplates = new QAction(QStringLiteral("Use the built-in templates"), codegenMenu);
+  codegenMenu->addAction(QStringLiteral("Copy the templates to edit…"), &window, [&, showGenerated, useBuiltInTemplates]() {
+    const QString dir = QFileDialog::getExistingDirectory(&window, QStringLiteral("Folder for your copy of the templates"),
+        QSettings().value("codegen/templates_dir", QDir::homePath()).toString());
+    if (dir.isEmpty()) return;
+    QStringList written;
+    QString error;
+    if (!studio::codegen::exportTemplates(dir, &written, &error)) {
+      QMessageBox::warning(&window, QStringLiteral("Generate code"), error);
+      return;
+    }
+    QSettings().setValue("codegen/templates_dir", dir);   // generation now prefers these files
+    useBuiltInTemplates->setEnabled(true);
+    showGenerated(QStringLiteral("Templates to edit (Studio now uses this folder)"), dir, written);
+  });
+  codegenMenu->addAction(useBuiltInTemplates);
+  useBuiltInTemplates->setEnabled(!codegenTemplateDir().isEmpty());
+  QObject::connect(useBuiltInTemplates, &QAction::triggered, &window, [useBuiltInTemplates]() {
+    QSettings().remove("codegen/templates_dir");
+    useBuiltInTemplates->setEnabled(false);
+  });
   if (previewWindowFileMenu) {
     previewWindowFileMenu->addAction(previewAddEmptySlotAct);
     previewWindowFileMenu->addAction(previewClearLayoutAct);

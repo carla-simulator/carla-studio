@@ -30,6 +30,11 @@
 #include "vehicle/mount/sensor_mount_key.h"
 #include "core/studio_app_context.h"
 #include "utils/resource_fit.h"
+#include "codegen/codegen.h"
+#include "codegen/template_engine.h"
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include "setup/prereq_probe.h"
 #include "sensors/bandwidth_shares.h"
 #include <QFileInfo>
@@ -1718,6 +1723,194 @@ private slots:
     QVERIFY(adas::demoFor("euro-ncap", "AEB Car-to-Car Rear (CCR)").runnable());
     QVERIFY(adas::demoFor("unece", "R152 - Advanced Emergency Braking System (AEBS), M1/N1").runnable());
     QVERIFY(adas::demoFor("no-such-region", "x").reason == "Not classified yet.");
+  }
+
+  // ---- code generation ------------------------------------------------------------------------
+
+  void codegen_template_engine_renders_values_sections_and_lists() {
+    using studio::codegen::renderTemplate;
+    const QVariantMap ctx{
+      {"name", "rig"}, {"on", true}, {"off", false}, {"empty", QVariantList{}},
+      {"items", QVariantList{QVariantMap{{"v", "a"}}, QVariantMap{{"v", "b"}}, QVariantMap{{"v", "c"}}}},
+    };
+    QCOMPARE(renderTemplate("x {{name}} y", ctx), QString("x rig y"));
+    QCOMPARE(renderTemplate("{{#on}}yes{{/on}}{{#off}}no{{/off}}{{^off}}!{{/off}}", ctx), QString("yes!"));
+    QCOMPARE(renderTemplate("[{{#items}}{{v}}{{^@last}},{{/@last}}{{/items}}]", ctx), QString("[a,b,c]"));
+    QCOMPARE(renderTemplate("{{#items}}{{@index}}{{name}}{{/items}}", ctx), QString("0rig1rig2rig"));   // outer lookup
+    QCOMPARE(renderTemplate("{{^empty}}none{{/empty}}{{missing}}", ctx), QString("none"));
+    QCOMPARE(renderTemplate("{{! a comment }}ok", ctx), QString("ok"));
+    // A section tag alone on its line leaves no blank line behind.
+    QCOMPARE(renderTemplate("a\n  {{#items}}\n- {{v}}\n  {{/items}}\nb\n", ctx), QString("a\n- a\n- b\n- c\nb\n"));
+    QString error;
+    QVERIFY(renderTemplate("{{#items}} never closed", ctx, &error).isEmpty());
+    QVERIFY(!error.isEmpty());
+  }
+
+  static QString sampleDbc() {
+    return QStringLiteral(
+      "VERSION \"\"\n"
+      "BO_ 291 VehicleSpeed: 8 ECU\n"
+      " SG_ Speed : 0|16@1+ (0.01,0) [0|655.35] \"km/h\" Vector__XXX\n"
+      " SG_ Accel : 16|12@1- (0.01,0) [-20.48|20.47] \"m/s2\" Vector__XXX\n"
+      "BO_ 2147484453 SteeringBE: 8 EPS\n"
+      " SG_ Angle : 7|16@0- (0.1,0) [-3276.8|3276.7] \"deg\" Vector__XXX\n"
+      " SG_ Counter : 23|4@0+ (1,0) [0|15] \"\" Vector__XXX\n"
+      "CM_ SG_ 291 Speed \"comments are ignored\";\n");
+  }
+
+  void codegen_dbc_reader_reads_messages_and_signals() {
+    using namespace studio::codegen;
+    Dbc dbc;
+    QString error;
+    QVERIFY2(parseDbc(sampleDbc(), &dbc, &error), qPrintable(error));
+    QCOMPARE(dbc.messages.size(), 2);
+    QCOMPARE(dbc.messages[0].id, 291u);
+    QVERIFY(!dbc.messages[0].extended);
+    QCOMPARE(dbc.messages[1].id, 0x325u);                       // 2147484453 carries the extended-frame flag
+    QVERIFY(dbc.messages[1].extended);
+    const DbcSignal &accel = dbc.messages[0].sigs[1];
+    QCOMPARE(accel.start, 16);
+    QCOMPARE(accel.length, 12);
+    QVERIFY(accel.intel && accel.isSigned);
+    QCOMPARE(accel.unit, QString("m/s2"));
+    QVERIFY(!dbc.messages[1].sigs[0].intel);
+    // A signal that runs past the end of its message is refused.
+    QVERIFY(!parseDbc("BO_ 1 M: 1 X\n SG_ S : 4|8@1+ (1,0) [0|0] \"\" X\n", &dbc, &error));
+  }
+
+  void codegen_dbc_codec_compiles_and_packs_exact_bytes() {
+    using namespace studio::codegen;
+    Dbc dbc;
+    QString error;
+    QVERIFY(parseDbc(sampleDbc(), &dbc, &error));
+    const auto files = generate("dbc_codec", dbcContext(dbc, "vehicle", "sample.dbc"), QString(), &error);
+    QVERIFY2(!files.isEmpty(), qPrintable(error));
+    QTemporaryDir dir;
+    QStringList written;
+    QVERIFY2(writeFiles(files, dir.path(), &written, &error), qPrintable(error));
+    QVERIFY(QFileInfo::exists(dir.filePath("vehicle_codec.h")));
+    QVERIFY(QFileInfo::exists(dir.filePath("vehicle_codec.c")));
+    QVERIFY(QFileInfo::exists(dir.filePath("vehicle_example.c")));
+
+    QString compiler;
+    for (const char *c : {"cc", "clang", "gcc"})
+      if (compiler.isEmpty()) compiler = QStandardPaths::findExecutable(QString::fromLatin1(c));
+    if (compiler.isEmpty()) QSKIP("no C compiler on PATH to build the generated codec");
+
+    // Intel 16-bit 48.12 km/h at 0.01 -> 4812 = 0x12CC, low byte first; Intel 12-bit signed -1.0 at
+    // 0.01 -> -100 = 0xF9C; Motorola 16-bit signed -1.0 at 0.1 -> 0xFFF6, high byte first;
+    // Motorola 4-bit 5 from start bit 23 -> the top nibble of byte 2.
+    QFile harness(dir.filePath("harness.c"));
+    QVERIFY(harness.open(QIODevice::WriteOnly));
+    harness.write(
+      "#include \"vehicle_codec.h\"\n"
+      "static int near(double a, double b) { double d = a - b; if (d < 0) d = -d; return d < 1e-6; }\n"
+      "int main(void) {\n"
+      "  uint8_t d[8];\n"
+      "  vehicle_vehiclespeed_t s = {0}, sr;\n"
+      "  vehicle_steeringbe_t a = {0}, ar;\n"
+      "  s.speed = 48.12; s.accel = -1.0;\n"
+      "  if (vehicle_vehiclespeed_pack(d, 8, &s) != 0) return 10;\n"
+      "  if (d[0] != 0xCC || d[1] != 0x12 || d[2] != 0x9C || d[3] != 0x0F) return 11;\n"
+      "  if (vehicle_vehiclespeed_unpack(d, 8, &sr) != 0 || !near(sr.speed, 48.12) || !near(sr.accel, -1.0)) return 12;\n"
+      "  a.angle = -1.0; a.counter = 5;\n"
+      "  if (vehicle_steeringbe_pack(d, 8, &a) != 0) return 13;\n"
+      "  if (d[0] != 0xFF || d[1] != 0xF6 || d[2] != 0x50) return 14;\n"
+      "  if (vehicle_steeringbe_unpack(d, 8, &ar) != 0 || !near(ar.angle, -1.0) || !near(ar.counter, 5.0)) return 15;\n"
+      "  if (vehicle_vehiclespeed_pack(d, 4, &s) != -1) return 16;\n"
+      "  return VEHICLE_STEERINGBE_ID == 0x325u && VEHICLE_STEERINGBE_EXTENDED == 1 ? 0 : 17;\n"
+      "}\n");
+    harness.close();
+    for (const QStringList &program : {QStringList{"harness.c", "vehicle_codec.c"},
+                                       QStringList{"vehicle_example.c", "vehicle_codec.c"}}) {
+      QProcess cc;
+      cc.setWorkingDirectory(dir.path());
+      cc.start(compiler, QStringList{"-std=c99", "-Wall", "-Wextra", "-Werror", "-o", "prog"} + program);
+      QVERIFY(cc.waitForFinished(60000));
+      QVERIFY2(cc.exitCode() == 0, cc.readAllStandardError().constData());
+      QProcess run;
+      run.start(dir.filePath("prog"), QStringList{});
+      QVERIFY(run.waitForFinished(30000));
+      QCOMPARE(run.exitCode(), 0);
+    }
+  }
+
+  void codegen_sensor_rig_writes_python_cpp_and_ros_files() {
+    using namespace studio::codegen;
+    Rig rig;
+    RigSensor cam{"camera_front_1", "RGB", "sensor.camera.rgb", 1.9, 0.0, 1.35, 0.0, -2.0, 0.0,
+                  {{"image_size_x", "800"}, {"fov", "90"}}};
+    RigSensor left{"fisheye_left_3", "Fisheye", "sensor.camera.rgb", 0.35, -1.18, 1.36, 0.0, 0.0, -90.0,
+                   {{"fov", "120"}}};
+    rig.sensors = {cam, left};
+    QString error;
+    Rig back;
+    QVERIFY2(rigFromJson(rigToJson(rig), &back, &error), qPrintable(error));
+    QCOMPARE(back.sensors.size(), 2);
+    QCOMPARE(back.sensors[1].yaw, -90.0);
+
+    const auto files = generate("sensor_rig", rigContext(rig), QString(), &error);
+    QVERIFY2(!files.isEmpty(), qPrintable(error));
+    QTemporaryDir dir;
+    QVERIFY(writeFiles(files, dir.path(), nullptr, &error));
+    QFile py(dir.filePath("spawn_sensors.py"));
+    QVERIFY(py.open(QIODevice::ReadOnly));
+    const QString pyText = QString::fromUtf8(py.readAll());
+    QVERIFY(pyText.contains("\"blueprint\": \"sensor.camera.rgb\""));
+    QVERIFY(pyText.contains("\"image_size_x\": \"800\""));
+    QVERIFY(pyText.contains("\"location\": (0.35, -1.18, 1.36)"));
+    QFile cpp(dir.filePath("spawn_sensors.cpp"));
+    QVERIFY(cpp.open(QIODevice::ReadOnly));
+    QVERIFY(QString::fromUtf8(cpp.readAll()).contains("cg::Rotation( 0.0f, -90.0f, 0.0f )"));
+
+    // objects.json is valid JSON, in ROS axes (y and yaw change sign).
+    QFile ros(dir.filePath("objects.json"));
+    QVERIFY(ros.open(QIODevice::ReadOnly));
+    QJsonParseError perr;
+    const QJsonDocument doc = QJsonDocument::fromJson(ros.readAll(), &perr);
+    QVERIFY2(perr.error == QJsonParseError::NoError, qPrintable(perr.errorString()));
+    const QJsonArray sensors = doc.object().value("objects").toArray().at(0).toObject().value("sensors").toArray();
+    QCOMPARE(sensors.size(), 2);
+    QCOMPARE(sensors.at(1).toObject().value("spawn_point").toObject().value("y").toDouble(), 1.18);
+    QCOMPARE(sensors.at(1).toObject().value("spawn_point").toObject().value("yaw").toDouble(), 90.0);
+
+    const QString python = QStandardPaths::findExecutable("python3");
+    if (!python.isEmpty()) {
+      QProcess check;
+      check.start(python, {"-m", "py_compile", dir.filePath("spawn_sensors.py")});
+      QVERIFY(check.waitForFinished(30000));
+      QVERIFY2(check.exitCode() == 0, check.readAllStandardError().constData());
+    }
+  }
+
+  void codegen_user_templates_replace_and_extend_the_built_in_ones() {
+    using namespace studio::codegen;
+    QTemporaryDir dir;
+    QStringList written;
+    QString error;
+    QVERIFY(exportTemplates(dir.path(), &written, &error));
+    QVERIFY(QFileInfo::exists(dir.filePath("sensor_rig/spawn_sensors.py")));
+    QVERIFY(QFileInfo::exists(dir.filePath("dbc_codec/{{base}}_codec.h")));
+    // An edited template wins, an added one is rendered too, and exporting again keeps the edit.
+    QFile edited(dir.filePath("sensor_rig/spawn_sensors.py"));
+    QVERIFY(edited.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    edited.write("# my rig: {{sensor_count}} sensors\n");
+    edited.close();
+    QFile added(dir.filePath("sensor_rig/ids.txt"));
+    QVERIFY(added.open(QIODevice::WriteOnly));
+    added.write("{{#sensors}}{{id}}\n{{/sensors}}");
+    added.close();
+    QStringList again;
+    QVERIFY(exportTemplates(dir.path(), &again, &error));
+    QVERIFY(!again.contains(dir.filePath("sensor_rig/spawn_sensors.py")));
+    Rig rig;
+    rig.sensors = {RigSensor{"a", "RGB", "sensor.camera.rgb", 0, 0, 0, 0, 0, 0, {}}};
+    const auto files = generate("sensor_rig", rigContext(rig), dir.path(), &error);
+    QMap<QString, QString> byName;
+    for (const auto &f : files) byName.insert(f.path, f.content);
+    QCOMPARE(byName.value("spawn_sensors.py"), QString("# my rig: 1 sensors\n"));
+    QCOMPARE(byName.value("ids.txt"), QString("a\n"));
+    QVERIFY(byName.contains("objects.json"));   // not edited: the built-in template
   }
 };
 
