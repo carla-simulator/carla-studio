@@ -1,23 +1,25 @@
 # Citation File Format - https://citation-file-format.github.io/
 #
 # GitHub renders a "Cite this repository" button from this file and emits
-# BibTeX, APA, and Chicago citations on demand. Update the `version:` and
-# `date-released:` fields with each tagged release; everything else is
-# stable for the life of the project.
+# BibTeX, APA, and Chicago citations on demand. There is no `version:` on
+# purpose, so the citation is the same for every release:
+#   Abdul, Hashim. (2026). CARLA Studio [Computer software].
 cff-version: 1.2.0
 title: CARLA Studio
 message: >-
   If you use CARLA Studio in research, demos, products, or derivative
-  works, please cite it using the metadata below. Citation is requested
-  in addition to the source-redistribution obligations of the
-  AGPL-3.0-or-later license under which CARLA Studio is distributed.
+  works, please cite it: Abdul, Hashim. (2026). CARLA Studio [Computer
+  software]. Citation is requested in addition to the obligations of the
+  licences: CARLA Studio is distributed under AGPL-3.0-or-later, and its
+  code-generation templates (src/codegen/templates) under Apache-2.0,
+  whose NOTICE file carries this citation.
 type: software
 authors:
-  - family-names: Abdul
-    given-names: Hashim
+  # One name, not family-names / given-names: GitHub's "Cite this repository" prints a
+  # name like this as written, so the citation reads "Abdul, Hashim." in full.
+  - name: "Abdul, Hashim"
     alias: im-hashim
     website: "https://github.com/im-hashim"
-    affiliation: ""
 identifiers:
   - type: url
     value: "https://github.com/im-hashim"
@@ -42,10 +44,6 @@ keywords:
   - cpp
 license: AGPL-3.0-or-later
 license-url: "https://www.gnu.org/licenses/agpl-3.0.html"
-# Bumped in lockstep with CARLA_STUDIO_VERSION in
-# Apps/CarlaStudio/CMakeLists.txt and the corresponding CHANGELOG.md
-# entry. Treat all three as one source of truth.
-version: 1.0.0
 date-released: 2026-04-25
 abstract: >-
   CARLA Studio is a Qt-based desktop application for the CARLA
@@ -57,4 +55,5 @@ abstract: >-
   NCore, Lyra 2.0, Asset-Harvester). Studio orchestrates downloads,
   manages Hugging Face datasets and models, gates GPU-heavy operations
   via local-resource probes, and offers cloud-GPU offload via NVIDIA
-  Brev. License: AGPL-3.0-or-later.
+  Brev. License: AGPL-3.0-or-later; the code-generation templates are
+  Apache-2.0.
