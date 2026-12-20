@@ -50,6 +50,7 @@
 #include "setup/build_progress.h"
 #include "setup/setup_wizard_dialog.h"
 #include "utils/system_stats.h"
+#include "utils/carla_version.h"
 #include "testplans/adas_scenarios.h"
 #include "testplans/test_plans.h"
 
@@ -161,7 +162,7 @@ private slots:
     QVERIFY2(!source.isEmpty(), "Unable to read app carla_studio.cpp");
 
     QVERIFY2(source.contains("carla_process_table"), "Missing live process table widget");
-    QVERIFY2(source.contains("\"PID\" << \"Process\" << \"CPU\" << \"Memory\" << \"GPU\""),
+    QVERIFY2(source.contains("\"PID\" << \"Name\" << \"CPU\" << \"MEM\" << \"GPU\" << \"NET\""),
              "Live process table header columns changed");
     QVERIFY2(source.contains("trackedCarlaPids"), "Missing tracked PID store");
     QVERIFY2(source.contains("echo $!"), "START path does not capture child PID");
@@ -1450,6 +1451,71 @@ private slots:
     const auto gpu = st::parseIoregGpuSeconds(ioreg);
     QCOMPARE(gpu.value(431), 2.5);
     QVERIFY(!gpu.contains(5));
+    QCOMPARE(st::parseIfconfigMediaMbps("en0: flags=8863<UP>\n\tmedia: autoselect (1000baseT <full-duplex>)\n"), qint64(1000));
+    QCOMPARE(st::parseIfconfigMediaMbps("\tmedia: autoselect (10Gbase-T <full-duplex>)\n"), qint64(10000));
+    QCOMPARE(st::parseIfconfigMediaMbps("\tmedia: autoselect (2500Base-T <full-duplex>)\n"), qint64(2500));
+    QCOMPARE(st::parseIfconfigMediaMbps("\tmedia: autoselect\n\tstatus: active\n"), qint64(-1));   // Wi-Fi: no speed
+    QCOMPARE(st::parseIfconfigMediaMbps("lo0: flags=8049<UP,LOOPBACK>\n"), qint64(-1));
+  }
+
+  void system_stats_process_tree_and_net() {
+    namespace st = carla_studio_stats;
+    auto row = [](qint64 pid, qint64 ppid, const char *name) {
+      st::PsRow r; r.pid = pid; r.ppid = ppid; r.name = QString::fromLatin1(name); return r;
+    };
+    // 10 started 11 and 13; 11 started 12; 20 is unrelated; 30 is its own parent (launchd-like).
+    const QList<st::PsRow> rows{row(10, 1, "studio"), row(11, 10, "CarlaUnreal"), row(12, 11, "ShaderCompile"),
+                                row(13, 10, "python3"), row(20, 1, "other"), row(30, 30, "self")};
+    const auto tree = st::processTreeBelow(10, rows);
+    QCOMPARE(tree.size(), 3);
+    QCOMPARE(tree[0].first.pid, qint64(11)); QCOMPARE(tree[0].second, 1);
+    QCOMPARE(tree[1].first.pid, qint64(12)); QCOMPARE(tree[1].second, 2);   // depth first
+    QCOMPARE(tree[2].first.pid, qint64(13)); QCOMPARE(tree[2].second, 1);
+    QVERIFY(st::processTreeBelow(20, rows).isEmpty());
+    QVERIFY(st::processTreeBelow(30, rows).isEmpty());                   // no loop on a self-parent
+
+    const auto net = st::parseNettopBytes(",bytes_in,bytes_out,\nlaunchd.1,0,0,\nCarlaUnreal-Mac.Shipping.4242,1000,500,\n");
+    QCOMPARE(net.value(4242).in, 1000.0);                               // the pid follows the last dot
+    QCOMPARE(net.value(4242).out, 500.0);
+    QCOMPARE(net.value(1).in + net.value(1).out, 0.0);
+    QVERIFY(!net.contains(0));
+
+    st::ProcessTable table;
+    table.sample();
+    QTest::qWait(300);
+    const QList<st::PsRow> all = table.sample();
+    const qint64 self = QCoreApplication::applicationPid();
+    const auto me = std::find_if(all.begin(), all.end(), [&](const st::PsRow &r) { return r.pid == self; });
+    QVERIFY(me != all.end());
+    QVERIFY(!me->name.isEmpty());
+    QVERIFY(me->rssKib > 0);
+
+    st::ThreadTable threads;
+    const QList<st::ThreadRow> mine = threads.sample(self);
+    QVERIFY(!mine.isEmpty());                                             // at least the main thread
+    QVERIFY(std::all_of(mine.begin(), mine.end(), [](const st::ThreadRow &t) { return t.tid != 0; }));
+  }
+
+  void carla_release_ignores_a_source_build_suffix() {
+    using studio::utils::sameCarlaRelease;
+    QVERIFY(sameCarlaRelease("1.0-169e5b6c7", "1.0"));      // client built from source, release simulator
+    QVERIFY(sameCarlaRelease(" 1.0 ", "1.0"));
+    QVERIFY(!sameCarlaRelease("0.9.16", "1.0"));
+    QVERIFY(!sameCarlaRelease("", "1.0"));
+  }
+
+  void system_stats_localhost_is_the_loopback_interface() {
+#ifndef Q_OS_WIN
+    const carla_studio_stats::LinkSample s = carla_studio_stats::sampleLink(QStringLiteral("localhost"));
+    QVERIFY(s.valid);
+    QVERIFY(s.loopback);
+    QVERIFY(s.iface.startsWith(QLatin1String("lo")));
+    QVERIFY(s.mtu > 0);
+    QCOMPARE(s.speedMbps, qint64(-1));                         // loopback has no link speed
+    QVERIFY(carla_studio_stats::loopbackMbps() > 100.0);       // measured, cached: far above any NIC
+#else
+    QSKIP("POSIX interfaces only");
+#endif
   }
 
   void system_stats_counts_only_the_chosen_process_tree() {
