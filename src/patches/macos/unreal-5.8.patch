@@ -1,0 +1,216 @@
+diff --git a/Engine/Config/Apple/Apple_SDK.json b/Engine/Config/Apple/Apple_SDK.json
+index 02e6c6eb4..795994652 100644
+--- a/Engine/Config/Apple/Apple_SDK.json
++++ b/Engine/Config/Apple/Apple_SDK.json
+@@ -2,7 +2,7 @@
+ 	"//1": "Xcode versions:",
+ 		"MainVersion": "26.1.1",
+ 		"MinVersion": "15.2.0",
+-		"MaxVersion": "26.9.0",
++		"MaxVersion": "27.99.0",
+ 	"//2": "!!!",
+ 	"//3": "NOTE: If you update the MaxVersion, double check the AppleVersionToLLVMVersion array below!!!",
+ 	"//4": "!!!",
+@@ -22,6 +22,7 @@
+ 			"16.0.0-17.0.6",
+ 			"16.3.0-19.1.4",
+ 			"26.0.0-19.1.5",
+-			"26.4.0-21.1.6"
++			"26.4.0-21.1.6",
++			"27.0.0-21.1.6" // Xcode 27 (Apple Clang 21); LLVM mapping assumed same as 26.4
+ 		]
+ }
+diff --git a/Engine/Plugins/Runtime/USDCore/Source/ThirdParty/USD/include/pxr/usd/sdf/childrenProxy.h b/Engine/Plugins/Runtime/USDCore/Source/ThirdParty/USD/include/pxr/usd/sdf/childrenProxy.h
+index c28d8f03c..8769aab9a 100644
+--- a/Engine/Plugins/Runtime/USDCore/Source/ThirdParty/USD/include/pxr/usd/sdf/childrenProxy.h
++++ b/Engine/Plugins/Runtime/USDCore/Source/ThirdParty/USD/include/pxr/usd/sdf/childrenProxy.h
+@@ -447,6 +447,21 @@ private:
+         return _Validate(CanInsert) ? _PrimInsert(value, index) : false;
+     }
+ 
++    // Stub: upstream OpenUSD has _Set; UE-vendored USD strips it. The
++    // _ValueProxy::operator= template that calls this is not exercised by
++    // CARLA, but Apple Clang 21 instantiates the body during USDCore build.
++    // Mirror upstream's _Validate(CanSet) gate and emit TF_CODING_ERROR so
++    // that any future call site fails loudly rather than silently no-op-ing.
++    bool _Set(const key_type& /*key*/, const mapped_type& /*value*/)
++    {
++        if (!_Validate(CanSet)) {
++            return false;
++        }
++        TF_CODING_ERROR("_Set is not implemented in the UE-vendored OpenUSD "
++                        "build of childrenProxy");
++        return false;
++    }
++
+     bool _Erase(const key_type& key)
+     {
+         return _Validate(CanErase) ? _PrimErase(key) : false;
+diff --git a/Engine/Source/Programs/UnrealBuildTool/Platform/Apple/AppleToolChain.cs b/Engine/Source/Programs/UnrealBuildTool/Platform/Apple/AppleToolChain.cs
+index 030eeebb4..75f0656f5 100644
+--- a/Engine/Source/Programs/UnrealBuildTool/Platform/Apple/AppleToolChain.cs
++++ b/Engine/Source/Programs/UnrealBuildTool/Platform/Apple/AppleToolChain.cs
+@@ -692,6 +692,14 @@ namespace UnrealBuildTool
+ 			Arguments.Add($"-target {ToolChainSettings.Value.GetTargetTuple(CompileEnvironment.Architecture, Target!.Platform, Target!.Type)}");
+ 			Arguments.Add($"-sdk {ToolChainSettings.Value.GetSDKPath(CompileEnvironment.Architecture)}");
+ 
++			// SwiftUI macros (@State, @Observable, ...) are host plugins that ship in the platform's Developer
++			// directory; xcodebuild passes them explicitly, plain swiftc does not find them (Xcode 27).
++			DirectoryReference SwiftPluginDir = DirectoryReference.Combine(ToolChainSettings.Value.GetSDKPath(CompileEnvironment.Architecture), "..", "..", "usr", "lib", "swift", "host", "plugins");
++			if (DirectoryReference.Exists(SwiftPluginDir))
++			{
++				Arguments.Add($"-plugin-path \"{SwiftPluginDir.FullName}\"");
++			}
++
+ 			Arguments.Add($"-swift-version 5");
+ 			if (CompileEnvironment.bCreateDebugInfo)
+ 			{
+diff --git a/Engine/Source/Programs/UnrealBuildTool/Platform/Mac/MacToolChain.cs b/Engine/Source/Programs/UnrealBuildTool/Platform/Mac/MacToolChain.cs
+index f1060d361..171c4f222 100644
+--- a/Engine/Source/Programs/UnrealBuildTool/Platform/Mac/MacToolChain.cs
++++ b/Engine/Source/Programs/UnrealBuildTool/Platform/Mac/MacToolChain.cs
+@@ -139,6 +139,17 @@ namespace UnrealBuildTool
+ 			base.GetCompileArguments_WarningsAndErrors(CompileEnvironment, Arguments);
+ 
+ 			//Arguments.Add("-Wsign-compare"); // fed up of not seeing the signed/unsigned warnings we get on Windows - lets enable them here too.
++
++			// Apple Clang 21 (Xcode 26 / macOS 26) introduced many new diagnostics that
++			// UE5 5.5 source predates. Disable -Werror globally on Mac as a baseline.
++			// `-Wno-error` ought to suffice but `-Werror=<specific>` flags later in the
++			// argument list can re-promote individual warnings; explicitly disabling the
++			// few that fire across the engine guarantees they're suppressed regardless.
++			Arguments.Add("-Wno-error");
++			// Wmissing-template-arg-list-after-template-kw is new in LLVM 21; UE5 5.5
++			// uses the older `T::template foo()` form without args list which the
++			// upstream stdlib doesn't yet require. Suppress entirely.
++			Arguments.Add("-Wno-missing-template-arg-list-after-template-kw");
+ 		}
+ 
+ 		/// <inheritdoc/>
+diff --git a/Engine/Source/Runtime/ApplicationCore/Private/Mac/MacConsoleOutputDevice.cpp b/Engine/Source/Runtime/ApplicationCore/Private/Mac/MacConsoleOutputDevice.cpp
+index 2b67e8890..5bd4b8a38 100644
+--- a/Engine/Source/Runtime/ApplicationCore/Private/Mac/MacConsoleOutputDevice.cpp
++++ b/Engine/Source/Runtime/ApplicationCore/Private/Mac/MacConsoleOutputDevice.cpp
+@@ -53,6 +53,11 @@ void FMacConsoleOutputDevice::CreateConsole()
+ 		return;
+ 	}
+ 
++	if (!FParse::Param(FCommandLine::Get(), TEXT("ShowConsoleWindow")))
++	{
++		return;
++	}
++
+ 	SCOPED_AUTORELEASE_POOL;
+ 
+ 	int32 ConsoleWidth = 800;
+diff --git a/Engine/Source/Runtime/Core/Public/Clang/ClangPlatform.h b/Engine/Source/Runtime/Core/Public/Clang/ClangPlatform.h
+index 2005654fe..41aa537b2 100644
+--- a/Engine/Source/Runtime/Core/Public/Clang/ClangPlatform.h
++++ b/Engine/Source/Runtime/Core/Public/Clang/ClangPlatform.h
+@@ -25,7 +25,14 @@
+ #define PLATFORM_RETURN_ADDRESS()			__builtin_return_address(0)
+ #define PLATFORM_RETURN_ADDRESS_POINTER()	__builtin_frame_address(0)
+ 
++// Apple Clang 21 (Xcode 26/27) made `[[clang::lifetimebound]]` an error when applied
++// to parameters of void-returning functions. Neuter it on Apple Clang 21+: it is a
++// semantic-only annotation with no runtime effect.
++#if defined(__clang_major__) && __clang_major__ >= 21 && defined(__APPLE__)
++#define UE_LIFETIMEBOUND
++#else
+ #define UE_LIFETIMEBOUND [[clang::lifetimebound]]
++#endif
+ 
+ #define UE_NODEBUG [[gnu::nodebug]]
+ 
+diff --git a/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp b/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
+index b3b267286..883a8d3fb 100644
+--- a/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
++++ b/Engine/Source/Runtime/Engine/Private/Materials/MaterialRenderProxy.cpp
+@@ -895,8 +895,32 @@ const FMaterial& FMaterialRenderProxy::GetIncompleteMaterialWithFallback(ERHIFea
+ 		const FMaterialRenderProxy* FallbackMaterialProxy = this;
+ 		do
+ 		{
+-			FallbackMaterialProxy = FallbackMaterialProxy->GetFallback(InFeatureLevel);
+-			check(FallbackMaterialProxy);
++			const FMaterialRenderProxy* NextFallback = FallbackMaterialProxy->GetFallback(InFeatureLevel);
++			if (!NextFallback)
++			{
++				// On Mac (Apple Silicon) some CARLA master materials (e.g.
++				// M_RoadMaster, M_LargeDecalsMaster) fail their METAL_SM5 cook
++				// and end up with no fallback material. Returning the engine
++				// default keeps rendering correct enough to bring the world up
++				// rather than asserting and killing the simulator.
++				if (UMaterial* EngineDefault = UMaterial::GetDefaultMaterial(MD_Surface))
++				{
++					if (const FMaterialRenderProxy* DefaultProxy = EngineDefault->GetRenderProxy())
++					{
++						if (const FMaterial* DefaultMat = DefaultProxy->GetMaterialNoFallback(InFeatureLevel))
++						{
++							return *DefaultMat;
++						}
++					}
++				}
++				// Both the fallback chain and the engine default are unavailable.
++				// UE_LOG Fatal halts execution in every build configuration —
++				// `check()` is compiled out in Shipping, which would have left
++				// the next two lines null-dereferencing FallbackMaterialProxy.
++				UE_LOG(LogMaterial, Fatal, TEXT("FMaterialRenderProxy::GetIncompleteMaterialWithFallback: fallback chain exhausted and engine default material unavailable for feature level %d"), (int32)InFeatureLevel);
++				break;
++			}
++			FallbackMaterialProxy = NextFallback;
+ 			Material = FallbackMaterialProxy->GetMaterialNoFallback(InFeatureLevel);
+ 		} while (!Material);
+ 	}
+diff --git a/Engine/Source/Runtime/Renderer/Private/DeferredShadingRenderer.h b/Engine/Source/Runtime/Renderer/Private/DeferredShadingRenderer.h
+index f7a4c4c34..f762ace14 100644
+--- a/Engine/Source/Runtime/Renderer/Private/DeferredShadingRenderer.h
++++ b/Engine/Source/Runtime/Renderer/Private/DeferredShadingRenderer.h
+@@ -1075,13 +1075,6 @@ private:
+ 		int32 HeightFog,
+ 		float ResolutionFraction);
+ 
+-	void AddSegmentationSensorPass(
+-		FRDGBuilder& GraphBuilder, 
+-		FCustomDepthTextures& CustomDepthTextures,
+-		FSceneTextures& SceneTextures, 
+-		TArray<Nanite::FRasterResults, TInlineAllocator<2>>& PrimaryNaniteRasterResults,
+-		TConstArrayView<Nanite::FPackedView> PrimaryNaniteViews);
+-
+ 	/** Setup the default miss shader (required for any raytracing pipeline) */
+ 	void SetupRayTracingDefaultMissShader(FRHICommandList& RHICmdList, const FViewInfo& View);
+ 	void SetupPathTracingDefaultMissShader(FRHICommandList& RHICmdList, const FViewInfo& View);
+@@ -1152,6 +1145,14 @@ private:
+ 	static void PrepareMegaLightsHardwareRayTracingVisualizeMaterial(const FViewInfo& View, const FScene& Scene, TArray<FRHIRayTracingShader*>& OutRayGenShaders);
+ #endif // RHI_RAYTRACING
+ 
++	// CARLA's segmentation sensor pass is not ray-tracing related, so it stays outside
++	// the RHI_RAYTRACING block (on Mac/Metal RHI_RAYTRACING is 0).
++	void AddSegmentationSensorPass(
++		FRDGBuilder& GraphBuilder,
++		FCustomDepthTextures& CustomDepthTextures,
++		FSceneTextures& SceneTextures,
++		TArray<Nanite::FRasterResults, TInlineAllocator<2>>& PrimaryNaniteRasterResults,
++		TConstArrayView<Nanite::FPackedView> PrimaryNaniteViews);
+ 
+ 	struct FNaniteBasePassVisibility
+ 	{
+diff --git a/Engine/Source/Runtime/SlateCore/Public/Types/SlateAttributeDescriptor.h b/Engine/Source/Runtime/SlateCore/Public/Types/SlateAttributeDescriptor.h
+index 8c2a3a461..73d2efc5e 100644
+--- a/Engine/Source/Runtime/SlateCore/Public/Types/SlateAttributeDescriptor.h
++++ b/Engine/Source/Runtime/SlateCore/Public/Types/SlateAttributeDescriptor.h
+@@ -91,7 +91,14 @@ public:
+ 		{
+ 		}
+ 
+-		template<typename LambdaType, typename... PayloadTypes>
++		// SFINAE-exclude function pointers from the lambda overload. Apple Clang 21
++		// (Xcode 26 / macOS 26) became stricter about overload resolution: a free
++		// function decays to a function pointer that ALSO matches LambdaType&&,
++		// making the call ambiguous against the FuncPtr constructor above. The
++		// `enable_if` excludes pointer types so the FuncPtr ctor wins for static
++		// functions while lambdas / functors still take this path.
++		template<typename LambdaType, typename... PayloadTypes,
++			typename = std::enable_if_t<!std::is_pointer_v<std::decay_t<LambdaType>>>>
+ 		explicit FInvalidateWidgetReasonAttribute(LambdaType&& InCallable, PayloadTypes&&... InputPayload)
+ 			: Reason(EInvalidateWidgetReason::None)
+ 			, Getter(FGetter::CreateLambda(InCallable, Forward<PayloadTypes>(InputPayload)...))

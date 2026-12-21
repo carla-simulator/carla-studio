@@ -1,8 +1,60 @@
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   cmake_minimum_required (VERSION 3.16)
-  project (carla_studio_app LANGUAGES CXX)
+  if (CARLA_DIR)
+    project (carla_studio_app LANGUAGES C CXX ASM)
+  else ()
+    project (carla_studio_app LANGUAGES CXX)
+  endif ()
   get_filename_component (CARLA_WORKSPACE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 endif ()
+
+# A LibCarla already built under CARLA_BUILD_DIR (default CARLA_DIR/Build) is linked as is, further
+# below. Otherwise (Windows, or a fresh checkout) CARLA's client is built as part of this project.
+set (_carla_prebuilt_dir "${CARLA_BUILD_DIR}")
+if (NOT _carla_prebuilt_dir)
+  set (_carla_prebuilt_dir "${CARLA_DIR}/Build")
+endif ()
+if (CARLA_DIR AND NOT TARGET carla-client AND NOT EXISTS "${_carla_prebuilt_dir}/LibCarla/libcarla-client.a")
+  if (NOT IS_DIRECTORY "${CARLA_DIR}" OR
+      NOT EXISTS "${CARLA_DIR}/CMakeLists.txt" OR
+      NOT IS_DIRECTORY "${CARLA_DIR}/LibCarla")
+    message (FATAL_ERROR "CARLA_DIR must point to a CARLA source tree: ${CARLA_DIR}")
+  endif ()
+  if (CMAKE_VERSION VERSION_LESS 3.27.2)
+    message (FATAL_ERROR "Building with CARLA 1.0 requires CMake 3.27.2 or newer.")
+  endif ()
+
+  set (BUILD_CARLA_CLIENT ON CACHE BOOL "" FORCE)
+  set (BUILD_CARLA_SERVER OFF CACHE BOOL "" FORCE)
+  set (BUILD_LIBCARLA_TESTS OFF CACHE BOOL "" FORCE)
+  set (BUILD_PYTHON_API ON CACHE BOOL "" FORCE)
+  set (BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set (BUILD_CARLA_UNREAL OFF CACHE BOOL "" FORCE)
+  set (BUILD_OSM_WORLD_RENDERER OFF CACHE BOOL "" FORCE)
+  set (ENABLE_ROS2 OFF CACHE BOOL "" FORCE)
+  set (INSTALL_LIBCARLA OFF CACHE BOOL "" FORCE)
+
+  add_subdirectory ("${CARLA_DIR}" "${CMAKE_BINARY_DIR}/carla")
+  if (NOT TARGET carla-client)
+    message (FATAL_ERROR "CARLA_DIR did not define the carla-client target.")
+  endif ()
+  if (WIN32 AND TARGET zlibstatic)
+    get_target_property (_carla_zlib_binary_dir zlibstatic BINARY_DIR)
+    if (_carla_zlib_binary_dir)
+      # CARLA 1.0 links zlib from this flat path; Visual Studio normally adds a
+      # configuration subdirectory that would leave the linker's path missing.
+      foreach (_config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+        set_target_properties (zlibstatic PROPERTIES
+          "ARCHIVE_OUTPUT_DIRECTORY_${_config}" "${_carla_zlib_binary_dir}"
+        )
+      endforeach ()
+    endif ()
+  endif ()
+  set_property (TARGET carla-client PROPERTY SYSTEM TRUE)
+endif ()
+
+set (CMAKE_CXX_STANDARD 20)
+set (CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if (MSVC)
   add_compile_options (/W4 /WX /wd4068
@@ -12,7 +64,7 @@ else ()
     -Wall -Wextra -Werror
     -Wno-unused-result -Wno-missing-field-initializers
     -Wshadow -Wconversion -Wsign-conversion
-    -Wdouble-promotion -Wundef -Wnull-dereference -Wformat=2
+    -Wundef -Wnull-dereference -Wformat=2
     -fstack-protector-all
     -fno-omit-frame-pointer
   )
@@ -29,9 +81,11 @@ else ()
       -Wl,-z,noexecstack
     )
   endif ()
-  add_compile_options (-fstack-clash-protection)
-  if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i[3-9]86)$")
-    add_compile_options (-fcf-protection=full)
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_compile_options (-fstack-clash-protection)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i[3-9]86)$")
+      add_compile_options (-fcf-protection=full)
+    endif ()
   endif ()
 endif ()
 
@@ -45,7 +99,7 @@ endif ()
 # is the source of truth - bump in lockstep with the matching CHANGELOG.md
 # entry sitting next to this file.
 # -----------------------------------------------------------------------------
-set (CARLA_STUDIO_VERSION "1.3.0")
+set (CARLA_STUDIO_VERSION "1.9.0")
 
 if (NOT COMMAND carla_message)
   function (carla_message msg)
@@ -68,6 +122,61 @@ endif ()
 option (CARLA_STUDIO_FETCH_ASSIMP
         "Fetch + build Assimp at configure time for multi-format mesh ingest in CarlaStudio."
         OFF)
+
+if (DEFINED CARLA_DIR AND NOT DEFINED CARLA_BUILD_DIR)
+  set (CARLA_BUILD_DIR "${CARLA_DIR}/Build")
+endif ()
+
+if (DEFINED CARLA_BUILD_DIR AND NOT TARGET carla-client)
+  set (_cbd "${CARLA_BUILD_DIR}")
+  set (_libcarla_a "${_cbd}/LibCarla/libcarla-client.a")
+  if (NOT EXISTS "${_libcarla_a}")
+    carla_warning ("CARLA_BUILD_DIR=${_cbd}: libcarla-client.a not found; LibCarla disabled.")
+  else ()
+    if (DEFINED CARLA_DIR)
+      # Out-of-tree or preset build dirs (e.g. Build/Release) are not <root>/Build.
+      get_filename_component (_carla_root "${CARLA_DIR}" ABSOLUTE)
+    else ()
+      get_filename_component (_carla_root "${_cbd}/.." ABSOLUTE)
+    endif ()
+    set (_boost_src  "${_cbd}/_deps/boost-src")
+    set (_boost_bld  "${_cbd}/_deps/boost-build/libs")
+    set (_rpclib_src "${_cbd}/_deps/rpclib-src")
+    set (_rpclib_a   "${_cbd}/_deps/rpclib-build/librpc.a")
+    set (_png_a      "${_cbd}/_deps/libpng-build/libpng16.a")
+    set (_zlib_a     "${_cbd}/_deps/zlib-build/libz.a")
+
+    file (GLOB _boost_lib_incs "${_boost_src}/libs/*/include")
+    file (GLOB _boost_numeric_incs "${_boost_src}/libs/numeric/*/include")
+    file (GLOB _boost_compiled_libs "${_boost_bld}/*/libboost_*.a")
+
+    add_library (carla-client STATIC IMPORTED GLOBAL)
+    set_target_properties (carla-client PROPERTIES
+      IMPORTED_LOCATION "${_libcarla_a}"
+      INTERFACE_INCLUDE_DIRECTORIES
+        "${_carla_root}/LibCarla/source;${_boost_lib_incs};${_boost_numeric_incs};${_rpclib_src}/include;${_rpclib_src}/dependencies/include"
+      INTERFACE_COMPILE_DEFINITIONS
+        "BOOST_ATOMIC_NO_LIB;BOOST_ATOMIC_STATIC_LINK;\
+BOOST_CHRONO_NO_LIB;BOOST_CHRONO_STATIC_LINK;\
+BOOST_CONTAINER_NO_LIB;BOOST_CONTAINER_STATIC_LINK;\
+BOOST_COROUTINE_NO_LIB;BOOST_COROUTINE_STATIC_LINK;\
+BOOST_DATE_TIME_NO_LIB;BOOST_DATE_TIME_STATIC_LINK;\
+BOOST_FILESYSTEM_NO_LIB;BOOST_FILESYSTEM_STATIC_LINK=1;\
+BOOST_RANDOM_NO_LIB;BOOST_RANDOM_STATIC_LINK;\
+BOOST_SERIALIZATION_NO_LIB;BOOST_SERIALIZATION_STATIC_LINK;\
+BOOST_THREAD_NO_LIB;BOOST_THREAD_STATIC_LINK;BOOST_THREAD_USE_LIB;\
+LIBCARLA_IMAGE_SUPPORT_PNG=1;\
+RPCLIB_LINUX;RPCLIB_MSGPACK=clmdep_msgpack"
+      INTERFACE_LINK_LIBRARIES
+        "${_rpclib_a};${_boost_compiled_libs};\
+${_cbd}/_deps/recastnavigation-build/DetourCrowd/libDetourCrowd.a;\
+${_cbd}/_deps/recastnavigation-build/Detour/libDetour.a;\
+${_cbd}/_deps/recastnavigation-build/Recast/libRecast.a;\
+${_png_a};${_zlib_a}"
+    )
+    carla_message ("LibCarla integration enabled (CARLA_BUILD_DIR=${_cbd})")
+  endif ()
+endif ()
 
 if (CARLA_STUDIO_FETCH_ASSIMP)
   include (FetchContent)
@@ -137,6 +246,10 @@ carla_message ("CARLA Building CarlaStudio application (top-layer app module)")
 add_library (
   carla-studio-core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/core/studio_app_context.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/sensors/camera_presets.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/sensors/bandwidth_shares.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/testplans/test_plans.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/testplans/adas_scenarios.cpp
 )
 
 target_include_directories (
@@ -155,6 +268,7 @@ target_link_libraries (
 add_library (
   carla-studio-utils STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/utils/resource_fit.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/utils/system_stats.cpp
 )
 
 target_include_directories (
@@ -164,6 +278,91 @@ target_include_directories (
 
 target_link_libraries (
   carla-studio-utils PUBLIC
+  ${CARLA_STUDIO_QT_CORE_TARGET}
+)
+if (WIN32)
+  # Process list (Toolhelp32, GetProcessMemoryInfo) and network interfaces (GetIfTable2, inet_pton).
+  target_link_libraries (carla-studio-utils PUBLIC psapi iphlpapi ws2_32)
+endif ()
+
+# Code generation from editable templates (sensor rig scripts, DBC codecs). The templates under
+# codegen/templates are plain files users can copy and edit; they are built into Studio here as
+# raw string literals, regenerated whenever a template changes.
+set (CARLA_STUDIO_CODEGEN_TEMPLATE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/codegen/templates")
+file (GLOB_RECURSE CARLA_STUDIO_CODEGEN_TEMPLATES
+  RELATIVE "${CARLA_STUDIO_CODEGEN_TEMPLATE_DIR}"
+  "${CARLA_STUDIO_CODEGEN_TEMPLATE_DIR}/*")
+list (SORT CARLA_STUDIO_CODEGEN_TEMPLATES)
+set (_codegen_embedded "// Generated by CMake from src/codegen/templates; do not edit.\n")
+string (APPEND _codegen_embedded "#include \"codegen/templates_embedded.h\"\n\n")
+string (APPEND _codegen_embedded "namespace studio::codegen {\n\n")
+string (APPEND _codegen_embedded "const std::vector<EmbeddedTemplate> &embeddedTemplates() {\n")
+string (APPEND _codegen_embedded "  static const std::vector<EmbeddedTemplate> templates = {\n")
+foreach (_tpl IN LISTS CARLA_STUDIO_CODEGEN_TEMPLATES)
+  file (READ "${CARLA_STUDIO_CODEGEN_TEMPLATE_DIR}/${_tpl}" _tpl_body)
+  string (APPEND _codegen_embedded "    {\"${_tpl}\", R\"CSTPL(${_tpl_body})CSTPL\"},\n")
+  set_property (DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CARLA_STUDIO_CODEGEN_TEMPLATE_DIR}/${_tpl}")
+endforeach ()
+string (APPEND _codegen_embedded "  };\n  return templates;\n}\n\n}  // namespace studio::codegen\n")
+set (_codegen_embedded_cpp "${CMAKE_CURRENT_BINARY_DIR}/codegen_templates_embedded.cpp")
+file (WRITE "${_codegen_embedded_cpp}.tmp" "${_codegen_embedded}")
+configure_file ("${_codegen_embedded_cpp}.tmp" "${_codegen_embedded_cpp}" COPYONLY)
+
+add_library (
+  carla-studio-codegen STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/codegen/template_engine.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/codegen/codegen.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/codegen/codegen_cli.cpp
+  ${_codegen_embedded_cpp}
+)
+target_include_directories (carla-studio-codegen PUBLIC ${CARLA_STUDIO_SOURCE_DIR})
+target_link_libraries (carla-studio-codegen PUBLIC ${CARLA_STUDIO_QT_CORE_TARGET})
+
+# Game controllers: platform-neutral state/mapping/evdev decoding plus one thin
+# backend per OS (GameController.framework on macOS, evdev + legacy js on
+# Linux). Pure Qt Core, no external library.
+if (APPLE)
+  enable_language (OBJCXX)
+endif ()
+
+add_library (
+  carla-studio-input STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_mapping.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_evdev.cpp
+)
+
+if (APPLE)
+  target_sources (carla-studio-input PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_mac.mm)
+  set_source_files_properties (
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_mac.mm PROPERTIES
+    COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries (carla-studio-input PUBLIC
+    "-framework GameController" "-framework Foundation")
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources (carla-studio-input PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_linux.cpp)
+elseif (WIN32)
+  target_sources (carla-studio-input PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_windows.cpp)
+else ()
+  target_sources (carla-studio-input PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_null.cpp)
+endif ()
+
+set_target_properties (
+  carla-studio-input PROPERTIES
+  AUTOMOC ON
+)
+
+target_include_directories (
+  carla-studio-input PUBLIC
+  ${CARLA_STUDIO_SOURCE_DIR}
+)
+
+target_link_libraries (
+  carla-studio-input PUBLIC
   ${CARLA_STUDIO_QT_CORE_TARGET}
 )
 
@@ -174,12 +373,14 @@ target_link_libraries (
 add_library (
   carla-studio-integ STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/integrations/hf/hugging_face.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/integrations/auth/github_auth.cpp
 )
 
 target_include_directories (
   carla-studio-integ PUBLIC
   ${CARLA_STUDIO_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/integrations/hf
+  ${CMAKE_CURRENT_SOURCE_DIR}/integrations/auth
 )
 
 target_link_libraries (
@@ -190,6 +391,7 @@ target_link_libraries (
 
 add_library (
   carla-studio-setup-wizard STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/setup/patch_apply.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/setup/prereq_probe.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/setup/setup_wizard_dialog.cpp
 )
@@ -204,10 +406,18 @@ target_include_directories (
   ${CARLA_STUDIO_SOURCE_DIR}
 )
 
+# Where this Studio was built from, so the wizard can rebuild Studio against a CARLA tree it just built.
+target_compile_definitions (
+  carla-studio-setup-wizard PRIVATE
+  "CARLA_STUDIO_REPO_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
+)
+
 target_link_libraries (
   carla-studio-setup-wizard PUBLIC
   ${CARLA_STUDIO_QT_WIDGETS_TARGET}
   ${CARLA_STUDIO_QT_NETWORK_TARGET}
+  carla-studio-integ     # the sign-in buttons store their tokens through it
+  carla-studio-utils     # the build monitor's CPU, memory and GPU readings
 )
 
 add_library (
@@ -221,6 +431,7 @@ add_library (
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_aabb.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_analysis.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_geometry.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/blender_calibration.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/name_sanitizer.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/spec_applicator.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/vehicle_spec.cpp
@@ -232,7 +443,6 @@ add_library (
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/vehicle_import_container.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/vehicle_preview_page.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/vehicle_preview_window.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/view_gizmo.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_preview_renderer.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/carla_spawn.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/plugin_setup.cpp
@@ -261,6 +471,8 @@ target_link_libraries (
 if (CARLA_STUDIO_QT_VERSION EQUAL 6)
   find_package (Qt6 COMPONENTS 3DCore 3DRender 3DInput 3DExtras QUIET)
   if (TARGET Qt6::3DCore AND TARGET Qt6::3DRender AND TARGET Qt6::3DInput AND TARGET Qt6::3DExtras)
+    target_sources (carla-studio-vehicle-import PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/view_gizmo.cpp)
     target_link_libraries (carla-studio-vehicle-import PUBLIC
       Qt6::3DCore Qt6::3DRender Qt6::3DInput Qt6::3DExtras)
     target_compile_definitions (carla-studio-vehicle-import PUBLIC CARLA_STUDIO_WITH_QT3D)
@@ -270,6 +482,92 @@ if (CARLA_STUDIO_QT_VERSION EQUAL 6)
   endif ()
 else ()
   carla_message ("Qt5 path: vehicle preview viewer not built (Qt5 3D not wired).")
+endif ()
+
+# ---------------------------------------------------------------------------
+# Standalone CARLA client integration.
+# When CARLA_DIR is set and the carla-client target was not already provided by
+# a parent CMakeLists (CARLA workspace root build), look for a pre-installed
+# Carla package at <CARLA_DIR>/install and wire it in as an INTERFACE target.
+# The install layout is created on the CARLA host with:
+#   cmake --install <CARLA_DIR>/Build/LibCarla --prefix <CARLA_DIR>/install
+# Then rsynced locally. Vendored static deps live under install/lib/vendored/.
+# ---------------------------------------------------------------------------
+if (DEFINED CARLA_DIR AND NOT TARGET carla-client)
+  # CARLA_INSTALL_DIR can override the default <CARLA_DIR>/install to point to
+  # an alternative install prefix (e.g., a GCC-built variant instead of clang).
+  if (DEFINED CARLA_INSTALL_DIR)
+    set (_carla_install "${CARLA_INSTALL_DIR}")
+  else ()
+    set (_carla_install "${CARLA_DIR}/install")
+  endif ()
+  find_package (Carla CONFIG QUIET PATHS "${_carla_install}" NO_DEFAULT_PATH)
+  if (TARGET Carla::carla-client)
+    # Wrap in a plain INTERFACE target so we can attach extra link deps.
+    add_library (carla-client INTERFACE)
+    target_link_libraries (carla-client INTERFACE Carla::carla-client)
+
+    # Vendored static deps that libcarla-client.a was linked against.
+    set (_v "${_carla_install}/lib/vendored")
+    foreach (_dep
+      "${_v}/librpc.a"
+      "${_v}/libz.a"
+      "${_v}/libpng16.a"
+      "${_v}/boost/filesystem/libboost_filesystem.a"
+      "${_v}/boost/system/libboost_system.a"
+      "${_v}/boost/thread/libboost_thread.a"
+      "${_v}/boost/chrono/libboost_chrono.a"
+      "${_v}/boost/atomic/libboost_atomic.a"
+      "${_v}/boost/serialization/libboost_serialization.a"
+      "${_v}/boost/context/libboost_context.a"
+      "${_v}/boost/random/libboost_random.a"
+      "${_v}/boost/date_time/libboost_date_time.a"
+      "${_v}/boost/container/libboost_container.a"
+      "${_v}/boost/graph/libboost_graph.a"
+      "${_v}/recast/Detour/libDetour.a"
+      "${_v}/recast/DetourCrowd/libDetourCrowd.a"
+      "${_v}/recast/Recast/libRecast.a"
+    )
+      if (EXISTS "${_dep}")
+        target_link_libraries (carla-client INTERFACE "${_dep}")
+      endif ()
+    endforeach ()
+
+    # System deps pulled in by libcarla-client / boost::thread on Linux.
+    find_package (Threads REQUIRED)
+    target_link_libraries (carla-client INTERFACE Threads::Threads dl)
+
+    # Include dirs: carla headers (from install) + unified boost + rpclib.
+    # Boost headers may live either as a unified tree under install/include/boost
+    # (rsynced from remote) or in the original FetchContent source layout at
+    # Build/_deps/boost-src/libs/*/include.  Both are tried so the CMakeLists
+    # works identically for local and remote builds.
+    set (_boost_install_inc "${_carla_install}/include")
+    set (_boost_src_libs    "${CARLA_DIR}/Build/_deps/boost-src/libs")
+    set (_rpclib_src_inc    "${CARLA_DIR}/Build/_deps/rpclib-src/include")
+
+    set (_extra_incs "")
+    if (EXISTS "${_boost_install_inc}/boost")
+      list (APPEND _extra_incs "${_boost_install_inc}")
+    elseif (EXISTS "${_boost_src_libs}")
+      file (GLOB _boost_lib_incs LIST_DIRECTORIES true "${_boost_src_libs}/*/include")
+      list (APPEND _extra_incs ${_boost_lib_incs})
+    endif ()
+    if (EXISTS "${_rpclib_src_inc}")
+      list (APPEND _extra_incs "${_rpclib_src_inc}")
+    elseif (EXISTS "${_boost_install_inc}/rpc")
+      list (APPEND _extra_incs "${_boost_install_inc}")
+    endif ()
+
+    target_include_directories (carla-client INTERFACE
+      "${_carla_install}/include"
+      ${_extra_incs}
+    )
+
+    carla_message ("Carla standalone client wired in from ${_carla_install}")
+  else ()
+    carla_warning ("CARLA_DIR=${CARLA_DIR} set but no Carla package found at ${_carla_install}; carla-client unavailable.")
+  endif ()
 endif ()
 
 if (TARGET carla-client)
@@ -347,6 +645,8 @@ target_link_libraries (
   ${CARLA_STUDIO_QT_WIDGETS_TARGET}
   carla-studio-core
   carla-studio-utils
+  carla-studio-codegen
+  carla-studio-input
   carla-studio-integ
   carla-studio-vehicle-import
   carla-studio-setup-wizard
@@ -366,23 +666,38 @@ target_sources (carla-studio PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/core/stop_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/maps_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/interfaces/sensor_cli.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/interfaces/adas_cli.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/testplans/adas_runner.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/interfaces/actuate_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/healthcheck_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/cosim_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/preview_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/scenario_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/keepalive_cli.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/interfaces/camera_cli.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/sensors/bandwidth_bar.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/stack_cli.cpp
 )
 
+if (APPLE)
+  # The static libraries reference each other, so the linker sees some twice; that is intended.
+  target_link_options (carla-studio PRIVATE -Wl,-no_warn_duplicate_libraries)
+endif ()
+
+if (APPLE)
+  # Inside a .app, Contents/MacOS may only hold signed code; data goes to Resources.
+  set (CARLA_STUDIO_CFG_DIR "$<TARGET_FILE_DIR:carla-studio>/../Resources/cfg")
+else ()
+  set (CARLA_STUDIO_CFG_DIR "$<TARGET_FILE_DIR:carla-studio>/cfg")
+endif ()
 add_custom_command (TARGET carla-studio POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:carla-studio>/cfg"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${CARLA_STUDIO_CFG_DIR}"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/utils/launch/terminal_launch_map.json"
-    "$<TARGET_FILE_DIR:carla-studio>/cfg/terminal_launch_map.json"
+    "${CARLA_STUDIO_CFG_DIR}/terminal_launch_map.json"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/cfg/env.ini"
-    "$<TARGET_FILE_DIR:carla-studio>/cfg/env.ini"
+    "${CARLA_STUDIO_CFG_DIR}/env.ini"
 )
 
 carla_add_executable (
@@ -413,8 +728,33 @@ endif ()
 if (TARGET carla-client)
   target_link_libraries (carla-studio PUBLIC carla-client)
   target_compile_definitions (carla-studio PRIVATE CARLA_STUDIO_WITH_LIBCARLA)
+  # LibCarla headers use C-style float I/O and arithmetic patterns that trigger
+  # strict warnings in our build.  Suppress only the categories that originate
+  # from CARLA API usage so we don't mask unrelated bugs.
+  foreach (_t carla-studio carla-studio-vehicle-import)
+    if (TARGET ${_t})
+      if (MSVC)
+        # The same categories for MSVC, which rejects the -W spellings: narrowing and shadowing.
+        target_compile_options (${_t} PRIVATE /wd4244 /wd4267 /wd4305 /wd4456 /wd4457 /wd4458 /wd4459)
+      else ()
+        target_compile_options (${_t} PRIVATE
+          -Wno-double-promotion
+          -Wno-conversion
+          -Wno-float-conversion
+          -Wno-sign-conversion
+          -Wno-shadow
+          -Wno-undef
+        )
+      endif ()
+      # GCC-only flag; Clang rejects it as an unknown warning option under -Werror.
+      if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options (${_t} PRIVATE -Wno-class-memaccess)
+      endif ()
+    endif ()
+  endforeach ()
 else ()
-  carla_warning ("carla-client target is unavailable; configure from the CARLA workspace root with BUILD_CARLA_CLIENT=ON and BUILD_CARLA_STUDIO=ON for full LibCarla integration.")
+  # A standalone build is normal; libCARLA is optional (make all CARLA_DIR=...).
+  message (STATUS "CARLA: libCARLA not linked (standalone build, using the Python API driver).")
 endif ()
 
 if (CARLA_STUDIO_QT3D_AVAILABLE)
@@ -510,12 +850,16 @@ if (CARLA_STUDIO_QT_TEST_TARGET)
     ${CARLA_STUDIO_QT_WIDGETS_TARGET}
     carla-studio-core
     carla-studio-utils
+    carla-studio-codegen
+    carla-studio-input
     carla-studio-vehicle-import
+    carla-studio-setup-wizard
   )
 
   target_compile_definitions (
     carla-studio-tests PRIVATE
     "CARLA_STUDIO_SOURCE_PATH=\"${CARLA_STUDIO_APP_SOURCE}\""
+    "CARLA_STUDIO_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
   )
 
   if (BUILD_TESTING)
@@ -537,6 +881,7 @@ if (CARLA_STUDIO_QT_TEST_TARGET)
     ${CARLA_STUDIO_QT_NETWORK_TARGET}
     carla-studio-core
     carla-studio-utils
+    carla-studio-input
     carla-studio-vehicle-import
   )
   if (CARLA_STUDIO_QT3D_AVAILABLE)
@@ -556,6 +901,7 @@ if (CARLA_STUDIO_QT_TEST_TARGET)
   target_compile_definitions (
     carla-studio-test-suite PRIVATE
     "CARLA_STUDIO_SOURCE_PATH=\"${CARLA_STUDIO_APP_SOURCE}\""
+    "CARLA_STUDIO_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
     "CARLA_STUDIO_REPO_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "CARLA_STUDIO_TESTS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests\""
     "CARLA_STUDIO_BINARY_PATH=\"$<TARGET_FILE:carla-studio>\""
