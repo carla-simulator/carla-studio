@@ -58,9 +58,9 @@ try:
         bpy.ops.wm.collada_import(filepath=mesh_path)
     else:  # obj - try new API first (Blender 4+), fall back to old
         try:
-            bpy.ops.wm.obj_import(filepath=mesh_path)
+            bpy.ops.wm.obj_import(filepath=mesh_path, forward_axis='Y', up_axis='Z')
         except AttributeError:
-            bpy.ops.import_scene.obj(filepath=mesh_path)
+            bpy.ops.import_scene.obj(filepath=mesh_path, axis_forward='Y', axis_up='Z')
 except Exception as e:
     print(f'[blender-calib] import failed: {e}', flush=True)
     sys.exit(1)
@@ -72,6 +72,30 @@ scale_m = scale_cm / 100.0
 bpy.ops.object.select_all(action='SELECT')
 bpy.ops.transform.resize(value=(scale_m, scale_m, scale_m))
 bpy.ops.object.transform_apply(scale=True)
+
+# ── See-through body ─────────────────────────────────────────────────────────
+# The wheel centres lie inside the wheels, so an opaque mesh would hide their markers.
+ghost = bpy.data.materials.new('GhostMat')
+ghost.use_nodes = True
+nodes = ghost.node_tree.nodes
+nodes.clear()
+body = nodes.new('ShaderNodeEmission')
+body.inputs['Color'].default_value = (0.45, 0.55, 0.7, 1.0)
+see = nodes.new('ShaderNodeBsdfTransparent')
+mix = nodes.new('ShaderNodeMixShader')
+mix.inputs[0].default_value = 0.35
+outg = nodes.new('ShaderNodeOutputMaterial')
+ghost.node_tree.links.new(see.outputs[0], mix.inputs[1])
+ghost.node_tree.links.new(body.outputs[0], mix.inputs[2])
+ghost.node_tree.links.new(mix.outputs[0], outg.inputs[0])
+if hasattr(ghost, 'surface_render_method'):
+    ghost.surface_render_method = 'BLENDED'
+else:
+    ghost.blend_method = 'BLEND'
+for obj in bpy.context.scene.objects:
+    if obj.type == 'MESH':
+        obj.data.materials.clear()
+        obj.data.materials.append(ghost)
 
 # ── Ground plane grid ────────────────────────────────────────────────────────
 bpy.ops.mesh.primitive_grid_add(x_subdivisions=20, y_subdivisions=20,
@@ -140,9 +164,10 @@ scene.render.film_transparent  = False
 
 # EEVEE settings for speed
 if hasattr(scene, 'eevee'):
-    scene.eevee.taa_render_samples = 8
-    scene.eevee.use_gtao            = True
-    scene.eevee.gtao_distance       = 0.2
+    # not every Blender has all of these (4.2 dropped the ambient-occlusion pair)
+    for key, value in (('taa_render_samples', 8), ('use_gtao', True), ('gtao_distance', 0.2)):
+        if hasattr(scene.eevee, key):
+            setattr(scene.eevee, key, value)
 
 # ── Camera helper ────────────────────────────────────────────────────────────
 cam_data = bpy.data.cameras.new('CalibCam')
@@ -176,18 +201,21 @@ if all_verts:
     zs = [v[2] for v in all_verts]
     cx = (min(xs)+max(xs))/2; cy = (min(ys)+max(ys))/2
     sz = max(max(xs)-min(xs), max(ys)-min(ys), max(zs)-min(zs))
+    long_x = (max(xs)-min(xs)) >= (max(ys)-min(ys))
     dist = sz * 1.4
     scale_o = sz * 1.2
     top_z   = max(zs) + dist
 else:
-    cx = cy = 0.0; dist = 8.0; scale_o = 8.0; top_z = dist
+    cx = cy = 0.0; dist = 8.0; scale_o = 8.0; top_z = dist; long_x = True
 
 # Top (orthographic, looking down)
 render_view('top', 'ORTHO', (cx, cy, top_z), (0, 0, 0), scale_o)
-# Side (orthographic, looking in -X)
-render_view('side', 'ORTHO', (cx + dist, cy, 1.0), (90, 0, 90), scale_o)
-# Front (orthographic, looking in +Y)
-render_view('front', 'ORTHO', (cx, cy - dist, 1.0), (90, 0, 0), scale_o)
+# Side and front (orthographic): the longer horizontal extent is the vehicle's length
+along_x = ((cx + dist, cy, 1.0), (90, 0, 90))   # looking in -X
+along_y = ((cx, cy - dist, 1.0), (90, 0, 0))    # looking in +Y
+side, front = (along_y, along_x) if long_x else (along_x, along_y)
+render_view('side', 'ORTHO', side[0], side[1], scale_o)
+render_view('front', 'ORTHO', front[0], front[1], scale_o)
 # 3D perspective
 render_view('3d', 'PERSP', (cx + dist*0.7, cy - dist*0.7, dist*0.6),
             (60, 0, 45))
@@ -207,7 +235,8 @@ static QString findBlender() {
 BlenderCalibrationResult render_calibration_with_blender(
     const QString &mesh_path,
     const std::array<float, 12> &wheel_xyz_cm,
-    const QString &out_dir)
+    const QString &out_dir,
+    float scale_to_cm)
 {
   BlenderCalibrationResult res;
 
@@ -239,14 +268,13 @@ BlenderCalibrationResult render_calibration_with_blender(
   const QString actual   = resolved.isEmpty() ? mesh_path : resolved;
   const QString ext = QFileInfo(actual).suffix();
 
-  // Wheel args: scale_cm is 1 (mesh already in cm for carla-studio)
-  QStringList args = {
+    QStringList args = {
     "--background",
     "--python", scriptPath,
     "--",
     actual,
     ext,
-    "1",  // scale_cm: carla-studio verts are already in cm
+    QString::number(static_cast<double>(scale_to_cm)),
     "1",  // has_wheels = true
     QString("%1,%2,%3").arg(wheel_xyz_cm[0]).arg(wheel_xyz_cm[1]).arg(wheel_xyz_cm[2]),
     QString("%1,%2,%3").arg(wheel_xyz_cm[3]).arg(wheel_xyz_cm[4]).arg(wheel_xyz_cm[5]),
@@ -278,7 +306,8 @@ BlenderCalibrationResult render_calibration_with_blender(
 
 BlenderCalibrationResult render_calibration_with_blender(
     const QString &mesh_path,
-    const QString &out_dir)
+    const QString &out_dir,
+    float scale_to_cm)
 {
   BlenderCalibrationResult res;
 
@@ -314,7 +343,7 @@ BlenderCalibrationResult render_calibration_with_blender(
     "--",
     actual2,
     ext,
-    "1",  // scale_cm
+    QString::number(static_cast<double>(scale_to_cm)),
     "0",  // has_wheels = false
     out_dir,
   };
