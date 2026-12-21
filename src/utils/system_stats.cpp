@@ -25,7 +25,7 @@
 #include <sys/proc_info.h>
 #include <sys/resource.h>
 #include <sys/sysctl.h>
-#else
+#elif !defined(Q_OS_WIN)
 #include <unistd.h>
 #endif
 
@@ -134,6 +134,8 @@ QHash<qint64, ProcInfo> readAllProcesses()
     }
     all.insert(pid, pi);
   }
+#elif defined(Q_OS_WIN)
+  // No process readings on Windows yet; the native ones replace this file later in the series.
 #else
   static const double hz = double(sysconf(_SC_CLK_TCK));
   static const double page = double(sysconf(_SC_PAGESIZE));
@@ -165,6 +167,8 @@ double machineMemGb()
   quint64 mem = 0;
   size_t len = sizeof(mem);
   if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) return double(mem) / 1073741824.0;
+  return 0;
+#elif defined(Q_OS_WIN)
   return 0;
 #else
   QFile f(QStringLiteral("/proc/meminfo"));
