@@ -7,6 +7,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 
+#include <QCoreApplication>
+#include <QTextStream>
+
+#if !defined(Q_OS_WIN)
+
 #include "vehicle/import/carla_spawn.h"
 #include "vehicle/import/importer_client.h"
 #include "vehicle/import/import_pipeline.h"
@@ -35,6 +40,8 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdint>
+#include <limits>
 #include <unistd.h>
 
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
@@ -378,7 +385,7 @@ float promptFloat(QTextStream &, const QString &label, float def,
   if (!isatty(fileno(stdin))) return def;
   const QString prompt = QString("  %1 [%2%3]: ")
                             .arg(label)
-                            .arg(QString::number(def, 'f', 2))
+                            .arg(QString::number(static_cast<double>(def), 'f', 2))
                             .arg(unit.isEmpty() ? QString() : QString(" %1").arg(unit));
   std::fputs(prompt.toLocal8Bit().constData(), stdout);
   std::fflush(stdout);
@@ -522,7 +529,8 @@ QString centerObjOnDisk(const QString &srcPath, const QString &out_dir)
   double unitScale = 1.0;
   if      (maxExt >= 200.0 && maxExt <= 800.0) unitScale = 1.0;
   else if (maxExt >= 2.0   && maxExt <= 8.0)   unitScale = 100.0;
-  else if (maxExt >= 2000.0 && maxExt <= 8000.0) unitScale = 0.1;
+  else if (maxExt > 8.0    && maxExt <= 30.0)    unitScale = 100.0;   // bus or truck in metres
+  else if (maxExt >= 2000.0 && maxExt <= 30000.0) unitScale = 0.1;
   else if (maxExt > 0.0 && maxExt < 2.0)       unitScale = 450.0 / maxExt;
 
   QDir().mkpath(out_dir);
@@ -566,6 +574,12 @@ QString centerObjOnDisk(const QString &srcPath, const QString &out_dir)
           continue;
         }
       }
+    }
+    if (line.startsWith("vn ") || line.startsWith("vn\t")) {
+      os << cs::transform_obj_normal_line(line,
+          {static_cast<int>(latAxis), static_cast<int>(fwdAxis), static_cast<int>(up_axis)},
+          {1.0, 1.0, 1.0}) << "\n";
+      continue;
     }
     os << line << "\n";
   }
@@ -778,6 +792,11 @@ int runVehicleImportCli(int argc, char **argv)
       }
     }
     return 0;
+  }
+
+  if (carla_port < 1 || carla_port > std::numeric_limits<std::uint16_t>::max()) {
+    out << "Invalid --carla-port value: " << carla_port << "\n";
+    return 2;
   }
 
   if (portOpen(port) || portOpen(carla_port)) {
@@ -1123,7 +1142,7 @@ int runVehicleImportCli(int argc, char **argv)
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
     if (r.spawned) {
       try {
-        carla::client::Client client("localhost", carla_port);
+        carla::client::Client client("localhost", static_cast<std::uint16_t>(carla_port));
         client.SetTimeout(std::chrono::seconds(20));
         auto world = client.GetWorld();
         std::shared_ptr<carla::client::Actor> ours;
@@ -1497,3 +1516,14 @@ int runVehicleImportCli(int argc, char **argv)
           && deployPasses == importPasses
           && spawnPasses  == deployPasses) ? 0 : 1;
 }
+
+#else
+
+int runVehicleImportCli(int argc, char **argv)
+{
+  QCoreApplication app(argc, argv);
+  QTextStream(stderr) << "vehicle-import integration tests require Linux CARLA tooling.\n";
+  return 2;
+}
+
+#endif

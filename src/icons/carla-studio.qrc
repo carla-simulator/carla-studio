@@ -4,6 +4,13 @@
     <file alias="carla-studio-1024.png">linux/hicolor/1024x1024/apps/carla-studio.png</file>
     <file alias="carla-studio.svg">linux/hicolor/scalable/apps/carla-studio.svg</file>
   </qresource>
+  <qresource prefix="/sensors">
+    <file alias="camera_presets.json">../sensors/camera_presets.json</file>
+  </qresource>
+  <qresource prefix="/patches">
+    <file alias="macos/carla-1.0.patch">../patches/macos/carla-1.0.patch</file>
+    <file alias="macos/unreal-5.8.patch">../patches/macos/unreal-5.8.patch</file>
+  </qresource>
   <qresource prefix="/plugins">
     <file alias="CarlaTools/VehicleImporter.h">../vehicle/import/VehicleImporter.h</file>
     <file alias="CarlaTools/VehicleImporter.cpp">../vehicle/import/VehicleImporter.cpp</file>

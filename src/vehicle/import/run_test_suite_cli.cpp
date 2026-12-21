@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
+#include <string>
+#include <vector>
 #include <QApplication>
 #include <QDir>
 #include <QFile>
@@ -8,8 +10,13 @@
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
+#include <QByteArray>
 #include <QTimer>
 #include <QtTest/QtTest>
+
+#include "tests/studio_binary_path.h"
+
+#include <vector>
 
 extern void runCliPipelineTests(int argc, char **argv, int &exit_code);
 extern void runGuiMatrixTests(int argc, char **argv, int &exit_code);
@@ -25,6 +32,9 @@ static bool captureScreenshots(const QString &studioBin,
     if (!display.isEmpty()) {
         env.removeIf([](const QString &e){ return e.startsWith("DISPLAY="); });
         env << "DISPLAY=" + display;
+        // The 3D vehicle preview crashes on Qt's offscreen platform (no graphics surface), so a
+        // real display always wins over a QT_QPA_PLATFORM the caller set for this process.
+        env.removeIf([](const QString &e){ return e.startsWith("QT_QPA_PLATFORM="); });
     }
     p.setEnvironment(env);
     p.start();
@@ -32,7 +42,9 @@ static bool captureScreenshots(const QString &studioBin,
         QTextStream(stderr) << "[test-suite] carla-studio did not start\n";
         return false;
     }
-    if (!p.waitForFinished(30000)) {
+    // A cold start on a loaded machine (GPU shared with a running simulator, CARLA connect retries
+    // on each tab) needs about a minute, so the limit is generous.
+    if (!p.waitForFinished(180000)) {
         p.kill();
         QTextStream(stderr) << "[test-suite] carla-studio capture timed out\n";
         return false;
@@ -92,6 +104,19 @@ int main(int argc, char *argv[]) {
 
     const QStringList args = app.arguments();
     const bool updateDocs = args.contains("--update-documentation");
+    std::vector<QByteArray> testArgStorage;
+    testArgStorage.reserve(static_cast<size_t>(args.size()));
+    for (const QString &arg : args) {
+        if (arg != "--update-documentation") {
+            testArgStorage.push_back(arg.toLocal8Bit());
+        }
+    }
+    std::vector<char *> testArgv;
+    testArgv.reserve(testArgStorage.size());
+    for (QByteArray &arg : testArgStorage) {
+        testArgv.push_back(arg.data());
+    }
+    const int testArgc = static_cast<int>(testArgv.size());
 
     const QString display = qEnvironmentVariable("DISPLAY", ":0");
     QTextStream(stdout) << "[test-suite] DISPLAY=" << display << "\n";
@@ -113,11 +138,11 @@ int main(int argc, char *argv[]) {
     int exit_code = 0;
 
     QTextStream(stdout) << "\n=== CLI pipeline tests ===\n";
-    runCliPipelineTests(argc, argv, exit_code);
+    runCliPipelineTests(testArgc, testArgv.data(), exit_code);
 
     int gui_code = 0;
     QTextStream(stdout) << "\n=== GUI matrix tests ===\n";
-    runGuiMatrixTests(argc, argv, gui_code);
+    runGuiMatrixTests(testArgc, testArgv.data(), gui_code);
     exit_code |= gui_code;
 
     if (updateDocs) {
@@ -125,7 +150,7 @@ int main(int argc, char *argv[]) {
             QTextStream(stdout) << "[test-suite] skipping --update-documentation (GUI tests did not pass)\n";
         } else {
             const QString screenshotsDir = repoRoot + "/docs/usage/tabs";
-            const bool captured = captureScreenshots(bin_dir + "/carla-studio",
+            const bool captured = captureScreenshots(studioBinaryPath(),
                                                      screenshotsDir, display);
             if (captured) {
                 patchUsageMd(repoRoot + "/docs/USAGE.md", screenshotsDir, repoRoot);
