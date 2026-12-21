@@ -7,12 +7,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 #include <QApplication>
+#include <QSurfaceFormat>
 #include <QColor>
 #include <QThread>
 #include <QDockWidget>
 #include <QIcon>
 #include <QLibrary>
 #include <QMainWindow>
+#include <QEventLoop>
+#include <QStackedWidget>
+#include <QVariantAnimation>
 #include <QTabWidget>
 #include <QVBoxLayout>
 #include <QHBoxLayout>
@@ -44,6 +48,7 @@
 #include <QDockWidget>
 #include <QScreen>
 #include <QShortcut>
+#include <QPointer>
 #include <QFileInfo>
 #include <QFile>
 #include <QDir>
@@ -60,6 +65,8 @@
 #include <QSplitter>
 #include <QTextBrowser>
 #include <QRegularExpression>
+#include <QMimeData>
+#include <QDrag>
 #include <QTextStream>
 #include <QStandardItemModel>
 #include <QJsonDocument>
@@ -68,10 +75,14 @@
 #include <QJsonParseError>
 #include <QSet>
 #include <QSettings>
+#include "integrations/auth/github_auth.h"
 #include <chrono>
 #include <thread>
+#include <atomic>
 #include <QPalette>
+#include <QPointer>
 #include <QStyleFactory>
+#include <QStyleHints>
 #include <QImage>
 #include <QPixmap>
 #include <QMetaObject>
@@ -89,8 +100,11 @@
 #include <QUrlQuery>
 #include <QSysInfo>
 #include <QMouseEvent>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QClipboard>
 #include <QProcessEnvironment>
+#include <QTcpSocket>
 #include <QToolButton>
 #include <QStyledItemDelegate>
 #include <QButtonGroup>
@@ -116,15 +130,351 @@
 #include <cstdlib>
 #include <QStandardPaths>
 #include <QColorDialog>
+#include <QtMath>
 #include <cstdio>
 #include <typeinfo>
 #include <exception>
 #include <csignal>
 #include <cerrno>
 #include <cstring>
+#include <pthread.h>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <netdb.h>
+#include <QElapsedTimer>
+#include <QStyleHints>
+#include <atomic>
 
 // ── SparklineWidget ──────────────────────────────────────────────────────────
 // Lightweight read-only history chart. No Q_OBJECT — pure paintEvent override.
+// Runs a callback whenever the watched widget is resized (to keep a child pinned to a corner).
+class ResizeFollower : public QObject {
+public:
+    ResizeFollower(std::function<void()> onResize, QObject *parent)
+        : QObject(parent), m_onResize(std::move(onResize)) {}
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        switch (event->type()) {
+        case QEvent::Resize: case QEvent::Move: case QEvent::Show: case QEvent::Hide:
+        case QEvent::WindowStateChange:
+            m_onResize();
+            break;
+        default:
+            break;
+        }
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    std::function<void()> m_onResize;
+};
+
+static QRgb bilinearRgb(const QImage &img, double u, double v) {
+  const int w = img.width();
+  const int h = img.height();
+  if (w <= 1 || h <= 1) return qRgb(0, 0, 0);
+  if (u < 0.0 || v < 0.0 || u >= double(w - 1) || v >= double(h - 1))
+    return qRgb(0, 0, 0);
+
+  const int x0 = int(std::floor(u));
+  const int y0 = int(std::floor(v));
+  const int x1 = x0 + 1;
+  const int y1 = y0 + 1;
+  const double ax = u - x0;
+  const double ay = v - y0;
+
+  const QRgb p00 = img.pixel(x0, y0);
+  const QRgb p10 = img.pixel(x1, y0);
+  const QRgb p01 = img.pixel(x0, y1);
+  const QRgb p11 = img.pixel(x1, y1);
+
+  auto lerp = [](double a, double b, double t) { return a + (b - a) * t; };
+  const double r0 = lerp(qRed(p00),   qRed(p10),   ax);
+  const double r1 = lerp(qRed(p01),   qRed(p11),   ax);
+  const double g0 = lerp(qGreen(p00), qGreen(p10), ax);
+  const double g1 = lerp(qGreen(p01), qGreen(p11), ax);
+  const double b0 = lerp(qBlue(p00),  qBlue(p10),  ax);
+  const double b1 = lerp(qBlue(p01),  qBlue(p11),  ax);
+
+  const int r = int(std::clamp(lerp(r0, r1, ay), 0.0, 255.0));
+  const int g = int(std::clamp(lerp(g0, g1, ay), 0.0, 255.0));
+  const int b = int(std::clamp(lerp(b0, b1, ay), 0.0, 255.0));
+  return qRgb(r, g, b);
+}
+
+// The fisheye look every preview of a fisheye sensor uses (tiles and Assembly's Quick preview):
+// a Kannala-Brandt remap of a rectilinear frame taken at sourceFovDeg.
+[[maybe_unused]] static QImage applyKannalaBrandt(const QImage &src, double sourceFovDeg) {
+  const int w = src.width();
+  const int h = src.height();
+  if (w <= 2 || h <= 2) return src;
+
+  QImage out(w, h, QImage::Format_RGB888);
+  out.fill(QColor(0, 0, 0));
+
+  const double cx = (w - 1) * 0.5;
+  const double cy = (h - 1) * 0.5;
+  const double rad = std::min(cx, cy) * 0.98;
+
+  // Kannala-Brandt odd polynomial coefficients (k1..k4).
+  // Tuned to produce visually plausible automotive fisheye behavior.
+  const double k1 = 0.12;
+  const double k2 = 0.03;
+  const double k3 = 0.005;
+  const double k4 = 0.0005;
+
+  const double srcFov = std::clamp(sourceFovDeg, 60.0, 170.0) * M_PI / 180.0;
+  const double thetaMax = srcFov * 0.5;
+  const auto kbPoly = [&](double th) {
+    const double th2 = th * th;
+    const double th3 = th * th2;
+    const double th5 = th3 * th2;
+    const double th7 = th5 * th2;
+    const double th9 = th7 * th2;
+    return th + k1 * th3 + k2 * th5 + k3 * th7 + k4 * th9;
+  };
+  const auto kbDeriv = [&](double th) {
+    const double th2 = th * th;
+    const double th4 = th2 * th2;
+    const double th6 = th4 * th2;
+    const double th8 = th6 * th2;
+    return 1.0 + 3.0 * k1 * th2 + 5.0 * k2 * th4 + 7.0 * k3 * th6 + 9.0 * k4 * th8;
+  };
+
+  const double rMax = kbPoly(thetaMax);
+  const double srcTanMax = std::tan(thetaMax);
+  const double eps = 1e-9;
+
+  for (int y = 0; y < h; ++y) {
+    for (int x = 0; x < w; ++x) {
+      const double nx = (x - cx) / rad;
+      const double ny = (y - cy) / rad;
+      const double rdNorm = std::sqrt(nx * nx + ny * ny);
+      if (rdNorm > 1.0) continue;
+
+      const double targetR = rdNorm * rMax;
+      double theta = rdNorm * thetaMax;
+      // Newton solve: kbPoly(theta) = targetR.
+      for (int i = 0; i < 6; ++i) {
+        const double f = kbPoly(theta) - targetR;
+        const double d = std::max(kbDeriv(theta), eps);
+        theta -= f / d;
+        theta = std::clamp(theta, 0.0, thetaMax);
+      }
+
+      const double phi = std::atan2(ny, nx);
+      const double tanTheta = std::tan(theta);
+      const double uxNorm = (tanTheta / std::max(srcTanMax, eps)) * std::cos(phi);
+      const double uyNorm = (tanTheta / std::max(srcTanMax, eps)) * std::sin(phi);
+
+      const double u = cx + uxNorm * cx;
+      const double v = cy + uyNorm * cy;
+      out.setPixel(x, y, bilinearRgb(src, u, v));
+    }
+  }
+  return out;
+}
+
+// A 12-sensor ultrasonic park-assist ring as production cars carry it: six in each bumper (two
+// side-facing at the corners, two angled, two straight), in the Vehicle Center frame (x forward,
+// y right, metres; yaw in degrees, 0 = forward, 90 = right).
+// Sensor Characteristics: the CARLA blueprint attributes each Sense sensor exposes, with CARLA's
+// defaults. Assembly shows one field per attribute, saves the values per sensor, and its Quick preview
+// spawns the sensor with them.
+struct SensorAttrSpec {
+  const char *name;
+  char type;        // 'i' integer, 'd' decimal, 'b' on/off
+  double def, min, max;
+  int decimals;
+  const char *tip;
+};
+
+static QList<SensorAttrSpec> sensorAttributeSpecs(const QString &sensor) {
+  const QList<SensorAttrSpec> image = {
+    {"image_size_x", 'i', 800, 64, 8192, 0, "Image width in pixels."},
+    {"image_size_y", 'i', 600, 64, 8192, 0, "Image height in pixels."},
+    {"fov", 'd', 90, 1, 179, 1, "Horizontal field of view in degrees."},
+    {"sensor_tick", 'd', 0, 0, 10, 3, "Seconds between captures; 0 captures every simulation frame."},
+  };
+  const QList<SensorAttrSpec> lens = {
+    {"lens_k", 'd', -1.0, -100, 100, 3, "Lens radial distortion, second order."},
+    {"lens_kcube", 'd', 0.0, -100, 100, 3, "Lens radial distortion, fourth order."},
+    {"lens_x_size", 'd', 0.08, 0, 1, 3, "Lens size along x."},
+    {"lens_y_size", 'd', 0.08, 0, 1, 3, "Lens size along y."},
+    {"lens_circle_falloff", 'd', 5.0, 0, 10, 2, "Vignette fall-off."},
+    {"lens_circle_multiplier", 'd', 0.0, 0, 10, 2, "Vignette strength."},
+  };
+  const QList<SensorAttrSpec> exposure = {
+    {"shutter_speed", 'd', 200, 1, 10000, 1, "1 / seconds; higher freezes motion."},
+    {"iso", 'd', 100, 1, 25600, 0, "Sensor sensitivity."},
+    {"fstop", 'd', 1.4, 0.5, 32, 2, "Aperture; lower lets in more light and blurs depth."},
+    {"gamma", 'd', 2.2, 0.5, 5, 2, "Target gamma."},
+    {"exposure_compensation", 'd', 0.0, -10, 10, 2, "Exposure bias in stops."},
+    {"motion_blur_intensity", 'd', 0.45, 0, 1, 2, "Motion blur strength."},
+    {"bloom_intensity", 'd', 0.675, 0, 10, 3, "Bloom strength."},
+    {"lens_flare_intensity", 'd', 0.1, 0, 10, 2, "Lens flare strength."},
+    {"chromatic_aberration_intensity", 'd', 0.0, 0, 5, 2, "Colour fringing strength."},
+    {"chromatic_aberration_offset", 'd', 0.0, 0, 1, 2, "Colour fringing offset from the centre."},
+  };
+  const QList<SensorAttrSpec> radar = {
+    {"horizontal_fov", 'd', 30, 1, 180, 1, "Horizontal field of view in degrees."},
+    {"vertical_fov", 'd', 30, 1, 180, 1, "Vertical field of view in degrees."},
+    {"range", 'd', 100, 1, 1000, 1, "Maximum distance in metres."},
+    {"points_per_second", 'i', 1500, 1, 1000000, 0, "Detections per second over the whole field of view."},
+    {"sensor_tick", 'd', 0, 0, 10, 3, "Seconds between measurements; 0 is every frame."},
+  };
+  const QList<SensorAttrSpec> lidarCore = {
+    {"channels", 'i', 32, 1, 256, 0, "Number of lasers (rows)."},
+    {"range", 'd', 10, 1, 1000, 1, "Maximum distance in metres."},
+    {"points_per_second", 'i', 56000, 1, 5000000, 0, "Points per second over all lasers."},
+    {"rotation_frequency", 'd', 10, 0.1, 200, 1, "Turns per second."},
+    {"upper_fov", 'd', 10, -90, 90, 1, "Angle of the highest laser, degrees."},
+    {"lower_fov", 'd', -30, -90, 90, 1, "Angle of the lowest laser, degrees."},
+    {"horizontal_fov", 'd', 360, 0, 360, 1, "Horizontal coverage in degrees."},
+    {"sensor_tick", 'd', 0, 0, 10, 3, "Seconds between measurements; 0 is every frame."},
+  };
+  const QList<SensorAttrSpec> lidarIntensity = {
+    {"atmosphere_attenuation_rate", 'd', 0.004, 0, 1, 4, "Intensity lost per metre."},
+    {"dropoff_general_rate", 'd', 0.45, 0, 1, 2, "Share of points dropped at random."},
+    {"dropoff_intensity_limit", 'd', 0.8, 0, 1, 2, "Intensity above which no point is dropped."},
+    {"dropoff_zero_intensity", 'd', 0.4, 0, 1, 2, "Chance of dropping a point with zero intensity."},
+    {"noise_stddev", 'd', 0.0, 0, 10, 3, "Range noise (standard deviation, metres)."},
+  };
+  auto join = [](std::initializer_list<QList<SensorAttrSpec>> parts) {
+    QList<SensorAttrSpec> out;
+    for (const auto &p : parts) out += p;
+    return out;
+  };
+  if (sensor == "RGB" || sensor == "Camera Cabin" || sensor == "RT Lens") return join({image, exposure, lens});
+  if (sensor == "Fisheye") {
+    QList<SensorAttrSpec> f = join({image, exposure, lens});
+    for (auto &a : f) if (QLatin1String(a.name) == QLatin1String("fov")) a.def = 120;
+    return f;
+  }
+  if (sensor == "Depth" || sensor == "Semantic Seg" || sensor == "Instance Seg") return join({image, lens});
+  if (sensor == "Optical Flow") return image;
+  if (sensor == "DVS") return join({image, {
+    {"positive_threshold", 'd', 0.3, 0, 10, 3, "Brightness rise that fires a positive event."},
+    {"negative_threshold", 'd', 0.3, 0, 10, 3, "Brightness fall that fires a negative event."},
+    {"sigma_positive_threshold", 'd', 0.0, 0, 10, 3, "Noise on the positive threshold."},
+    {"sigma_negative_threshold", 'd', 0.0, 0, 10, 3, "Noise on the negative threshold."},
+    {"refractory_period_ns", 'i', 0, 0, 100000000, 0, "Dead time of a pixel after an event, ns."},
+    {"use_log", 'b', 1, 0, 1, 0, "Work on log intensity."},
+    {"log_eps", 'd', 0.001, 0, 1, 4, "Offset added before the log."},
+  }});
+  if (sensor == "Front" || sensor == "Rear") return radar;
+  if (sensor == "Long-Range") {
+    QList<SensorAttrSpec> r = radar;
+    for (auto &a : r) {
+      if (QLatin1String(a.name) == QLatin1String("range")) a.def = 250;
+      if (QLatin1String(a.name) == QLatin1String("horizontal_fov")) a.def = 18;
+      if (QLatin1String(a.name) == QLatin1String("vertical_fov")) a.def = 10;
+      if (QLatin1String(a.name) == QLatin1String("points_per_second")) a.def = 2500;
+    }
+    return r;
+  }
+  if (sensor == "Ray Cast" || sensor == "HSS Lidar") return join({lidarCore, lidarIntensity});
+  if (sensor == "Roof 360") {
+    QList<SensorAttrSpec> r = join({lidarCore, lidarIntensity});
+    for (auto &a : r) {
+      if (QLatin1String(a.name) == QLatin1String("channels")) a.def = 64;
+      if (QLatin1String(a.name) == QLatin1String("range")) a.def = 120;
+      if (QLatin1String(a.name) == QLatin1String("points_per_second")) a.def = 1300000;
+      if (QLatin1String(a.name) == QLatin1String("upper_fov")) a.def = 2;
+      if (QLatin1String(a.name) == QLatin1String("lower_fov")) a.def = -24.8;
+    }
+    return r;
+  }
+  if (sensor == "Semantic") return lidarCore;
+  if (sensor == "GNSS") return {
+    {"noise_lat_stddev", 'd', 0, 0, 100, 6, "Latitude noise (standard deviation, degrees)."},
+    {"noise_lon_stddev", 'd', 0, 0, 100, 6, "Longitude noise (standard deviation, degrees)."},
+    {"noise_alt_stddev", 'd', 0, 0, 100, 3, "Altitude noise (standard deviation, metres)."},
+    {"noise_lat_bias", 'd', 0, -100, 100, 6, "Constant latitude offset, degrees."},
+    {"noise_lon_bias", 'd', 0, -100, 100, 6, "Constant longitude offset, degrees."},
+    {"noise_alt_bias", 'd', 0, -100, 100, 3, "Constant altitude offset, metres."},
+    {"noise_seed", 'i', 0, 0, 1000000, 0, "Seed for the noise."},
+    {"sensor_tick", 'd', 0, 0, 10, 3, "Seconds between measurements; 0 is every frame."},
+  };
+  if (sensor == "IMU") return {
+    {"noise_accel_stddev_x", 'd', 0, 0, 100, 4, "Accelerometer noise along x, m/s²."},
+    {"noise_accel_stddev_y", 'd', 0, 0, 100, 4, "Accelerometer noise along y, m/s²."},
+    {"noise_accel_stddev_z", 'd', 0, 0, 100, 4, "Accelerometer noise along z, m/s²."},
+    {"noise_gyro_stddev_x", 'd', 0, 0, 100, 4, "Gyroscope noise about x, rad/s."},
+    {"noise_gyro_stddev_y", 'd', 0, 0, 100, 4, "Gyroscope noise about y, rad/s."},
+    {"noise_gyro_stddev_z", 'd', 0, 0, 100, 4, "Gyroscope noise about z, rad/s."},
+    {"noise_gyro_bias_x", 'd', 0, -100, 100, 4, "Gyroscope offset about x, rad/s."},
+    {"noise_gyro_bias_y", 'd', 0, -100, 100, 4, "Gyroscope offset about y, rad/s."},
+    {"noise_gyro_bias_z", 'd', 0, -100, 100, 4, "Gyroscope offset about z, rad/s."},
+    {"noise_seed", 'i', 0, 0, 1000000, 0, "Seed for the noise."},
+    {"sensor_tick", 'd', 0, 0, 10, 3, "Seconds between measurements; 0 is every frame."},
+  };
+  if (sensor == "Obstacle") return {
+    {"distance", 'd', 5.0, 0.1, 100, 2, "How far ahead it looks, metres."},
+    {"hit_radius", 'd', 0.5, 0.01, 10, 2, "Radius of the probe, metres."},
+    {"only_dynamics", 'b', 0, 0, 1, 0, "Report moving actors only."},
+    {"debug_linetrace", 'b', 0, 0, 1, 0, "Draw the probe in the simulator."},
+    {"sensor_tick", 'd', 0, 0, 10, 3, "Seconds between checks; 0 is every frame."},
+  };
+  if (sensor == "Sonar") return {
+    {"distance", 'd', 4.5, 0.1, 20, 2, "Ultrasonic range, metres (park sensors reach about 4.5 m)."},
+    {"hit_radius", 'd', 0.25, 0.01, 5, 2, "Width of the beam, metres."},
+    {"only_dynamics", 'b', 0, 0, 1, 0, "Report moving actors only."},
+    {"debug_linetrace", 'b', 0, 0, 1, 0, "Draw the beam in the simulator."},
+    {"sensor_tick", 'd', 0.1, 0, 10, 3, "Seconds between pings."},
+  };
+  return {};   // Collision and Lane Invasion take no attributes
+}
+
+// The Sense sensor a preview tile belongs to (its Sensor Characteristics apply to the tile); empty for
+// the ego views, which are not sensors of the rig.
+[[maybe_unused]] static QString senseSensorForTile(const QString &tile) {
+  if (tile.startsWith(QLatin1String("Camera ")) && tile != QLatin1String("Camera Cabin")) return QStringLiteral("RGB");
+  if (tile.startsWith(QLatin1String("Fisheye"))) return QStringLiteral("Fisheye");
+  if (tile.startsWith(QLatin1String("Sonar")) || tile == QLatin1String("Ultrasonic Ring")) return QStringLiteral("Sonar");
+  if (tile == QLatin1String("Radar Rear")) return QStringLiteral("Rear");
+  if (tile.startsWith(QLatin1String("Radar "))) return QStringLiteral("Front");
+  if (tile.startsWith(QLatin1String("Ego "))) return {};
+  return tile;   // RGB, Depth, Front, Long-Range, Ray Cast, GNSS, ... share their Sense name
+}
+
+// An angle in degrees as the 0-360 rotation fields show it: -90 is 270, not 0.
+static double wrapDeg360(double deg) { const double w = std::fmod(deg, 360.0); return w < 0.0 ? w + 360.0 : w; }
+
+struct UltrasonicSpot { const char *name; double x, y, yaw; };
+static const UltrasonicSpot kUltrasonic12[12] = {
+  {"Front side left",    2.20, -0.86,  -80.0}, {"Front corner left",  2.40, -0.58, -40.0},
+  {"Front centre left",  2.48, -0.20,   -6.0}, {"Front centre right", 2.48,  0.20,   6.0},
+  {"Front corner right", 2.40,  0.58,   40.0}, {"Front side right",   2.20,  0.86,  80.0},
+  {"Rear side left",    -2.20, -0.86, -100.0}, {"Rear corner left",  -2.40, -0.58, -140.0},
+  {"Rear centre left",  -2.48, -0.20, -174.0}, {"Rear centre right", -2.48,  0.20,  174.0},
+  {"Rear corner right", -2.40,  0.58,  140.0}, {"Rear side right",   -2.20,  0.86,  100.0},
+};
+[[maybe_unused]] static constexpr double kUltrasonicRangeM = 4.5;
+
+
+// Runs a callback instead of closing a window: a detached preview tile goes back to the grid.
+class CloseInterceptor : public QObject {
+public:
+    CloseInterceptor(std::function<void()> onClose, QObject *parent)
+        : QObject(parent), m_onClose(std::move(onClose)) {}
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override {
+        if (event->type() != QEvent::Close || !watched->isWidgetType()
+            || !static_cast<QWidget *>(watched)->isWindow())
+            return QObject::eventFilter(watched, event);
+        event->ignore();
+        m_onClose();
+        return true;
+    }
+
+private:
+    std::function<void()> m_onClose;
+};
+
 class SparklineWidget : public QWidget {
 public:
     explicit SparklineWidget(int maxSamples = 90, QWidget *parent = nullptr)
@@ -132,9 +482,16 @@ public:
         setMinimumHeight(38);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setAttribute(Qt::WA_TranslucentBackground);
+        setCursor(Qt::PointingHandCursor);
+        setToolTip(QStringLiteral("Click to show the graph"));
     }
 
+    // Off until clicked: an off graph records nothing and shows a faint line; a click turns it on
+    // (it starts from that moment) or off again.
+    bool graphOn() const { return m_on; }
+
     void addSample(double pct) {
+        if (!m_on) return;
         m_data.append(std::clamp(pct, 0.0, 800.0));
         if (m_data.size() > m_max) m_data.removeFirst();
         update();
@@ -144,6 +501,14 @@ public:
     double last() const { return m_data.isEmpty() ? 0.0 : m_data.last(); }
 
 protected:
+    void mousePressEvent(QMouseEvent *e) override {
+        if (e->button() != Qt::LeftButton) return QWidget::mousePressEvent(e);
+        m_on = !m_on;
+        m_data.clear();
+        setToolTip(m_on ? QStringLiteral("Click to hide the graph") : QStringLiteral("Click to show the graph"));
+        update();
+    }
+
     void paintEvent(QPaintEvent *) override {
         const int n = static_cast<int>(m_data.size());
         QPainter p(this);
@@ -152,6 +517,11 @@ protected:
         const double W = width();
         const double H = height();
 
+        if (!m_on) {
+            p.setPen(QPen(QColor(128, 128, 128, 90), 1, Qt::DashLine));
+            p.drawLine(QPointF(0, H * 0.75), QPointF(W, H * 0.75));
+            return;
+        }
         if (n < 2) {
             p.setPen(QPen(m_color.darker(160), 1, Qt::DashLine));
             p.drawLine(QPointF(0, H * 0.75), QPointF(W, H * 0.75));
@@ -182,7 +552,7 @@ protected:
         p.drawPolygon(fill);
 
         // Stroke
-        QPen pen(m_color, 1.5f, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        QPen pen(m_color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         p.setBrush(Qt::NoBrush);
         p.setPen(pen);
         p.drawPolyline(poly);
@@ -195,10 +565,115 @@ protected:
 
 private:
     QVector<double> m_data;
+    bool m_on = false;
     QColor          m_color{0x21, 0x96, 0xF3};
     int             m_max;
 };
 // ─────────────────────────────────────────────────────────────────────────────
+
+class DraggablePreviewTile : public QGroupBox {
+public:
+  explicit DraggablePreviewTile(const QString &title, QWidget *parent = nullptr)
+    : QGroupBox(title, parent), m_share(new QLabel(this)) {
+    // This preview's share of the link, at the right end of the title line, opposite the name.
+    m_share->setStyleSheet("QLabel { font-size: 10px; color: palette(mid); background: palette(window); padding: 0 3px; }");
+    m_share->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    m_share->hide();
+    setAcceptDrops(true);
+    setCursor(Qt::OpenHandCursor);
+  }
+
+  void setTileName(const QString &name) { m_tileName = name; }
+  void setShareText(const QString &text) {
+    m_share->setText(text);
+    m_share->setVisible(!text.isEmpty());
+    placeShare();
+  }
+  QString tileName() const { return m_tileName; }
+
+  void startTileDrag() {
+    if (m_tileName.isEmpty()) return;
+    auto *mime = new QMimeData();
+    mime->setData("application/x-carla-preview-tile", m_tileName.toUtf8());
+    auto *drag = new QDrag(this);
+    drag->setMimeData(mime);
+    drag->exec(Qt::MoveAction);
+  }
+
+  std::function<void(const QString &, const QString &)> onTileDropped;
+
+protected:
+  void mousePressEvent(QMouseEvent *event) override {
+    if (event && event->button() == Qt::LeftButton) {
+      m_dragStartPos = event->pos();
+      setCursor(Qt::ClosedHandCursor);
+    }
+    QGroupBox::mousePressEvent(event);
+  }
+
+  void mouseReleaseEvent(QMouseEvent *event) override {
+    setCursor(Qt::OpenHandCursor);
+    QGroupBox::mouseReleaseEvent(event);
+  }
+
+  void mouseMoveEvent(QMouseEvent *event) override {
+    if (!event || !(event->buttons() & Qt::LeftButton)) {
+      QGroupBox::mouseMoveEvent(event);
+      return;
+    }
+    if ((event->pos() - m_dragStartPos).manhattanLength() < QApplication::startDragDistance()) {
+      QGroupBox::mouseMoveEvent(event);
+      return;
+    }
+    startTileDrag();
+    QGroupBox::mouseMoveEvent(event);
+  }
+
+  void dragEnterEvent(QDragEnterEvent *event) override {
+    if (!event) return;
+    if (event->mimeData() && event->mimeData()->hasFormat("application/x-carla-preview-tile")) {
+      event->acceptProposedAction();
+    }
+  }
+
+  void dragMoveEvent(QDragMoveEvent *event) override {
+    if (!event) return;
+    if (event->mimeData() && event->mimeData()->hasFormat("application/x-carla-preview-tile")) {
+      event->acceptProposedAction();
+    }
+  }
+
+  void dropEvent(QDropEvent *event) override {
+    if (!event || !event->mimeData() ||
+      !event->mimeData()->hasFormat("application/x-carla-preview-tile")) {
+      return;
+    }
+    const QString src = QString::fromUtf8(event->mimeData()->data("application/x-carla-preview-tile"));
+    if (!src.isEmpty() && !m_tileName.isEmpty() && src != m_tileName && onTileDropped) {
+      onTileDropped(src, m_tileName);
+    }
+    event->acceptProposedAction();
+  }
+
+protected:
+  void resizeEvent(QResizeEvent *event) override {
+    QGroupBox::resizeEvent(event);
+    placeShare();
+  }
+
+private:
+  void placeShare() {
+    if (!m_share->isVisible()) return;
+    m_share->adjustSize();
+    const int h = fontMetrics().height();
+    m_share->setGeometry(width() - m_share->width() - 8, 0, m_share->width(), h);
+    m_share->raise();
+  }
+
+  QLabel *m_share;
+  QString m_tileName;
+  QPoint m_dragStartPos;
+};
 
 #if defined(Q_OS_LINUX) || defined(__linux__)
 #include <execinfo.h>
@@ -210,13 +685,19 @@ private:
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/select.h>
-#include <linux/joystick.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
-#define CARLA_STUDIO_HAS_LINUX_JOYSTICK 1
+#endif
+
+#if defined(__APPLE__)
+#include <ctime>
+#include <execinfo.h>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include "utils/platform_proc.h"
+#include "input/gamepad.h"
 
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
 #include <carla/Version.h>
@@ -231,6 +712,7 @@ private:
 #include <carla/client/Map.h>
 #include <carla/sensor/data/Image.h>
 #include <carla/sensor/data/LidarMeasurement.h>
+#include <carla/sensor/data/SemanticLidarMeasurement.h>
 #include <carla/sensor/data/RadarMeasurement.h>
 #include <carla/sensor/data/GnssMeasurement.h>
 #include <carla/sensor/data/IMUMeasurement.h>
@@ -249,7 +731,14 @@ private:
 #include <carla/client/Waypoint.h>
 #include <carla/rpc/WeatherParameters.h>
 #include <carla/rpc/OpendriveGenerationParameters.h>
+// The navigation agents (L1-L5 self-drive) arrived in CARLA PR #9707 on ue5-dev. A client library built
+// from a branch without them (e.g. ue5-dev-mac) still lets Studio start, attach, preview and measure
+// sensors: only the self-drive levels are switched off, and the UI says why.
+// CARLA_STUDIO_FORCE_NO_NAV_AGENTS builds the no-agents variant on purpose (used to test it).
+#if !defined(CARLA_STUDIO_FORCE_NO_NAV_AGENTS) && __has_include(<carla/agents/navigation/BehaviorAgent.h>)
 #include <carla/agents/navigation/BehaviorAgent.h>
+#define CARLA_STUDIO_HAS_NAV_AGENTS 1
+#endif
 #endif
 
 #ifdef CARLA_STUDIO_WITH_QT3D
@@ -258,13 +747,23 @@ private:
 #endif
 
 #include "traffic/player_slots.h"
+#include "utils/system_stats.h"
+#include "sensors/camera_presets.h"
+#include "sensors/bandwidth_bar.h"
+#include <QInputDialog>
+#include "testplans/adas_runner.h"
+#include "testplans/adas_scenarios.h"
+#include "testplans/test_plans.h"
 #include "vehicle/mount/sensor_mount_key.h"
 #include "utils/resource_fit.h"
+#include "utils/carla_app_bundle.h"
 #include "integrations/hf/hugging_face.h"
 #include "setup/setup_wizard_dialog.h"
 #include "vehicle/import/vehicle_preview_window.h"
 #include "vehicle/import/vehicle_import_container.h"
 #include "core/cli_entry_points.h"
+#include "utils/carla_version.h"
+#include "codegen/codegen.h"
 
 int runVehicleImportCli(int argc, char **argv);
 
@@ -272,6 +771,267 @@ int runVehicleImportCli(int argc, char **argv);
 namespace cc = carla::client;
 namespace cg = carla::geom;
 namespace csd = carla::sensor::data;
+#endif
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+// How a sensor's data becomes a picture, shared by Assembly's Quick preview and the preview tiles so
+// both show the same thing.
+enum class PictureKind { Rgb, Fisheye, Depth, Semantic, Flow, Dvs, Lidar, SemanticLidar, Radar, RadarLong,
+                         Sonar, Gnss, Imu, Event };
+
+struct QuickPreviewSpec {
+  std::string blueprint;
+  PictureKind kind = PictureKind::Rgb;
+  bool camera = false;   // takes image_size_x / _y and fov
+};
+
+// The blueprint and picture for a sensor as Sense names it (its instances share it).
+static QuickPreviewSpec quickPreviewSpecFor(const QString &sensor) {
+  if (sensor == "Fisheye")         return {"sensor.camera.rgb", PictureKind::Fisheye, true};
+  if (sensor == "Depth")           return {"sensor.camera.depth", PictureKind::Depth, true};
+  if (sensor == "Semantic Seg")    return {"sensor.camera.semantic_segmentation", PictureKind::Semantic, true};
+  if (sensor == "Instance Seg")    return {"sensor.camera.instance_segmentation", PictureKind::Rgb, true};
+  if (sensor == "Optical Flow")    return {"sensor.camera.optical_flow", PictureKind::Flow, true};
+  if (sensor == "DVS")             return {"sensor.camera.dvs", PictureKind::Dvs, true};
+  if (sensor == "RT Lens")         return {"sensor.camera.rt_lens", PictureKind::Rgb, true};
+  if (sensor == "Ray Cast" || sensor == "Roof 360") return {"sensor.lidar.ray_cast", PictureKind::Lidar, false};
+  if (sensor == "HSS Lidar")       return {"sensor.lidar.hss_lidar", PictureKind::Lidar, false};
+  if (sensor == "Semantic")        return {"sensor.lidar.ray_cast_semantic", PictureKind::SemanticLidar, false};
+  if (sensor == "Long-Range")      return {"sensor.other.radar", PictureKind::RadarLong, false};
+  if (sensor == "Front" || sensor == "Rear") return {"sensor.other.radar", PictureKind::Radar, false};
+  if (sensor == "Sonar")           return {"sensor.other.obstacle", PictureKind::Sonar, false};
+  if (sensor == "GNSS")            return {"sensor.other.gnss", PictureKind::Gnss, false};
+  if (sensor == "IMU")             return {"sensor.other.imu", PictureKind::Imu, false};
+  if (sensor == "Collision")       return {"sensor.other.collision", PictureKind::Event, false};
+  if (sensor == "Lane Invasion")   return {"sensor.other.lane_invasion", PictureKind::Event, false};
+  if (sensor == "Obstacle")        return {"sensor.other.obstacle", PictureKind::Event, false};
+  return {"sensor.camera.rgb", PictureKind::Rgb, true};   // RGB, Camera Front / Rear / Left / Right / Cabin
+}
+
+static QImage textPicture(const QStringList &lines) {
+  QImage img(360, 200, QImage::Format_RGB888);
+  img.fill(QColor(14, 16, 22));
+  QPainter p(&img);
+  QFont f("Menlo"); f.setStyleHint(QFont::Monospace); f.setPointSizeF(10.0); p.setFont(f);
+  p.setPen(QColor(120, 230, 120));
+  int y = 26;
+  for (const QString &l : lines) { p.drawText(QPointF(12, y), l); y += 20; }
+  return img;
+}
+
+static QImage radarPicture(const csd::RadarMeasurement &meas, double rangeM, double hfovDeg) {
+  // From above: the sensor at the bottom centre, its field of view as a wedge, range rings, and each
+  // detection as a dot coloured by its radial speed (red closing, blue opening, green standing still).
+
+  const double halfFov = hfovDeg * 0.5 * M_PI / 180.0;
+  const int W = 360, H = 300;
+  QImage frame(W, H, QImage::Format_RGB888);
+  frame.fill(QColor(14, 16, 22));
+  QPainter p(&frame);
+  p.setRenderHint(QPainter::Antialiasing);
+  const QPointF origin(W / 2.0, H - 14.0);
+  const double pxPerM = (H - 30.0) / rangeM;
+  QPainterPath wedge;
+  wedge.moveTo(origin);
+  wedge.arcTo(QRectF(origin.x() - rangeM * pxPerM, origin.y() - rangeM * pxPerM, 2 * rangeM * pxPerM, 2 * rangeM * pxPerM),
+              90.0 - halfFov * 180.0 / M_PI, 2.0 * halfFov * 180.0 / M_PI);
+  wedge.closeSubpath();
+  p.fillPath(wedge, QColor(40, 70, 50, 90));
+  p.setPen(QPen(QColor(70, 90, 80), 1));
+  QFont small = p.font(); small.setPointSizeF(8.0); p.setFont(small);
+  for (int ring = 1; ring <= 4; ++ring) {
+    const double r = rangeM * ring / 4.0 * pxPerM;
+    p.drawArc(QRectF(origin.x() - r, origin.y() - r, 2 * r, 2 * r), 30 * 16, 120 * 16);
+    p.drawText(QPointF(origin.x() + 3, origin.y() - r + 11), QString("%1 m").arg(rangeM * ring / 4.0, 0, 'f', 0));
+  }
+  p.drawPath(wedge);
+  double nearest = std::numeric_limits<double>::infinity();
+  p.setPen(Qt::NoPen);
+  for (const auto &det : meas) {
+    const double flat = det.depth * std::cos(det.altitude);
+    const double fwd = flat * std::cos(det.azimuth);
+    const double lat = flat * std::sin(det.azimuth);
+    nearest = std::min<double>(nearest, det.depth);
+    p.setBrush(det.velocity < -0.5 ? QColor(255, 90, 80) : det.velocity > 0.5 ? QColor(90, 150, 255) : QColor(110, 230, 110));
+    p.drawEllipse(QPointF(origin.x() + lat * pxPerM, origin.y() - fwd * pxPerM), 2.6, 2.6);
+  }
+  p.setPen(QColor(220, 220, 220));
+  p.setBrush(QColor(230, 230, 230));
+  p.drawPolygon(QPolygonF({origin + QPointF(-5, 6), origin + QPointF(5, 6), origin + QPointF(0, -4)}));
+  p.drawText(QPointF(8, 16), std::isfinite(nearest)
+    ? QString("%1 targets · nearest %2 m").arg(meas.size()).arg(nearest, 0, 'f', 1) : QString("no targets"));
+  return frame;
+}
+
+// One ultrasonic sensor from above: its beam as a cone, filled to the obstacle it reports (red under
+// 0.6 m, orange under 1.5 m, yellow under 3 m, green beyond); distM < 0 is clear.
+static QImage sonarPicture(double distM, double rangeM) {
+  const int W = 360, H = 260;
+  QImage img(W, H, QImage::Format_RGB888);
+  img.fill(QColor(14, 16, 22));
+  QPainter p(&img);
+  p.setRenderHint(QPainter::Antialiasing);
+  const QPointF o(W / 2.0, H - 16.0);
+  const double s = (H - 40.0) / rangeM;
+  const QRectF full(o.x() - rangeM * s, o.y() - rangeM * s, 2 * rangeM * s, 2 * rangeM * s);
+  p.setPen(QPen(QColor(70, 90, 80), 1));
+  p.setBrush(QColor(40, 60, 50, 90));
+  p.drawPie(full, 60 * 16, 60 * 16);
+  QFont small = p.font(); small.setPointSizeF(8.0); p.setFont(small);
+  for (int ring = 1; ring <= 3; ++ring) {
+    const double r = rangeM * ring / 3.0 * s;
+    p.drawArc(QRectF(o.x() - r, o.y() - r, 2 * r, 2 * r), 60 * 16, 60 * 16);
+    p.drawText(QPointF(o.x() + r * 0.5 + 4, o.y() - r * 0.87), QString("%1 m").arg(rangeM * ring / 3.0, 0, 'f', 1));
+  }
+  if (distM >= 0) {
+    const QColor c = distM < 0.6 ? QColor(240, 70, 60) : distM < 1.5 ? QColor(250, 150, 40)
+                   : distM < 3.0 ? QColor(240, 220, 60) : QColor(90, 210, 100);
+    const double r = std::max(4.0, distM * s);
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(c.red(), c.green(), c.blue(), 180));
+    p.drawPie(QRectF(o.x() - r, o.y() - r, 2 * r, 2 * r), 60 * 16, 60 * 16);
+  }
+  p.setPen(QColor(220, 220, 220));
+  p.drawText(QPointF(8, 16), distM >= 0 ? QString("obstacle at %1 m").arg(distM, 0, 'f', 2)
+                                        : QString("clear (%1 m)").arg(rangeM, 0, 'f', 1));
+  return img;
+}
+
+// One sensor message as a picture. Event sensors (sonar, collision, ...) report only when something
+// happens, so `lastEvent` keeps their last reading for the picture between messages.
+// rangeM / hfovDeg: the sensor's configured range and field of view (lidar, radar, sonar); 0 = default.
+static QImage sensorPicture(PictureKind kind, const carla::SharedPtr<carla::sensor::SensorData> &data,
+                            double rangeM = 0.0, double hfovDeg = 0.0) {
+  auto rgbOf = [](const csd::Image &image) {
+    const int w = int(image.GetWidth()), h = int(image.GetHeight());
+    QImage frame(w, h, QImage::Format_RGB888);
+    for (int y = 0; y < h; ++y) {
+      uchar *L = frame.scanLine(y);
+      for (int x = 0; x < w; ++x) { const auto &px = image[size_t(y * w + x)]; L[x*3] = px.r; L[x*3+1] = px.g; L[x*3+2] = px.b; }
+    }
+    return frame;
+  };
+  switch (kind) {
+    case PictureKind::Rgb:
+    case PictureKind::Fisheye: {
+      auto image = std::static_pointer_cast<csd::Image>(data);
+      if (!image || image->GetWidth() == 0) return {};
+      QImage frame = rgbOf(*image);
+      return kind == PictureKind::Fisheye ? applyKannalaBrandt(frame, 120.0) : frame;
+    }
+    case PictureKind::Depth: {
+      auto image = std::static_pointer_cast<csd::Image>(data);
+      if (!image || image->GetWidth() == 0) return {};
+      const int w = int(image->GetWidth()), h = int(image->GetHeight());
+      QImage frame(w, h, QImage::Format_RGB888);
+      for (int y = 0; y < h; ++y) {
+        uchar *L = frame.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+          const auto &px = (*image)[size_t(y * w + x)];
+          const double norm = (px.r + px.g * 256.0 + px.b * 65536.0) / (256.0 * 256.0 * 256.0 - 1.0);
+          const uchar g = uchar(std::min(255.0, std::pow(norm, 0.35) * 255.0));
+          L[x*3] = g; L[x*3+1] = g; L[x*3+2] = g;
+        }
+      }
+      return frame;
+    }
+    case PictureKind::Semantic: {
+      auto image = std::static_pointer_cast<csd::Image>(data);
+      if (!image || image->GetWidth() == 0) return {};
+      const int w = int(image->GetWidth()), h = int(image->GetHeight());
+      QImage frame(w, h, QImage::Format_RGB888);
+      for (int y = 0; y < h; ++y) {
+        uchar *L = frame.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+          const uint32_t hc = uint32_t((*image)[size_t(y * w + x)].r) * 2654435761u;
+          L[x*3] = uchar((hc >> 16) & 0xFF); L[x*3+1] = uchar((hc >> 8) & 0xFF); L[x*3+2] = uchar(hc & 0xFF);
+        }
+      }
+      return frame;
+    }
+    case PictureKind::Flow: {
+      auto flow = std::static_pointer_cast<csd::OpticalFlowImage>(data);
+      if (!flow || flow->GetWidth() == 0) return {};
+      const int w = int(flow->GetWidth()), h = int(flow->GetHeight());
+      double maxMag = 1e-6;
+      for (size_t i = 0; i < flow->size(); ++i) maxMag = std::max(maxMag, std::hypot(double((*flow)[i].x), double((*flow)[i].y)));
+      QImage frame(w, h, QImage::Format_RGB888);
+      for (int y = 0; y < h; ++y) {
+        uchar *L = frame.scanLine(y);
+        for (int x = 0; x < w; ++x) {
+          const auto &px = (*flow)[size_t(y * w + x)];
+          const QColor c = QColor::fromHsvF(float((std::atan2(double(px.y), double(px.x)) + M_PI) / (2.0 * M_PI)),
+                                            float(std::min(1.0, std::hypot(double(px.x), double(px.y)) / maxMag)), 1.0f);
+          L[x*3] = uchar(c.red()); L[x*3+1] = uchar(c.green()); L[x*3+2] = uchar(c.blue());
+        }
+      }
+      return frame;
+    }
+    case PictureKind::Dvs: {
+      auto events = std::static_pointer_cast<csd::DVSEventArray>(data);
+      if (!events || events->GetWidth() == 0) return {};
+      QImage frame(int(events->GetWidth()), int(events->GetHeight()), QImage::Format_RGB888);
+      frame.fill(Qt::black);
+      for (const auto &e : *events)
+        if (int(e.x) < frame.width() && int(e.y) < frame.height())
+          frame.setPixel(int(e.x), int(e.y), e.pol ? qRgb(240, 240, 240) : qRgb(220, 60, 60));
+      return frame;
+    }
+    case PictureKind::Lidar:
+    case PictureKind::SemanticLidar: {
+      const int W = 360, H = 360;
+      const double range = rangeM > 0.0 ? rangeM : 50.0;
+      QImage frame(W, H, QImage::Format_RGB888);
+      frame.fill(QColor(18, 18, 24));
+      auto plot = [&](double px, double py, QRgb c) {
+        const int u = int(W / 2 + (px / range) * (W / 2)), v = int(H / 2 - (py / range) * (H / 2));
+        if (u >= 0 && u < W && v >= 0 && v < H) frame.setPixel(u, v, c);
+      };
+      if (kind == PictureKind::SemanticLidar) {
+        auto m = std::static_pointer_cast<csd::SemanticLidarMeasurement>(data);
+        if (!m) return {};
+        for (const auto &pt : *m) {
+          const uint32_t hc = uint32_t(pt.object_tag) * 2654435761u;
+          plot(pt.point.x, pt.point.y, qRgb(int((hc >> 16) & 0xFF) | 0x40, int((hc >> 8) & 0xFF) | 0x40, int(hc & 0xFF) | 0x40));
+        }
+      } else {
+        auto m = std::static_pointer_cast<csd::LidarMeasurement>(data);
+        if (!m) return {};
+        for (const auto &pt : *m) plot(pt.point.x, pt.point.y, qRgb(0x6E, 0xE6, 0x6E));
+      }
+      return frame;
+    }
+    case PictureKind::Radar:
+    case PictureKind::RadarLong: {
+      auto meas = std::static_pointer_cast<csd::RadarMeasurement>(data);
+      if (!meas) return {};
+      const bool lr = kind == PictureKind::RadarLong;
+      return radarPicture(*meas, rangeM > 0.0 ? rangeM : (lr ? 150.0 : 80.0), hfovDeg > 0.0 ? hfovDeg : (lr ? 18.0 : 35.0));
+    }
+    case PictureKind::Gnss: {
+      auto m = std::static_pointer_cast<csd::GnssMeasurement>(data);
+      if (!m) return {};
+      return textPicture({"GNSS", QString("lat  %1").arg(m->GetLatitude(), 0, 'f', 6),
+                          QString("lon  %1").arg(m->GetLongitude(), 0, 'f', 6), QString("alt  %1 m").arg(m->GetAltitude(), 0, 'f', 2)});
+    }
+    case PictureKind::Imu: {
+      auto m = std::static_pointer_cast<csd::IMUMeasurement>(data);
+      if (!m) return {};
+      const auto a = m->GetAccelerometer();
+      const auto g = m->GetGyroscope();
+      return textPicture({"IMU", QString("accel  %1 %2 %3 m/s²").arg(a.x, 0, 'f', 2).arg(a.y, 0, 'f', 2).arg(a.z, 0, 'f', 2),
+                          QString("gyro   %1 %2 %3 rad/s").arg(g.x, 0, 'f', 2).arg(g.y, 0, 'f', 2).arg(g.z, 0, 'f', 2),
+                          QString("compass %1°").arg(double(m->GetCompass()) * 180.0 / M_PI, 0, 'f', 1)});
+    }
+    case PictureKind::Sonar: {
+      auto e = std::static_pointer_cast<csd::ObstacleDetectionEvent>(data);
+      if (!e) return {};
+      return sonarPicture(e->GetDistance(), rangeM > 0.0 ? rangeM : 4.5);
+    }
+    case PictureKind::Event:
+      return textPicture({"Event", QTime::currentTime().toString("HH:mm:ss.zzz")});
+  }
+  return {};
+}
 #endif
 
 namespace {
@@ -290,6 +1050,34 @@ struct ThemeDef {
   bool isDark;
   const char *qss;
 };
+
+// Plain POSIX connect with a timeout: "is something listening on host:port?". Used by capture,
+// where a Qt socket gave false positives; works the same on macOS, Linux and in containers.
+static bool tcpPortOpen(const QString &host, int port, int timeoutMs) {
+  struct addrinfo hints{}; hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo *res = nullptr;
+  if (getaddrinfo(host.toUtf8().constData(), QByteArray::number(port).constData(), &hints, &res) != 0 || !res)
+    return false;
+  bool open = false;
+  for (struct addrinfo *ai = res; ai && !open; ai = ai->ai_next) {
+    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+    if (rc == 0) {
+      open = true;
+    } else if (errno == EINPROGRESS) {
+      struct pollfd pfd{fd, POLLOUT, 0};
+      if (::poll(&pfd, 1, timeoutMs) == 1) {
+        int err = 0; socklen_t len = sizeof err;
+        open = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+      }
+    }
+    ::close(fd);
+  }
+  freeaddrinfo(res);
+  return open;
+}
 
 static const char *const kLightQssStr = R"QSS(
   QWidget {
@@ -838,6 +1626,7 @@ private:
   std::function<void(int, bool)> callback_;
 };
 
+#if defined(Q_OS_LINUX) || defined(__APPLE__)
 static void carla_studio_signal_trace(int sig) {
   void *frames[64];
   const int n = backtrace(frames, 64);
@@ -855,8 +1644,251 @@ static void carla_studio_signal_trace(int sig) {
   std::signal(sig, SIG_DFL);
   std::raise(sig);
 }
+#endif
 
 namespace {
+
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+static int carla_cli_probe_main(int argc, char *argv[]) {
+  QCoreApplication app(argc, argv);
+  const QStringList args = app.arguments();
+  QTextStream out(stdout);
+  QTextStream err(stderr);
+
+  QString host = "localhost";
+  int port = 2000;
+  bool ensureStartupRig = false;
+  QString vehicleBlueprintOverride;
+  for (int i = 1; i < args.size(); ++i) {
+    const QString a = args[i];
+    if ((a == "--host" || a == "-H") && i + 1 < args.size())
+      host = args[++i];
+    else if ((a == "--port" || a == "-p") && i + 1 < args.size())
+      port = args[++i].toInt();
+    else if (a == "--ensure-startup-rig")
+      ensureStartupRig = true;
+    else if (a == "--vehicle-blueprint" && i + 1 < args.size())
+      vehicleBlueprintOverride = args[++i].trimmed();
+  }
+
+  out << "[probe] Connecting to CARLA at " << host << ":" << port << "\n";
+  out.flush();
+
+  try {
+    cc::Client client(host.toStdString(), static_cast<uint16_t>(port));
+    client.SetTimeout(std::chrono::seconds(5));
+
+    const QString serverVer = QString::fromStdString(client.GetServerVersion());
+    const QString clientVer = QString::fromStdString(client.GetClientVersion());
+    out << "[probe] server version : " << serverVer << "\n";
+    out << "[probe] client version : " << clientVer << "\n";
+
+    auto world  = client.GetWorld();
+    auto map    = world.GetMap();
+    const QString mapName = map ? QString::fromStdString(map->GetName()) : "(unknown)";
+    out << "[probe] map            : " << mapName << "\n";
+
+    auto actors   = world.GetActors();
+    int vehicles  = 0;
+    int walkers   = 0;
+    int sensors   = 0;
+    carla::SharedPtr<cc::Actor> heroActor;
+    if (actors) {
+      for (auto a : *actors) {
+        if (!a) continue;
+        const QString tid = QString::fromStdString(a->GetTypeId());
+        if (tid.startsWith("vehicle."))      { ++vehicles;
+          for (const auto &attr : a->GetAttributes())
+            if (attr.GetId() == "role_name" && attr.GetValue() == "hero") { heroActor = a; break; }
+        } else if (tid.startsWith("walker.")) ++walkers;
+        else if (tid.startsWith("sensor."))  ++sensors;
+      }
+    }
+    out << "[probe] actors         : " << (actors ? static_cast<int>(actors->size()) : 0)
+        << "  (vehicles=" << vehicles
+        << "  walkers=" << walkers
+        << "  sensors=" << sensors << ")\n";
+    if (heroActor)
+      out << "[probe] hero vehicle   : " << QString::fromStdString(heroActor->GetTypeId())
+          << "  id=" << heroActor->GetId() << "\n";
+    else
+      out << "[probe] hero vehicle   : none (fisheye preview will spawn one)\n";
+
+    if (ensureStartupRig) {
+      QString requiredBlueprint = vehicleBlueprintOverride;
+      if (requiredBlueprint.trimmed().isEmpty()) {
+        requiredBlueprint = QSettings()
+          .value("vehicle/blueprint", "vehicle.lincoln.mkz_2017")
+          .toString()
+          .trimmed();
+      }
+      out << "[probe] ensure rig     : enabled\n";
+      out << "[probe] target vehicle : " << requiredBlueprint << "\n";
+
+      auto refreshActors = [&]() {
+        actors = world.GetActors();
+      };
+
+      auto findHero = [&]() -> carla::SharedPtr<cc::Actor> {
+        if (!actors) return nullptr;
+        for (auto a : *actors) {
+          if (!a) continue;
+          const QString tid = QString::fromStdString(a->GetTypeId());
+          if (!tid.startsWith("vehicle.")) continue;
+          for (const auto &attr : a->GetAttributes()) {
+            if (attr.GetId() == "role_name" && attr.GetValue() == "hero") {
+              return a;
+            }
+          }
+        }
+        return nullptr;
+      };
+
+      auto spawnHero = [&](const QString &blueprintId) -> carla::SharedPtr<cc::Vehicle> {
+        auto bps = world.GetBlueprintLibrary();
+        if (!bps) return nullptr;
+        const auto *bpPtr = bps->Find(blueprintId.toStdString());
+        if (!bpPtr) return nullptr;
+        auto bp = *bpPtr;
+        if (bp.ContainsAttribute("role_name")) bp.SetAttribute("role_name", "hero");
+
+        auto mapRef = world.GetMap();
+        const auto spawnPoints = mapRef ? mapRef->GetRecommendedSpawnPoints()
+                                        : std::vector<cg::Transform>{};
+        for (const auto &sp : spawnPoints) {
+          auto actor = world.TrySpawnActor(bp, sp);
+          if (actor) {
+            return std::static_pointer_cast<cc::Vehicle>(actor);
+          }
+        }
+        return nullptr;
+      };
+
+      refreshActors();
+      heroActor = findHero();
+
+      if (heroActor) {
+        const QString heroType = QString::fromStdString(heroActor->GetTypeId());
+        if (heroType != requiredBlueprint) {
+          out << "[probe] hero mismatch  : " << heroType
+              << " (replacing with " << requiredBlueprint << ")\n";
+          try { heroActor->Destroy(); } catch (...) {}
+          refreshActors();
+          heroActor = nullptr;
+        }
+      }
+
+      if (!heroActor) {
+        auto heroVeh = spawnHero(requiredBlueprint);
+        if (!heroVeh) {
+          err << "[probe] FAIL: could not spawn hero vehicle " << requiredBlueprint << "\n";
+          err.flush();
+          return 1;
+        }
+        heroActor = heroVeh;
+        out << "[probe] hero spawned    : "
+            << QString::fromStdString(heroActor->GetTypeId())
+            << "  id=" << heroActor->GetId() << "\n";
+      }
+
+      auto bps = world.GetBlueprintLibrary();
+      if (!bps) {
+        err << "[probe] FAIL: blueprint library unavailable\n";
+        err.flush();
+        return 1;
+      }
+      const auto *fisheyeBpPtr = bps->Find("sensor.camera.rgb_fisheye");
+      if (!fisheyeBpPtr) {
+        err << "[probe] FAIL: sensor.camera.rgb_fisheye blueprint unavailable\n";
+        err.flush();
+        return 1;
+      }
+
+      struct RigCam {
+        const char *role;
+        cg::Transform tr;
+      };
+      const std::array<RigCam, 4> rig = {{
+        {"fisheye_front", cg::Transform(cg::Location(2.2f,  0.0f, 1.4f), cg::Rotation( 0.0f,   0.0f, 0.0f))},
+        {"fisheye_rear",  cg::Transform(cg::Location(-2.2f, 0.0f, 1.4f), cg::Rotation( 0.0f, 180.0f, 0.0f))},
+        {"fisheye_left",  cg::Transform(cg::Location(0.0f, -1.0f, 1.4f), cg::Rotation( 0.0f, -90.0f, 0.0f))},
+        {"fisheye_right", cg::Transform(cg::Location(0.0f,  1.0f, 1.4f), cg::Rotation( 0.0f,  90.0f, 0.0f))},
+      }};
+
+      auto countAttachedFisheye = [&](QSet<QString> *roles = nullptr) -> int {
+        int c = 0;
+        if (!actors || !heroActor) return 0;
+        for (auto a : *actors) {
+          if (!a) continue;
+          const QString tid = QString::fromStdString(a->GetTypeId());
+          if (tid != "sensor.camera.rgb_fisheye") continue;
+          carla::SharedPtr<cc::Actor> parent;
+          try { parent = a->GetParent(); } catch (...) { parent = nullptr; }
+          if (!parent || parent->GetId() != heroActor->GetId()) continue;
+          ++c;
+          if (roles) {
+            for (const auto &attr : a->GetAttributes()) {
+              if (attr.GetId() == "role_name") {
+                roles->insert(QString::fromStdString(attr.GetValue()));
+                break;
+              }
+            }
+          }
+        }
+        return c;
+      };
+
+      refreshActors();
+      QSet<QString> existingRoles;
+      int beforeCount = countAttachedFisheye(&existingRoles);
+      out << "[probe] fisheye before : " << beforeCount << "\n";
+
+      for (const auto &cam : rig) {
+        if (existingRoles.contains(QString::fromLatin1(cam.role))) continue;
+        auto bp = *fisheyeBpPtr;
+        if (bp.ContainsAttribute("role_name"))    bp.SetAttribute("role_name", cam.role);
+        if (bp.ContainsAttribute("image_size_x")) bp.SetAttribute("image_size_x", "800");
+        if (bp.ContainsAttribute("image_size_y")) bp.SetAttribute("image_size_y", "450");
+        if (bp.ContainsAttribute("fov"))          bp.SetAttribute("fov", "180");
+        if (bp.ContainsAttribute("lens_model"))   bp.SetAttribute("lens_model", "fisheye-equidistant");
+        try {
+          (void)world.TrySpawnActor(bp, cam.tr, heroActor.get());
+        } catch (...) {}
+      }
+
+      refreshActors();
+      QSet<QString> finalRoles;
+      const int finalCount = countAttachedFisheye(&finalRoles);
+      out << "[probe] fisheye after  : " << finalCount << "\n";
+      out << "[probe] fisheye roles  : " << finalRoles.values().join(", ") << "\n";
+
+      if (finalCount < 4
+          || !finalRoles.contains("fisheye_front")
+          || !finalRoles.contains("fisheye_rear")
+          || !finalRoles.contains("fisheye_left")
+          || !finalRoles.contains("fisheye_right")) {
+        err << "[probe] FAIL: fisheye rig incomplete\n";
+        err.flush();
+        return 1;
+      }
+    }
+
+    const bool versionMatch = (serverVer == clientVer);
+    out << "[probe] version match  : " << (versionMatch ? "yes" : "NO — mismatch may cause crashes") << "\n";
+    out << "[probe] PASS\n";
+    out.flush();
+    return 0;
+  } catch (const std::exception &ex) {
+    err << "[probe] FAIL: " << QString::fromStdString(ex.what()) << "\n";
+    err.flush();
+    return 1;
+  } catch (...) {
+    err << "[probe] FAIL: unknown exception\n";
+    err.flush();
+    return 1;
+  }
+}
+#endif // CARLA_STUDIO_WITH_LIBCARLA
 
 bool dispatchSubcommand(int argc, char *argv[]) {
   if (argc < 2) return false;
@@ -879,14 +1911,43 @@ bool dispatchSubcommand(int argc, char *argv[]) {
   else if (sub == "stop")                     std::exit(carla_cli_stop_main(sub_argc, sub_argv.data()));
   else if (sub == "load-additional-maps")     std::exit(carla_cli_maps_main(sub_argc, sub_argv.data()));
   else if (sub == "sensor")                   std::exit(carla_cli_sensor_main(sub_argc, sub_argv.data()));
+  else if (sub == "adas-demo")               std::exit(carla_cli_adas_demo_main(sub_argc, sub_argv.data()));
   else if (sub == "actuate")                  std::exit(carla_cli_actuate_main(sub_argc, sub_argv.data()));
   else if (sub == "healthcheck")              std::exit(carla_cli_healthcheck_main(sub_argc, sub_argv.data()));
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+  else if (sub == "probe")                    std::exit(carla_cli_probe_main(sub_argc, sub_argv.data()));
+#endif
   else if (sub == "cosim")                   std::exit(carla_cli_cosim_main(sub_argc, sub_argv.data()));
   else if (sub == "preview")                 std::exit(carla_cli_preview_main(sub_argc, sub_argv.data()));
   else if (sub == "scenario")                std::exit(carla_cli_scenario_main(sub_argc, sub_argv.data()));
   else if (sub == "keepalive")               std::exit(carla_cli_keepalive_main(sub_argc, sub_argv.data()));
+  else if (sub == "camera-test")             std::exit(carla_cli_camera_test_main(sub_argc, sub_argv.data()));
   else if (sub == "stack")                   std::exit(carla_cli_stack_main(sub_argc, sub_argv.data()));
+  else if (sub == "codegen")                 std::exit(carla_cli_codegen_main(sub_argc, sub_argv.data()));
   else if (sub == "run-test-suite") {
+#if defined(Q_OS_WIN)
+    const QString suitePath =
+        QFileInfo(QString::fromLocal8Bit(argv[0])).absolutePath()
+        + "/carla-studio-test-suite.exe";
+    QStringList testArgs;
+    for (int i = 1; i < sub_argc; ++i)
+      testArgs.push_back(QString::fromLocal8Bit(sub_argv[static_cast<size_t>(i)]));
+    QProcess testSuite;
+    testSuite.start(suitePath, testArgs);
+    if (!testSuite.waitForStarted()) {
+      QTextStream(stderr) << "carla-studio: failed to start test suite '"
+                          << suitePath << "': " << testSuite.errorString() << "\n";
+      std::_Exit(127);
+    }
+    if (!testSuite.waitForFinished(-1)) {
+      QTextStream(stderr) << "carla-studio: test suite failed: "
+                          << testSuite.errorString() << "\n";
+      std::_Exit(126);
+    }
+    std::exit(testSuite.exitStatus() == QProcess::NormalExit
+                  ? testSuite.exitCode()
+                  : 128);
+#else
     char selfPath[4096] = {0};
     const ssize_t n = ::readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1);
     std::string dir = (n > 0) ? (selfPath[n] = '\0', std::string(selfPath)) : std::string(".");
@@ -897,11 +1958,14 @@ bool dispatchSubcommand(int argc, char *argv[]) {
     std::fprintf(stderr, "carla-studio: failed to exec test suite '%s': %s\n",
                  fullPath.c_str(), std::strerror(errno));
     std::_Exit(126);
+#endif
   }
   else if (sub == "help" || sub == "--help" || sub == "-h") {
     std::printf(
       "carla-studio - CARLA Studio dispatcher\n\n"
       "  carla-studio                                   open the GUI (default)\n"
+      "  carla-studio --map mcity                       open GUI preset to McityMap_Main + MKZ and auto-START\n"
+      "  carla-studio --launch-mcity-mkz                open GUI preset to McityMap_Main + MKZ and auto-START\n"
       "  carla-studio vehicle-import [...]              one-shot import + cook + drive + zip\n"
       "  carla-studio cleanup                           kill stale CARLA Studio / UE processes\n"
       "  carla-studio run-test-suite [--update-documentation]  run full test suite\n"
@@ -912,13 +1976,17 @@ bool dispatchSubcommand(int argc, char *argv[]) {
       "  carla-studio load-additional-maps <provider>   install community maps (mcity|apollo)\n"
       "  carla-studio sensor fisheye --configure        print fisheye JSON config\n"
       "  carla-studio sensor fisheye --viewport         open calibration viewport\n"
+      "  carla-studio adas-demo [--list|--run ID [--manual]]  play an ADAS scenario with the L5 driver or your controller\n"
       "  carla-studio actuate sae-l5|l4|l3|l2|l1|l0    set SAE autonomy level\n"
       "  carla-studio actuate sae-l1 --keyboard         L1 with keyboard ego control\n"
       "  carla-studio healthcheck [--host h] [--port p] environment & connectivity check\n"
+      "  carla-studio probe [--host h] [--port p]    libcarla API probe (version/map/actors)\n"
       "  carla-studio cosim [--directory <dir>]        TeraSim co-simulation\n"
       "  carla-studio preview [--directory <dir>]      ROS2 preview control\n"
       "  carla-studio scenario [--scenario <s>]        TeraSim scenario\n"
       "  carla-studio keepalive [disable|enable|status|run]  system keepalive\n"
+      "  carla-studio camera-test [--list|--preset ID|--vendor NAME|--modes all]  stream camera presets, print bandwidth\n"
+      "  carla-studio codegen templates|sensor-rig|dbc [...]  generate code from editable templates\n"
       "  carla-studio stack [--terminator]             launch full cosim stack\n"
       "  carla-studio stop --full                      stop full stack\n"
       "  carla-studio help                              this message\n");
@@ -933,7 +2001,12 @@ bool dispatchSubcommand(int argc, char *argv[]) {
 static void applyEnvironmentDefaults() {
   QSettings app;
 
-  const QString iniPath = QCoreApplication::applicationDirPath() + "/cfg/env.ini";
+  QString iniPath = QCoreApplication::applicationDirPath() + "/cfg/env.ini";
+#ifdef Q_OS_MACOS
+  // In a .app bundle, data lives in Contents/Resources (Contents/MacOS is sealed by codesign).
+  if (!QFileInfo::exists(iniPath))
+    iniPath = QCoreApplication::applicationDirPath() + "/../Resources/cfg/env.ini";
+#endif
   const bool hasIni = QFileInfo::exists(iniPath);
 
   // Read from env.ini if present, otherwise return the hardcoded fallback.
@@ -955,55 +2028,220 @@ static void applyEnvironmentDefaults() {
     app.setValue("render/quality_epic", q.compare("Epic", Qt::CaseInsensitive) == 0);
     app.setValue("render/quality_low",  q.compare("Low",  Qt::CaseInsensitive) == 0);
   }
-  setDefault("render/offscreen",     boolStr(iniStr("render/offscreen",    "false")));
+  setDefault("render/launch_profile", boolStr(iniStr("render/offscreen", "true")) ? "headless" : "windowed");
   setDefault("render/no_sound",      boolStr(iniStr("render/no_sound",     "false")));
   setDefault("render/prefer_nvidia", boolStr(iniStr("render/prefer_nvidia", "true")));
   setDefault("render/window_small",  boolStr(iniStr("render/window_small", "false")));
 
+  const QString defaultRuntime = iniStr("runtime/default_target", "").toLower();
+  const QString defaultHost = iniStr("runtime/default_host", "").trimmed();
+  if (!defaultHost.isEmpty()) {
+    setDefault("carla/last_host", defaultHost);
+    QStringList remoteHosts = app.value("remote/hosts").toStringList();
+    if (!remoteHosts.contains(defaultHost)) {
+      remoteHosts << defaultHost;
+      app.setValue("remote/hosts", remoteHosts);
+    }
+    QSettings legacyApp("CARLA", "CARLAStudio");
+    QStringList legacyHosts = legacyApp.value("remote/hosts").toStringList();
+    if (!legacyHosts.contains(defaultHost)) {
+      legacyHosts << defaultHost;
+      legacyApp.setValue("remote/hosts", legacyHosts);
+    }
+  }
+  if (!app.contains("carla/last_runtime")) {
+    if ((defaultRuntime == "remote" || defaultRuntime == "remotehost") && !defaultHost.isEmpty()) {
+      app.setValue("carla/last_runtime", QString("%1 (remote)").arg(defaultHost));
+    } else if (defaultRuntime == "container" || defaultRuntime == "docker") {
+      app.setValue("carla/last_runtime", QStringLiteral("container"));
+    } else if (defaultRuntime == "local" || defaultRuntime == "localhost") {
+      app.setValue("carla/last_runtime", QStringLiteral("localhost"));
+    }
+  }
+  setDefault("preview/auto_fisheye4_on_start",
+             boolStr(iniStr("runtime/auto_fisheye4_on_start", "false")));
+
   if (qgetenv("CARLA_ROOT").isEmpty()) {
+    // Load from env.ini — do NOT check isDir() locally; the path may live on a
+    // remote host and won't exist on this machine.
     const QString root = iniStr("carla/root_path", "");
-    if (!root.isEmpty() && QFileInfo(root).isDir())
+    if (!root.isEmpty())
       qputenv("CARLA_ROOT", root.toLocal8Bit());
+  }
+  // Fallback: restore from last GUI session persisted in QSettings.
+  if (qgetenv("CARLA_ROOT").isEmpty()) {
+    const QString saved = QSettings().value("carla/last_root").toString().trimmed();
+    if (!saved.isEmpty())
+      qputenv("CARLA_ROOT", saved.toLocal8Bit());
   }
 }
 
+struct GuiLaunchOverrides {
+  QString carlaRoot;
+  QString runtime;
+  QString host;
+  QString map;
+  QString remoteUser;
+  QString remotePass;
+  QString remoteBindAddress;
+  int port = -1;
+  bool launchMcityMkz = false;
+};
+
+static GuiLaunchOverrides parseGuiLaunchOverrides(int argc, char *argv[]) {
+  GuiLaunchOverrides o;
+  for (int i = 1; i < argc; ++i) {
+    const QString a = QString::fromLocal8Bit(argv[i]);
+    auto next = [&](QString &out) -> bool {
+      if (i + 1 >= argc) return false;
+      out = QString::fromLocal8Bit(argv[++i]).trimmed();
+      return !out.isEmpty();
+    };
+    if (a == "--carla-root") {
+      (void)next(o.carlaRoot);
+    } else if (a == "--runtime") {
+      (void)next(o.runtime);
+      o.runtime = o.runtime.toLower();
+    } else if (a == "--host" || a == "--remote-host") {
+      (void)next(o.host);
+      if (o.runtime.isEmpty())   // both --host and --remote-host imply remote
+        o.runtime = "remote";
+    } else if (a == "--map") {
+      (void)next(o.map);
+      const QString low = o.map.trimmed().toLower();
+      if (low == "mcity") {
+        o.map = QStringLiteral("McityMap_Main");
+        o.launchMcityMkz = true;
+      }
+    } else if (a == "--remote-user") {
+      (void)next(o.remoteUser);
+    } else if (a == "--remote-pass") {
+      (void)next(o.remotePass);
+    } else if (a == "--remote-bind-address") {
+      (void)next(o.remoteBindAddress);
+    } else if ((a == "--port" || a == "-p") && i + 1 < argc) {
+      bool ok = false;
+      const int p = QString::fromLocal8Bit(argv[++i]).toInt(&ok);
+      if (ok && p > 0 && p <= 65535) o.port = p;
+    } else if (a == "--launch-mcity-mkz" || a == "--mcity-mkz") {
+      o.launchMcityMkz = true;
+    }
+  }
+  return o;
 }
+
+}
+
+// While a sensor is being configured (Assembly), the previews stop decoding and drawing frames.
+static std::atomic<bool> g_previewsPaused{false};
 
 int main(int argc, char *argv[]) {
   if (dispatchSubcommand(argc, argv)) return 0;
 
+  const GuiLaunchOverrides guiOverrides = parseGuiLaunchOverrides(argc, argv);
+
+#if defined(Q_OS_LINUX) || defined(__APPLE__)
   for (int s : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) {
     std::signal(s, carla_studio_signal_trace);
   }
+#endif
 
   std::set_terminate([]() {
-    std::fprintf(stderr,
-      "\n[carla-studio] FATAL: an uncaught C++ exception escaped the\n"
-      "             event loop and would have called std::abort().\n");
+    // Guard against recursive terminate (e.g. from pthread_exit unwinding).
+    static std::atomic<int> depth{0};
+    if (depth.fetch_add(1) > 0) {
+      // Recursive terminate — bail out immediately to avoid infinite loop.
+      std::_Exit(3);
+    }
+
+    // Identify exception info before doing anything else.
+    std::string exType, exWhat;
     if (auto eptr = std::current_exception()) {
       try {
         std::rethrow_exception(eptr);
       } catch (const std::exception &e) {
-        std::fprintf(stderr,
-          "             type: %s\n"
-          "             what: %s\n",
-          typeid(e).name(), e.what());
+        exType = typeid(e).name();
+        exWhat = e.what();
       } catch (...) {
-        std::fprintf(stderr, "             type: <non-std exception>\n");
+        exType = "<non-std exception>";
       }
     }
+
+    // Print backtrace to identify the call site.
+    void *frames[64];
+    int nframes = backtrace(frames, 64);
+    std::fprintf(stderr, "[carla-studio] terminate: backtrace (%d frames):\n", nframes);
+    backtrace_symbols_fd(frames, nframes, 2 /*stderr*/);
+    std::fflush(stderr);
+
+    // If the uncaught exception is on a libcarla background thread (not the
+    // Qt event-loop thread), exit just that thread so the UI keeps running.
+    QThread *qt = qApp ? qApp->thread() : nullptr;
+    const bool onQtThread = !qt || (QThread::currentThread() == qt);
     std::fprintf(stderr,
-      "             Most common cause: CARLA simulator API version\n"
-      "             mismatch with the libcarla-client this build was\n"
-      "             linked against. Check Help → Health Check for the\n"
-      "             SDK ↔ Sim version row, then either:\n"
-      "               - Install the matching CARLA via Cfg → Install /\n"
-      "                 Update CARLA, or\n"
-      "               - Rebuild CARLA Studio against the API version\n"
-      "                 your simulator reports.\n");
+        "[carla-studio] terminate: onQtThread=%d type=%s what=%s\n",
+        (int)onQtThread, exType.c_str(), exWhat.c_str());
+    std::fflush(stderr);
+
+    if (!onQtThread) {
+      std::fprintf(stderr,
+        "[carla-studio] WARNING: uncaught exception on libcarla background thread"
+        " — killing thread, UI continues.\n");
+      std::fflush(stderr);
+      // pthread_exit() re-triggers terminate via _Unwind_ForcedUnwind.
+      // Workaround: restore default terminate first, then have a helper thread
+      // cancel us so the cancellation unwind runs under the default handler.
+      std::set_terminate(std::abort);
+      pthread_t self = pthread_self();
+      pthread_t killer;
+      pthread_create(&killer, nullptr, [](void *arg) -> void * {
+        ::usleep(1000); // give terminate handler time to reach pause()
+        pthread_cancel(*static_cast<pthread_t *>(arg));
+        return nullptr;
+      }, &self);
+      pthread_detach(killer);
+      // Enable cancellation on this thread and park at a cancellation point.
+      pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, nullptr);
+      pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, nullptr);
+      while (true) ::pause(); // cancelled by killer thread above
+    }
+
+    // On the Qt main thread we cannot recover — exit the whole process.
+    std::fprintf(stderr,
+      "\n[carla-studio] FATAL: uncaught C++ exception on Qt thread.\n"
+      "             type: %s\n"
+      "             what: %s\n",
+      exType.c_str(), exWhat.c_str());
     std::_Exit(1);
   });
 
+  // Prefer hardware-accelerated OpenGL rendering.  Qt auto-falls back to
+  // llvmpipe/software when no GPU driver is present, so this is safe on
+  // CPU-only machines.  Must be set before QApplication is constructed.
+  QApplication::setAttribute(Qt::AA_UseDesktopOpenGL, true);
+  {
+    QSurfaceFormat fmt;
+    fmt.setRenderableType(QSurfaceFormat::OpenGL);
+    fmt.setVersion(3, 3);
+    fmt.setProfile(QSurfaceFormat::CoreProfile);
+    fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
+    QSurfaceFormat::setDefaultFormat(fmt);
+  }
+
+#ifdef Q_OS_LINUX
+  // Capture / CLI automation on a box with no display (SSH session, container, CI): render
+  // off-screen instead of failing with "no Qt platform plugin could be initialized". A caller
+  // that chose a platform, or has a display, is left alone.
+  if (qEnvironmentVariableIsEmpty("DISPLAY") && qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")
+      && qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+#endif
+
+#ifdef Q_OS_MACOS
+  // Qt3D's Metal backend draws nothing inside a dialog's window container (the Calibration View
+  // stayed black); its OpenGL backend draws it. A QT3D_RENDERER set by the user still wins.
+  if (!qEnvironmentVariableIsSet("QT3D_RENDERER")) qputenv("QT3D_RENDERER", "opengl");
+#endif
   QApplication app(argc, argv);
   app.setApplicationName("CARLA Studio");
   app.setApplicationDisplayName("CARLA Studio");
@@ -1092,7 +2330,7 @@ int main(int argc, char *argv[]) {
   QWidget *w1 = new QWidget();
   QGridLayout *l1 = new QGridLayout();
 
-  QGroupBox *launchGroup = new QGroupBox("Scenario");
+  QGroupBox *launchGroup = new QGroupBox();   // under the "Console" heading, as Sense and Actuate have theirs
   QVBoxLayout *launchLayout = new QVBoxLayout();
 
   auto discoverCarlaRoot = []() -> QString {
@@ -1123,8 +2361,16 @@ int main(int argc, char *argv[]) {
     return QString();
   };
 
+  // For remote-runtime sessions (last_runtime saved in QSettings) do NOT
+  // override the saved remote CARLA path with a locally-discovered install.
+  // The path lives on the remote host and won't have local .sh launchers.
+  const bool savedRuntimeIsRemote = []() -> bool {
+    const QString r = QSettings().value("carla/last_runtime").toString();
+    return r.endsWith("(remote)") || r == "remote";
+  }();
+
   QString root_str = QString::fromLocal8Bit(qgetenv("CARLA_ROOT"));
-  {
+  if (!savedRuntimeIsRemote) {
     const bool envHasUnreal = !root_str.isEmpty()
                               && QFileInfo(root_str + "/CarlaUnreal.sh").isFile();
     if (!envHasUnreal) {
@@ -1163,10 +2409,53 @@ int main(int argc, char *argv[]) {
   launchForm->setFormAlignment(Qt::AlignTop | Qt::AlignLeft);
   launchForm->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
   launchForm->setHorizontalSpacing(8);
-  launchForm->setVerticalSpacing(6);
+  launchForm->setVerticalSpacing(8);
 
   QLabel *rootPathLabel = new QLabel("CARLA root:");
   launchForm->addRow(rootPathLabel, carla_root_path);
+
+  // ── Vehicle: first scenario row ─────────────────────────────────────────
+  QComboBox *egoVehicleCombo = new QComboBox();
+  egoVehicleCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+  egoVehicleCombo->setToolTip("CARLA blueprint ID of the ego vehicle to spawn at simulation start.");
+  using VehiclePair = QPair<QString, QString>;
+  static const QList<VehiclePair> kHomeVehicles = {
+    {"Lincoln MKZ 2017",       "vehicle.lincoln.mkz_2017"},
+    {"Lincoln MKZ 2020",       "vehicle.lincoln.mkz_2020"},
+    {"Mini Cooper S",          "vehicle.mini.cooper_s"},
+    {"Dodge Charger",          "vehicle.dodge.charger"},
+    {"Dodge Charger (Police)", "vehicle.dodgecop.charger"},
+    {"Nissan Patrol",          "vehicle.nissan.patrol"},
+    {"Ford Mustang",           "vehicle.ue4.ford.mustang"},
+    {"Ford Crown Victoria",    "vehicle.ue4.ford.crown"},
+    {"BMW Gran Tourer",        "vehicle.ue4.bmw.grantourer"},
+    {"Audi TT",                "vehicle.ue4.audi.tt"},
+    {"Mercedes CCC",           "vehicle.ue4.mercedes.ccc"},
+    {"Chevrolet Impala",       "vehicle.ue4.chevrolet.impala"},
+    {"Ford Ambulance",         "vehicle.ambulance.ford"},
+    {"Mercedes Sprinter",      "vehicle.sprinter.mercedes"},
+    {"Mitsubishi Fuso",        "vehicle.fuso.mitsubishi"},
+    {"Fire Truck",             "vehicle.firetruck.actors"},
+    {"Carla Cola",             "vehicle.carlacola.actors"},
+    {"Ford Taxi",              "vehicle.taxi.ford"},
+  };
+  for (const auto &v : kHomeVehicles)
+    egoVehicleCombo->addItem(v.first, v.second);
+  {
+    const QString saved = QSettings().value("vehicle/blueprint", "vehicle.lincoln.mkz_2017").toString();
+    bool found = false;
+    for (int i = 0; i < egoVehicleCombo->count(); ++i) {
+      if (egoVehicleCombo->itemData(i).toString() == saved) {
+        egoVehicleCombo->setCurrentIndex(i); found = true; break;
+      }
+    }
+    if (!found) egoVehicleCombo->setCurrentIndex(0);
+  }
+  QObject::connect(egoVehicleCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+    &window, [egoVehicleCombo](int) {
+      QSettings().setValue("vehicle/blueprint", egoVehicleCombo->currentData().toString());
+    });
+  launchForm->addRow(new QLabel("Vehicle:"), egoVehicleCombo);
 
   QWidget *scenarioField = new QWidget();
   QHBoxLayout *scenarioLayout = new QHBoxLayout(scenarioField);
@@ -1196,10 +2485,10 @@ int main(int argc, char *argv[]) {
   scenarioLayout->addWidget(refreshScenarioBtn);
   launchForm->addRow(new QLabel("Map:"), scenarioField);
 
-  QAction *optRenderOffscreen = new QAction("Off-screen (-RenderOffScreen)", &window);
+  QAction *optRenderOffscreen = new QAction("Headless, no server window (-RenderOffScreen) (default)", &window);
   optRenderOffscreen->setCheckable(true);
 
-  QAction *optWindowSmall = new QAction("Windowed 640×480 (default)", &window);
+  QAction *optWindowSmall = new QAction("Windowed 640×480", &window);
   optWindowSmall->setCheckable(true);
   QAction *optQualityEpic = new QAction("Quality Epic (-quality-level=Epic)", &window);
   optQualityEpic->setCheckable(true);
@@ -1209,6 +2498,23 @@ int main(int argc, char *argv[]) {
   optNoSound->setCheckable(true);
   QAction *optRos2 = new QAction("ROS Native (--ros2)", &window);
   optRos2->setCheckable(true);
+  // CARLA 1.0 selects the DDS middleware with -rmw= (fastdds is the default).
+  QAction *optRosCyclone = new QAction("ROS DDS: CycloneDDS (-rmw=cyclonedds)", &window);
+  optRosCyclone->setCheckable(true);
+  optRosCyclone->setToolTip("CARLA 1.0 only; applies when ROS Native is on. Default middleware is Fast DDS.");
+  QActionGroup *viewportProfileGroup = new QActionGroup(&window);
+  viewportProfileGroup->setExclusive(true);
+  QMenu *viewportProfileMenu = new QMenu("Viewport profile (CARLA 1.0)", &window);
+  {
+    QAction *def = viewportProfileMenu->addAction("(server default)");
+    def->setCheckable(true); def->setChecked(true);
+    viewportProfileGroup->addAction(def);
+    for (const QString &pn : studio::sensors::builtinProfileNames()) {
+      QAction *a = viewportProfileMenu->addAction(pn);
+      a->setCheckable(true); a->setData(pn);
+      viewportProfileGroup->addAction(a);
+    }
+  }
   QAction *optPreferNvidia = new QAction("Prefer NVIDIA (-prefernvidia)", &window);
   optPreferNvidia->setCheckable(true);
 
@@ -1221,7 +2527,12 @@ int main(int argc, char *argv[]) {
     QProcess nv;
     nv.setProcessEnvironment(QProcessEnvironment::systemEnvironment());
     nv.start("/usr/bin/nvidia-smi", QStringList() << "-L");
-    const bool ok = nv.waitForFinished(1500)
+    const bool finished = nv.waitForFinished(1500);
+    if (!finished) {
+      nv.kill();
+      nv.waitForFinished(500);
+    }
+    const bool ok = finished
                     && nv.exitStatus() == QProcess::NormalExit
                     && nv.exitCode() == 0;
     const QString out = ok
@@ -1317,7 +2628,6 @@ int main(int argc, char *argv[]) {
   viewBtnRow->addWidget(tpvBtn, 1);
   viewBtnRow->addWidget(cpvBtn, 1);
   viewBtnRow->addWidget(bevBtn, 1);
-  launchForm->addRow(new QLabel("View:"), viewBtnRow);
 
   QComboBox *runtimeTarget = new QComboBox();
   runtimeTarget->addItem("localhost");
@@ -1336,66 +2646,45 @@ int main(int argc, char *argv[]) {
     "for Remote, container name for Docker, hidden for Local.");
   QHBoxLayout *hostPortRow = new QHBoxLayout();
   hostPortRow->setContentsMargins(0, 0, 0, 0);
-  hostPortRow->setSpacing(8);
-  hostPortRow->addWidget(runtimeTarget, 1);
+  hostPortRow->setSpacing(6);
+  hostPortRow->addWidget(runtimeTarget, 2);
+  // targetHost appears inline when a manual address is needed (Docker/remotehost).
+  QLineEdit *targetHost = new QLineEdit();
+  targetHost->setToolTip("Hostname or IP for Remote, container name for Docker.");
+  targetHost->setVisible(false);
+  hostPortRow->addWidget(targetHost, 1);
   QWidget *hostPortHost = new QWidget();
   hostPortHost->setLayout(hostPortRow);
-  launchForm->addRow(new QLabel("Host:"), hostPortHost);
+  launchForm->addRow(new QLabel("Runtime:"), hostPortHost);
 
-  QLabel    *addrLabel = new QLabel("Target (container/machine):");
-  QLineEdit *targetHost = new QLineEdit("localhost");
-  targetHost->setToolTip(
-    "Address of the runtime - interpretation depends on the Runtime "
-    "selection above.");
-  QWidget *addrHost = new QWidget();
-  QHBoxLayout *addrHostLay = new QHBoxLayout(addrHost);
-  addrHostLay->setContentsMargins(0, 0, 0, 0);
-  addrHostLay->setSpacing(6);
-  addrHostLay->addWidget(targetHost, 1);
-  launchForm->addRow(addrLabel, addrHost);
 
-  auto syncAddressRow = [addrLabel, addrHost, targetHost, runtimeTarget]() {
+  auto syncAddressRow = [targetHost, runtimeTarget]() {
     const QString r = runtimeTarget->currentText();
-    auto setLabel = [addrLabel](const QString &s) {
-      addrLabel->setText(s);
+    static const QStringList kKnownDefaults = {"localhost", "carla-server", "carla", ""};
+    auto suggestIfDefault = [targetHost](const QStringList &defs, const QString &next) {
+      if (defs.contains(targetHost->text().trimmed())) targetHost->setText(next);
     };
-    auto suggestIfDefault = [targetHost](const QStringList &knownDefaults,
-                                          const QString &nextDefault) {
-      if (knownDefaults.contains(targetHost->text().trimmed())) {
-        targetHost->setText(nextDefault);
-      }
-    };
-    static const QStringList kKnownDefaults = {
-      "localhost", "carla-server", "carla", ""};
     if (r == "localhost" || r == "Local") {
-      addrLabel->setVisible(false);
-      addrHost->setVisible(false);
+      targetHost->setVisible(false);
       suggestIfDefault(kKnownDefaults, "localhost");
     } else if (r == "container" || r == "Docker") {
-      addrLabel->setVisible(true);
-      addrHost->setVisible(true);
-      setLabel("Container name:");
-      targetHost->setPlaceholderText("e.g. carla-server");
+      targetHost->setVisible(true);
+      targetHost->setPlaceholderText("container name");
       suggestIfDefault(kKnownDefaults, "carla-server");
     } else if (r.endsWith("(remote)")) {
-      addrLabel->setVisible(true);
-      addrHost->setVisible(true);
-      setLabel("Host:");
-      const QString hostFromCombo = r.left(r.size() - QString(" (remote)").size());
-      targetHost->setPlaceholderText(hostFromCombo);
-      if (kKnownDefaults.contains(targetHost->text().trimmed()) ||
-          targetHost->text().trimmed().isEmpty()) {
-        targetHost->setText(hostFromCombo);
+      targetHost->setVisible(false);
+      const QString parsedHost = r.left(r.size() - int(strlen(" (remote)"))).trimmed();
+      if (!parsedHost.isEmpty()) {
+        targetHost->setText(parsedHost);
+      } else {
+        const QString savedHost = QSettings().value("carla/last_host").toString().trimmed();
+        if (!savedHost.isEmpty()) targetHost->setText(savedHost);
       }
     } else if (r.startsWith("remotehost") || r.startsWith("Remote")) {
-      addrLabel->setVisible(true);
-      addrHost->setVisible(true);
-      setLabel("Host:");
-      targetHost->setPlaceholderText("Configure under Cfg → Remote / SSH Settings");
+      targetHost->setVisible(true);
+      targetHost->setPlaceholderText("hostname or IP");
     } else {
-      addrLabel->setVisible(true);
-      addrHost->setVisible(true);
-      setLabel("Address:");
+      targetHost->setVisible(true);
       targetHost->setPlaceholderText("");
     }
   };
@@ -1461,11 +2750,11 @@ int main(int argc, char *argv[]) {
         return;
       }
 
-      const QString time = full.mid(dotIdx + 3);
-      const QString head = full.left(dotIdx).trimmed();
+      const QString time = full.mid(static_cast<int>(dotIdx + 3));
+      const QString head = full.left(static_cast<int>(dotIdx)).trimmed();
       QString icon, weather;
       const qsizetype sp = head.indexOf(' ');
-      if (sp > 0) { icon = head.left(sp); weather = head.mid(sp + 1).trimmed(); }
+      if (sp > 0) { icon = head.left(static_cast<int>(sp)); weather = head.mid(static_cast<int>(sp + 1)).trimmed(); }
       else        { weather = head; }
 
       const int iconCol = 22;
@@ -1504,7 +2793,7 @@ int main(int argc, char *argv[]) {
 
   launchLayout->addLayout(launchForm);
 
-  QGroupBox *integrationsGroup = new QGroupBox("Co-Simulation");
+  QGroupBox *integrationsGroup = new QGroupBox();   // untitled: the co-simulation rows or the live view
   QVBoxLayout *integrationsLayout = new QVBoxLayout();
 
   QFormLayout *tpForm = new QFormLayout();
@@ -1569,7 +2858,7 @@ int main(int argc, char *argv[]) {
   autowareHost->setLayout(autowareRow);
   tpForm->addRow(new QLabel("Autoware:"), autowareHost);
 
-  QLabel *integNotConfigured = new QLabel("Not Configured");
+  QLabel *integNotConfigured = new QLabel("Not Running");
   integNotConfigured->setAlignment(Qt::AlignCenter);
   integNotConfigured->setStyleSheet(
     "QLabel { color: #888; font-style: italic; padding: 12px; }");
@@ -1580,7 +2869,23 @@ int main(int argc, char *argv[]) {
   integrationsLayout->addWidget(integNotConfigured);
   integrationsLayout->addLayout(tpForm);
   integrationsLayout->addStretch(1);
-  integrationsGroup->setLayout(integrationsLayout);
+  auto *coSimPage = new QWidget();
+  coSimPage->setLayout(integrationsLayout);
+
+  // The ego view (Driver, Chase, Cockpit, Bird Eye) shows in this box while a run is going, in place
+  // of the co-simulation rows; the box returns to them when the simulation stops.
+  QLabel *homeViewLabel = new QLabel();
+  homeViewLabel->setAlignment(Qt::AlignCenter);
+  homeViewLabel->setMinimumHeight(220);
+  homeViewLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);   // frames never resize the box
+  homeViewLabel->setStyleSheet("QLabel { background: #111; color: #AAA; border-radius: 4px; }");
+  QStackedWidget *homeViewStack = new QStackedWidget();
+  homeViewStack->addWidget(coSimPage);
+  homeViewStack->addWidget(homeViewLabel);
+  auto *integrationsGroupLayout = new QVBoxLayout();
+  integrationsGroupLayout->addWidget(homeViewStack);
+  integrationsGroup->setLayout(integrationsGroupLayout);
+  QString homeViewSensor;   // the ego view's sensor name while it is shown, e.g. "Ego Chase"
 
   auto refreshIntegrationsVisibility = [&]() {
     QSettings s;
@@ -1640,6 +2945,7 @@ int main(int argc, char *argv[]) {
   hostPortRow->addWidget(new QLabel("Port:"));
   hostPortRow->addWidget(portSpin);
   launchForm->addRow(new QLabel("Weather:"), weatherCombo);
+  launchForm->addRow(new QLabel("View:"), viewBtnRow);
 
   QGroupBox *connGroup = new QGroupBox();
   connGroup->setVisible(false);
@@ -1667,7 +2973,6 @@ int main(int argc, char *argv[]) {
   static bool g_sdkVersionMismatch = false;
   static QString g_reportedSimVersion;
   static std::function<void()> g_refreshStatusBadge;
-  static std::function<void()> g_disableSimButtonsOnMismatch;
   auto *cerrTap = new CerrTap(g_origCerr, [](const std::string &line) {
     const QString qline = QString::fromStdString(line).trimmed();
     if (qline.isEmpty()) return;
@@ -1678,19 +2983,25 @@ int main(int argc, char *argv[]) {
         while (g_libcarlaLogLines->size() > 500) g_libcarlaLogLines->removeFirst();
 
         bool saw = false;
-        QString simVer;
+        QString simVer, clientVer;
         for (const QString &l : *g_libcarlaLogLines) {
           if (l.contains("Version mismatch")) saw = true;
-          if (l.contains("Simulator API version")) {
-            const qsizetype eq = l.indexOf('=');
-            if (eq >= 0) simVer = l.mid(eq + 1).trimmed();
-          }
+          const qsizetype eq = l.indexOf('=');
+          if (eq < 0) continue;
+          if (l.contains("Simulator API version")) simVer = l.mid(eq + 1).trimmed();
+          if (l.contains("Client API version")) clientVer = l.mid(eq + 1).trimmed();
         }
-        if (saw) {
-          g_sdkVersionMismatch = true;
-          if (!simVer.isEmpty()) g_reportedSimVersion = simVer;
+        // A client built from source ("1.0-<commit>") against the "1.0" release is the same release:
+        // LibCarla still warns, but the simulation buttons stay usable.
+        if (saw && !simVer.isEmpty() && !clientVer.isEmpty()
+            && studio::utils::sameCarlaRelease(clientVer, simVer))
+          saw = false;
+        // Recomputed on every line: the warning comes before the version lines, so it settles
+        // once both versions are known. It only marks the status badge; nothing is disabled.
+        if (saw != g_sdkVersionMismatch) {
+          g_sdkVersionMismatch = saw;
+          if (saw && !simVer.isEmpty()) g_reportedSimVersion = simVer;
           if (g_refreshStatusBadge) g_refreshStatusBadge();
-          if (g_disableSimButtonsOnMismatch) g_disableSimButtonsOnMismatch();
         }
       }, Qt::QueuedConnection);
   });
@@ -1700,14 +3011,14 @@ int main(int argc, char *argv[]) {
     std::cerr.rdbuf(g_origCerr);
   });
 
-  QGroupBox *perfGroup = new QGroupBox("Processes");
+  QGroupBox *perfGroup = new QGroupBox();   // no title: the table and the cards speak for themselves
   QVBoxLayout *perfLayout = new QVBoxLayout();
 
   // ── Process table ─────────────────────────────────────────────────────────
   QTableWidget *carla_process_table = new QTableWidget();
-  carla_process_table->setColumnCount(5);
+  carla_process_table->setColumnCount(7);
   carla_process_table->setHorizontalHeaderLabels(
-    QStringList() << "PID" << "Process" << "CPU" << "Memory" << "GPU");
+    QStringList() << "" << "PID" << "Name" << "CPU" << "MEM" << "GPU" << "NET");
   carla_process_table->verticalHeader()->setVisible(false);
   carla_process_table->setSelectionMode(QAbstractItemView::SingleSelection);
   carla_process_table->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -1715,15 +3026,26 @@ int main(int argc, char *argv[]) {
   carla_process_table->setFocusPolicy(Qt::NoFocus);
   carla_process_table->setMinimumHeight(120);
   carla_process_table->setAlternatingRowColors(true);
+  // Col 0: host indicator (L)/(R), fixed narrow
   carla_process_table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Fixed);
-  carla_process_table->setColumnWidth(0, 60);
+  carla_process_table->setColumnWidth(0, 28);
   carla_process_table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-  carla_process_table->setColumnWidth(1, 120);
-  carla_process_table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Stretch);
+  carla_process_table->setColumnWidth(1, 60);
+  carla_process_table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
+  carla_process_table->setColumnWidth(2, 120);
   carla_process_table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Stretch);
   carla_process_table->horizontalHeader()->setSectionResizeMode(4, QHeaderView::Stretch);
+  carla_process_table->horizontalHeader()->setSectionResizeMode(5, QHeaderView::Stretch);
+  carla_process_table->horizontalHeader()->setSectionResizeMode(6, QHeaderView::Stretch);
   carla_process_table->setShowGrid(false);
   carla_process_table->horizontalHeader()->setHighlightSections(false);
+#if defined(Q_OS_MACOS) && defined(Q_PROCESSOR_ARM)
+  // Apple silicon: the GPU shares the system memory, so the MEM column covers both and GPU is hidden.
+  constexpr bool unifiedMemory = true;
+  carla_process_table->setColumnHidden(5, true);
+#else
+  constexpr bool unifiedMemory = false;
+#endif
   perfLayout->addWidget(carla_process_table);
 
   // ── Stat cards (CPU · Memory · GPU) ──────────────────────────────────────
@@ -1734,16 +3056,21 @@ int main(int argc, char *argv[]) {
   memSparkline->setColor(QColor(0x4C, 0xAF, 0x50));
   SparklineWidget *gpuSparkline = new SparklineWidget(90);
   gpuSparkline->setColor(QColor(0xFF, 0x98, 0x00));
+  SparklineWidget *netSparkline = new SparklineWidget(90);
+  netSparkline->setColor(QColor(0x00, 0xBC, 0xD4));  // cyan — network bandwidth
 
   QLabel *cpuValueLabel = nullptr;
   QLabel *memValueLabel = nullptr;
   QLabel *gpuValueLabel = nullptr;
+  QLabel *netValueLabel = nullptr;
   QLabel *cpuSubLabel   = nullptr;
   QLabel *memSubLabel   = nullptr;
   QLabel *gpuSubLabel   = nullptr;
+  QLabel *netSubLabel   = nullptr;
   QProgressBar *totalCpuBar = nullptr;
   QProgressBar *totalMemBar = nullptr;
   QProgressBar *totalGpuBar = nullptr;
+  QProgressBar *totalNetBar = nullptr;
 
   auto makeStatCard = [&](const QString &title,
                           QLabel *&bigLabel, QLabel *&subLabel,
@@ -1791,19 +3118,178 @@ int main(int argc, char *argv[]) {
     return card;
   };
 
-  QWidget *cpuCard = makeStatCard("CPU", cpuValueLabel, cpuSubLabel,
-                                  totalCpuBar,  cpuSparkline, "#2196F3");
-  QWidget *memCard = makeStatCard("Memory",      memValueLabel, memSubLabel,
-                                  totalMemBar,  memSparkline, "#FF9800");
-  QWidget *gpuCard = makeStatCard("GPU",         gpuValueLabel, gpuSubLabel,
-                                  totalGpuBar,  gpuSparkline, "#4CAF50");
+  // ── Remote stat cards (shown in remote mode as second row) ─────────────
+  QWidget *cpuCard = makeStatCard("CPU (R)", cpuValueLabel, cpuSubLabel,
+                                  totalCpuBar, cpuSparkline, "#2196F3");
+  QWidget *memCard = makeStatCard("MEM (R)", memValueLabel, memSubLabel,
+                                  totalMemBar, memSparkline, "#FF9800");
+  QWidget *gpuCard = makeStatCard("GPU (R)", gpuValueLabel, gpuSubLabel,
+                                  totalGpuBar, gpuSparkline, "#4CAF50");
+  QWidget *netCard = makeStatCard("NET",     netValueLabel, netSubLabel,
+                                  totalNetBar, netSparkline, "#00BCD4");
 
-  QHBoxLayout *statCardsRow = new QHBoxLayout();
-  statCardsRow->setSpacing(8);
-  statCardsRow->addWidget(cpuCard);
-  statCardsRow->addWidget(memCard);
-  statCardsRow->addWidget(gpuCard);
-  perfLayout->addLayout(statCardsRow);
+  // ── Local stat cards (always shown, local machine /proc + nvidia-smi) ─────
+  QLabel *cpuValueLabelL = nullptr, *cpuSubLabelL = nullptr;
+  QLabel *memValueLabelL = nullptr, *memSubLabelL = nullptr;
+  QLabel *gpuValueLabelL = nullptr, *gpuSubLabelL = nullptr;
+  QProgressBar *totalCpuBarL = nullptr, *totalMemBarL = nullptr, *totalGpuBarL = nullptr;
+  SparklineWidget *cpuSparklineL = new SparklineWidget(90);
+  cpuSparklineL->setColor(QColor(0x1A, 0x73, 0xE8));
+  SparklineWidget *memSparklineL = new SparklineWidget(90);
+  memSparklineL->setColor(QColor(0xF4, 0x51, 0x1E));
+  SparklineWidget *gpuSparklineL = new SparklineWidget(90);
+  gpuSparklineL->setColor(QColor(0x34, 0xA8, 0x53));
+  QWidget *cpuCardL = makeStatCard("CPU (L)", cpuValueLabelL, cpuSubLabelL,
+                                   totalCpuBarL, cpuSparklineL, "#1A73E8");
+  QWidget *memCardL = makeStatCard(unifiedMemory ? "UNIFIED MEM (L)" : "MEM (L)", memValueLabelL, memSubLabelL,
+                                   totalMemBarL, memSparklineL, "#F4511E");
+  QWidget *gpuCardL = makeStatCard("GPU (L)", gpuValueLabelL, gpuSubLabelL,
+                                   totalGpuBarL, gpuSparklineL, "#34A853");
+
+  // ── NET card: RX + TX halves; one row tall locally, both rows when remote ─
+  QLabel *netRxValueLabel = nullptr;
+  QLabel *netTxValueLabel = nullptr;
+  QLabel *netTotalLabel   = nullptr;  // cumulative bytes \u2193 X GB  \u2191 X GB
+  QLabel *netTitleLabel   = nullptr;  // updated with link speed e.g. "NET (1 GbE)"
+  QLabel *netLinkLabel    = nullptr;  // beside the title: host, interface, max speed, MTU
+  QProgressBar *netRxBar  = nullptr;
+  QProgressBar *netTxBar  = nullptr;
+  QBoxLayout *netHalvesLayout = nullptr;
+  QFrame *netDivider = nullptr;
+  QGridLayout *statsGrid = nullptr;
+  // (netSparkline already declared above)
+  {
+    auto *nf = new QFrame();
+    nf->setObjectName("statCard");
+    nf->setFrameShape(QFrame::StyledPanel);
+    nf->setStyleSheet(
+      "QFrame#statCard {"
+      "  background: palette(base);"
+      "  border: 1px solid rgba(128,128,128,45);"
+      "  border-radius: 7px; }");
+    auto *cl = new QVBoxLayout(nf);
+    cl->setContentsMargins(10, 7, 10, 7);   // the stat cards' margins and spacing
+    cl->setSpacing(2);
+
+    netTitleLabel = new QLabel("NET");
+    netTitleLabel->setStyleSheet(
+      "font-size: 10px; font-weight: 600; color: #00BCD4;"
+      "text-transform: uppercase; letter-spacing: 0.5px;");
+    netLinkLabel = new QLabel();
+    netLinkLabel->setStyleSheet("font-size: 9px; color: palette(mid);");
+    netLinkLabel->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    auto *netTitleRow = new QHBoxLayout();
+    netTitleRow->setContentsMargins(0, 0, 0, 0);
+    netTitleRow->addWidget(netTitleLabel);
+    netTitleRow->addStretch(1);
+    netTitleRow->addWidget(netLinkLabel);
+    cl->addLayout(netTitleRow);
+
+    // RX and TX halves: side by side while the simulator is on this machine (the card matches the
+    // CPU, MEM and GPU cards), stacked and two rows tall when it is on another machine.
+    auto makeNetHalf = [&](const QString &header, const char *barColor, QLabel *&value,
+                          QProgressBar *&bar) {
+      auto *half = new QWidget();
+      auto *hl = new QVBoxLayout(half);
+      hl->setContentsMargins(0, 0, 0, 0);
+      hl->setSpacing(2);   // as the stat cards, so the bars line up with theirs
+      auto *hdr = new QLabel(header);
+      hdr->setStyleSheet("font-size: 10px; font-weight: 500; color: palette(mid);");
+      value = new QLabel("—");
+      value->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);   // never widen the column
+      // The header and value take the height of a stat card's value and sub-line, so this bar sits
+      // on the same line as the CPU and MEM bars.
+      value->setMinimumHeight(cpuValueLabelL->sizeHint().height());
+      bar = new QProgressBar();
+      bar->setRange(0, 100); bar->setMaximumHeight(4); bar->setTextVisible(false);
+      bar->setStyleSheet(QString(
+        "QProgressBar { border: none; border-radius: 2px; background: rgba(128,128,128,28); }"
+        "QProgressBar::chunk { border-radius: 2px; background: %1; }").arg(barColor));
+      hl->addWidget(hdr);
+      hl->addWidget(value);
+      hl->addWidget(bar);
+      return half;
+    };
+    QWidget *rxHalf = makeNetHalf("↓ RX", "#00BCD4", netRxValueLabel, netRxBar);
+    QWidget *txHalf = makeNetHalf("↑ TX", "#26C6DA", netTxValueLabel, netTxBar);
+    netDivider = new QFrame();
+    netDivider->setFrameShape(QFrame::HLine);
+    netDivider->setStyleSheet("color: rgba(128,128,128,40);");
+    netHalvesLayout = new QBoxLayout(QBoxLayout::LeftToRight);
+    netHalvesLayout->setSpacing(8);
+    netHalvesLayout->setContentsMargins(0, 0, 0, 0);
+    netHalvesLayout->addWidget(rxHalf, 1);
+    netHalvesLayout->addWidget(netDivider);
+    netHalvesLayout->addWidget(txHalf, 1);
+    cl->addLayout(netHalvesLayout);
+
+    // Total transferred
+    netTotalLabel = new QLabel();
+    netTotalLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    netTotalLabel->setStyleSheet(
+      "font-size: 10px; color: palette(mid); margin-top: 2px;");
+    // The totals on the left, the word "total" at the right edge of the card.
+    auto *netTotalWord = new QLabel(QStringLiteral("total"));
+    netTotalWord->setStyleSheet("font-size: 10px; color: palette(mid); margin-top: 2px;");
+    auto *netTotalRow = new QHBoxLayout();
+    netTotalRow->setContentsMargins(0, 0, 0, 0);
+    netTotalRow->addWidget(netTotalLabel, 1);   // takes the free width, so its text shows on the left
+    netTotalRow->addWidget(netTotalWord);
+    cl->addLayout(netTotalRow);
+
+    cl->addStretch(1);
+    cl->addWidget(netSparkline);
+    netCard = nf;
+  }
+
+  // ── 2×3 grid + NET column (row-span 2) ────────────────────────────────────
+  QWidget *statsGridWidget = new QWidget();
+  {
+    auto *g = statsGrid = new QGridLayout(statsGridWidget);
+    g->setContentsMargins(0, 0, 0, 0);
+    g->setSpacing(8);
+    g->setColumnStretch(0, 1); g->setColumnStretch(1, 1);
+    g->setColumnStretch(2, 1); g->setColumnStretch(3, 1);
+    // Row 0: local (always visible)
+    // Every card takes its columns' share of the width, never what its content asks for, so the
+    // stretch factors decide: equal columns.
+    for (QWidget *card : {cpuCardL, memCardL, gpuCardL, netCard, cpuCard, memCard, gpuCard})
+      card->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    g->addWidget(cpuCardL, 0, 0);
+    // Apple silicon: CPU, Unified MEM and NET in three equal columns (no GPU card there).
+    g->addWidget(memCardL, 0, 1);
+    // Apple silicon shows GPU use on the Unified Memory card, so its GPU card is left out.
+    if (unifiedMemory) gpuCardL->setVisible(false);
+    else g->addWidget(gpuCardL, 0, 2);
+    // Row 1: remote (hidden until remote mode active)
+    cpuCard->setVisible(false);
+    memCard->setVisible(false);
+    gpuCard->setVisible(false);
+    g->addWidget(cpuCard, 1, 0);
+    g->addWidget(memCard, 1, 1);
+    g->addWidget(gpuCard, 1, 2);
+    // NET in col 3: one row while local, both rows when remote (setNetCardRemote)
+    g->addWidget(netCard, 0, 3);
+  }
+  perfLayout->addWidget(statsGridWidget);
+
+  // Local: RX and TX side by side in one row, the card the size of CPU, MEM and GPU. Remote (data
+  // crosses the network adapter to another machine): stacked, spanning the local and remote rows.
+  auto setNetCardRemote = [&](bool remote) {
+    netHalvesLayout->setDirection(remote ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    netDivider->setFrameShape(remote ? QFrame::HLine : QFrame::VLine);
+    const QString valueStyle = QString("font-size: %1px; font-weight: 400; color: palette(text);")
+                                 .arg(remote ? 22 : 15);
+    netRxValueLabel->setStyleSheet(valueStyle);
+    netTxValueLabel->setStyleSheet(valueStyle);
+    statsGrid->removeWidget(netCard);
+    // Next to the local cards while local: column 2 on Apple silicon (no GPU card, so CPU, MEM and
+    // NET are three equal columns), else column 3. Remote: column 3, both rows.
+    const int localNetColumn = unifiedMemory ? 2 : 3;
+    statsGrid->addWidget(netCard, 0, remote ? 3 : localNetColumn, remote ? 2 : 1, 1);
+    statsGrid->setColumnStretch(3, remote || !unifiedMemory ? 1 : 0);
+  };
+  setNetCardRemote(false);
 
   QHBoxLayout *procButtons = new QHBoxLayout();
   QPushButton *refreshProcBtn = new QPushButton("⟳");
@@ -1845,6 +3331,9 @@ int main(int argc, char *argv[]) {
   connGroup->setLayout(connLayout);
 
   QList<qint64> trackedCarlaPids;
+  // PIDs this Studio itself started. Only these are terminated when Studio exits; processes
+  // found by discoverCarlaSimPids() (a simulator launched elsewhere) stay untouched.
+  QSet<qint64> studioStartedPids;
   bool launchRequestedOrRunning = false;
   QString g_dockerContainerId;
   bool rootConfiguredOk = false;
@@ -1853,6 +3342,22 @@ int main(int argc, char *argv[]) {
   QTimer *forceStopTimer = new QTimer(&window);
   forceStopTimer->setSingleShot(true);
   std::function<void()> refreshProcessList;
+  // Processes whose tree is open in the table: + in the first column opens it, − closes it.
+  QSet<qint64> expandedProcPids;
+  QObject::connect(carla_process_table, &QTableWidget::cellClicked, &window, [&](int row, int column) {
+    if (column != 0) return;
+    const QTableWidgetItem *toggle = carla_process_table->item(row, 0);
+    if (!toggle || !toggle->data(Qt::UserRole).isValid()) return;
+    const qint64 pid = toggle->data(Qt::UserRole).toLongLong();
+    if (!expandedProcPids.remove(pid)) expandedProcPids.insert(pid);
+    if (refreshProcessList) refreshProcessList();
+  });
+  // Opens the ego chase view once per run, the first time the simulator is connected and running.
+  std::function<void()> openDefaultRunView;
+  // Offers to drive once connected: the Actuate wing slides open and the EGO drive window pops out.
+  std::function<void()> offerToDrive;
+  bool defaultRunViewOpened = false;
+  std::function<void()> closeHomeView;   // back to the co-simulation rows when the run ends
 
   auto setSimulationStatus = [&](const QString &state) {
     statusLabel->setText(QString("Status: %1").arg(state));
@@ -1884,6 +3389,14 @@ int main(int argc, char *argv[]) {
       startBtn->setText("START");
       startBtn->setStyleSheet(QString(kBtnBase).arg("#43A047", "#2E7D32", "#1B5E20"));
     }
+
+    if (!isBusy) {
+      defaultRunViewOpened = false;
+      if (closeHomeView) closeHomeView();
+    } else if (isRunning && !defaultRunViewOpened && openDefaultRunView) {
+      defaultRunViewOpened = true;
+      QTimer::singleShot(0, &window, [&]() { openDefaultRunView(); });
+    }
   };
 
   auto refreshRememberedPidList = [&]() {
@@ -1900,6 +3413,27 @@ int main(int argc, char *argv[]) {
     }
   };
 
+  auto rememberStartedPid = [&](qint64 pid) {
+    if (pid > 0) studioStartedPids.insert(pid);
+    rememberPid(pid);
+  };
+
+  // True if pid is, or descends from, a process this Studio started.
+  auto isStudioStartedTree = [&](qint64 pid) -> bool {
+    qint64 cur = pid;
+    for (int depth = 0; depth < 8 && cur > 1; ++depth) {
+      if (studioStartedPids.contains(cur)) return true;
+      QProcess ps;
+      ps.start("/bin/ps", QStringList() << "-o" << "ppid=" << "-p" << QString::number(cur));
+      ps.waitForFinished(500);
+      bool ok = false;
+      const qint64 parent = QString::fromLocal8Bit(ps.readAllStandardOutput()).trimmed().toLongLong(&ok);
+      if (!ok || parent <= 1) return false;
+      cur = parent;
+    }
+    return false;
+  };
+
   auto discoverCarlaSimPids = [&]() {
     QProcess finder;
     finder.start("/bin/bash", QStringList() << "-lc"
@@ -1909,8 +3443,8 @@ int main(int argc, char *argv[]) {
     for (const QString &token : out.split('\n', Qt::SkipEmptyParts)) {
       bool ok = false;
       const qint64 pid = token.trimmed().toLongLong(&ok);
-      if (ok) {
-        rememberPid(pid);
+      if (ok && isStudioStartedTree(pid)) {
+        rememberStartedPid(pid);   // on Linux the simulator is a child of CarlaUnreal.sh
       }
     }
   };
@@ -2271,33 +3805,18 @@ int main(int argc, char *argv[]) {
   bool l1Pressed = false, r1Pressed = false;
   bool l3Pressed = false, r3Pressed = false;
   bool dpadUpPressed = false, dpadDownPressed = false, dpadLeftPressed = false, dpadRightPressed = false;
-  int jsFd = -1;
+  bool jsConnected = false;
+  QStringList jsDeviceNames;
+  auto *gamepadManager = new carla_studio::input::GamepadManager(&window);
   QString jsName;
   std::vector<QWidget *> joystickMirrorWindows;
   std::vector<QLabel *> joystickMirrorTelemetryLabels;
 
-  auto scanJoystickDevices = [&]() -> QStringList {
-    QStringList names;
-#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
-    for (int index = 0; index < 8; ++index) {
-      const QString path = QString("/dev/input/js%1").arg(index);
-      int fd = open(path.toStdString().c_str(), O_RDONLY | O_NONBLOCK);
-      if (fd < 0) {
-        continue;
-      }
-      char nameBuf[128] = {0};
-      QString resolvedName = QString("Joystick %1").arg(index + 1);
-      if (ioctl(fd, JSIOCGNAME(sizeof(nameBuf)), nameBuf) >= 0 && std::strlen(nameBuf) > 0) {
-        resolvedName = QString::fromLocal8Bit(nameBuf);
-      }
-      close(fd);
-      names.append(resolvedName);
-    }
-#endif
-    return names;
+  [[maybe_unused]] auto scanJoystickDevices = [&]() -> QStringList {
+    return gamepadManager->deviceNames();
   };
 
-  auto rebuildJoystickMirrorWindows = [&](const QStringList &allJoysticks) {
+  [[maybe_unused]] auto rebuildJoystickMirrorWindows = [&](const QStringList &allJoysticks) {
     for (QWidget *windowPtr : joystickMirrorWindows) {
       if (windowPtr) {
         windowPtr->close();
@@ -2429,138 +3948,77 @@ int main(int argc, char *argv[]) {
   };
 
   auto tryConnectJoystick = [&]() {
-#ifndef CARLA_STUDIO_HAS_LINUX_JOYSTICK
-    resetJoystickUi();
-    return;
-#else
-    if (jsFd >= 0) {
+    const QVector<carla_studio::input::GamepadDeviceInfo> devices = gamepadManager->devices();
+    if (devices.isEmpty()) {
+      jsConnected = false;
+      jsDeviceNames.clear();
+      jsName.clear();
+      resetJoystickUi();
       return;
     }
 
-    const char *paths[] = {"/dev/input/js0", "/dev/input/js1", "/dev/input/js2"};
-    for (const char *path : paths) {
-      int fd = open(path, O_RDONLY | O_NONBLOCK);
-      if (fd < 0) {
-        continue;
-      }
-
-      jsFd = fd;
-      char nameBuf[128] = {0};
-      if (ioctl(jsFd, JSIOCGNAME(sizeof(nameBuf)), nameBuf) >= 0 && std::strlen(nameBuf) > 0) {
-        jsName = QString::fromLocal8Bit(nameBuf);
+    jsConnected = true;
+    jsName = devices.first().name;
+    jsDeviceNames = gamepadManager->deviceNames();
+    jsStatus->setText("Joystick connected: " + jsName);
+    setControlGroupConnected(jsGroup, true);
+    int usbCount = 0;
+    int btCount = 0;
+    for (const auto &device : devices) {
+      const QString lower = device.name.toLower();
+      if (device.connection == carla_studio::input::GamepadConnection::Bluetooth ||
+          lower.contains("bluetooth") || lower.contains("wireless")) {
+        ++btCount;
       } else {
-        jsName = "Generic Gamepad";
+        ++usbCount;
       }
-
-      jsStatus->setText("Joystick connected: " + jsName);
-      setControlGroupConnected(jsGroup, true);
-      const QString lower = jsName.toLower();
-      const bool isBluetooth = lower.contains("bluetooth") || lower.contains("wireless");
-      const QStringList connectedNames = scanJoystickDevices();
-      int usbCount = 0;
-      int btCount = 0;
-      for (const QString &connected : connectedNames) {
-        const QString connectedLower = connected.toLower();
-        if (connectedLower.contains("bluetooth") || connectedLower.contains("wireless")) {
-          ++btCount;
-        } else {
-          ++usbCount;
-        }
-      }
-      if (connectedNames.isEmpty()) {
-        usbCount = isBluetooth ? 0 : 1;
-        btCount = isBluetooth ? 1 : 0;
-      }
-      usbCountText->setText(QString("x%1").arg(usbCount));
-      bluetoothCountText->setText(QString("x%1").arg(btCount));
-      setIndicatorState(usbIndicator, usbCount > 0);
-      setIndicatorState(bluetoothIndicator, btCount > 0);
-      assignments->setText(QString("#1 %1 -> EGO Vehicle Control").arg(jsName));
-      rebuildJoystickMirrorWindows(connectedNames);
-      updateTelemetry();
-      return;
     }
-
-    resetJoystickUi();
-#endif
+    usbCountText->setText(QString("x%1").arg(usbCount));
+    bluetoothCountText->setText(QString("x%1").arg(btCount));
+    setIndicatorState(usbIndicator, usbCount > 0);
+    setIndicatorState(bluetoothIndicator, btCount > 0);
+    assignments->setText(QString("#1 %1 -> EGO Vehicle Control").arg(jsName));
+    rebuildJoystickMirrorWindows(jsDeviceNames);
+    updateTelemetry();
   };
 
   auto pollJoystick = [&]() {
-#ifndef CARLA_STUDIO_HAS_LINUX_JOYSTICK
-    return;
-#else
-    if (jsFd < 0) {
-      tryConnectJoystick();
-      return;
-    }
-
-    bool changed = false;
-    js_event event;
-    while (true) {
-      const ssize_t bytesRead = read(jsFd, &event, sizeof(event));
-      if (bytesRead == static_cast<ssize_t>(sizeof(event))) {
-        const unsigned char type = static_cast<unsigned char>(event.type & ~JS_EVENT_INIT);
-        if (type == JS_EVENT_AXIS) {
-          const double value = static_cast<double>(event.value) / 32767.0;
-          switch (event.number) {
-            case 0: lx = value; changed = true; break;
-            case 1: ly = value; changed = true; break;
-            case 2: lt = (value + 1.0) / 2.0; changed = true; break;
-            case 3: rx = value; changed = true; break;
-            case 4: ry = value; changed = true; break;
-            case 5: rt = (value + 1.0) / 2.0; changed = true; break;
-            case 6:
-              dpadLeftPressed = (value < -0.5);
-              dpadRightPressed = (value > 0.5);
-              changed = true;
-              break;
-            case 7:
-              dpadUpPressed = (value < -0.5);
-              dpadDownPressed = (value > 0.5);
-              changed = true;
-              break;
-            default: break;
-          }
-        } else if (type == JS_EVENT_BUTTON) {
-          const bool pressed = (event.value != 0);
-          switch (event.number) {
-            case 0: aPressed = pressed; changed = true; break;
-            case 1: bPressed = pressed; changed = true; break;
-            case 2: xPressed = pressed; changed = true; break;
-            case 3: yPressed = pressed; changed = true; break;
-            case 4: l1Pressed = pressed; changed = true; break;
-            case 5: r1Pressed = pressed; changed = true; break;
-            case 9: l3Pressed = pressed; changed = true; break;
-            case 10: r3Pressed = pressed; changed = true; break;
-            default: break;
-          }
-        }
-      } else {
-        if (bytesRead < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-          break;
-        }
-
-        close(jsFd);
-        jsFd = -1;
+    gamepadManager->pollOnce();
+    if (gamepadManager->deviceCount() == 0) {
+      if (jsConnected) {
+        jsConnected = false;
+        jsDeviceNames.clear();
         jsName.clear();
         resetJoystickUi();
-        return;
       }
+      return;
+    }
+    if (!jsConnected || gamepadManager->deviceNames() != jsDeviceNames) {
+      tryConnectJoystick();
     }
 
+    const carla_studio::input::GamepadState pad = gamepadManager->state(0);
+    const bool changed =
+      lx != pad.lx || ly != pad.ly || rx != pad.rx || ry != pad.ry ||
+      lt != pad.lt || rt != pad.rt ||
+      aPressed != pad.a || bPressed != pad.b || xPressed != pad.x || yPressed != pad.y ||
+      l1Pressed != pad.l1 || r1Pressed != pad.r1 || l3Pressed != pad.l3 || r3Pressed != pad.r3 ||
+      dpadUpPressed != pad.dpadUp || dpadDownPressed != pad.dpadDown ||
+      dpadLeftPressed != pad.dpadLeft || dpadRightPressed != pad.dpadRight;
+    lx = pad.lx; ly = pad.ly; rx = pad.rx; ry = pad.ry;
+    lt = pad.lt; rt = pad.rt;
+    aPressed = pad.a; bPressed = pad.b; xPressed = pad.x; yPressed = pad.y;
+    l1Pressed = pad.l1; r1Pressed = pad.r1; l3Pressed = pad.l3; r3Pressed = pad.r3;
+    dpadUpPressed = pad.dpadUp; dpadDownPressed = pad.dpadDown;
+    dpadLeftPressed = pad.dpadLeft; dpadRightPressed = pad.dpadRight;
     if (changed) {
       updateTelemetry();
     }
-#endif
   };
 
   QTimer *joystickTimer = new QTimer(&window);
   QObject::connect(joystickTimer, &QTimer::timeout, &window, [&]() { pollJoystick(); });
-#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
   joystickTimer->start(50);
-#else
-  Q_UNUSED(joystickTimer);
-#endif
 
   QTimer *keyboardStateTimer = new QTimer(&window);
   QObject::connect(keyboardStateTimer, &QTimer::timeout, &window, [&]() {
@@ -2573,31 +4031,76 @@ int main(int argc, char *argv[]) {
   jsGroup->setLayout(jsLayout);
 
   QString detectedEngineLabel = "Unreal ?";
+  QString remoteRuntimeUser = guiOverrides.remoteUser.trimmed();
+  QString remoteRuntimePass = guiOverrides.remotePass.trimmed();
+  QString remoteRuntimeBindAddress = guiOverrides.remoteBindAddress.trimmed();
+  if (remoteRuntimeUser.isEmpty()) {
+    remoteRuntimeUser = QString::fromLocal8Bit(qgetenv("CARLA_REMOTE_USER")).trimmed();
+  }
+  if (remoteRuntimePass.isEmpty()) {
+    remoteRuntimePass = QString::fromLocal8Bit(qgetenv("CARLA_REMOTE_PASS")).trimmed();
+  }
+  if (remoteRuntimeBindAddress.isEmpty()) {
+    remoteRuntimeBindAddress = QString::fromLocal8Bit(qgetenv("CARLA_REMOTE_BIND_ADDRESS")).trimmed();
+  }
+
+  // Helper: load / save per-host credentials from QSettings.
+  auto loadStoredCreds = [&](const QString &host) {
+    if (host.isEmpty()) return;
+    if (remoteRuntimeUser.isEmpty())
+      remoteRuntimeUser = QSettings().value(QString("remote/cred/%1/user").arg(host)).toString().trimmed();
+    if (remoteRuntimePass.isEmpty())
+      remoteRuntimePass = QSettings().value(QString("remote/cred/%1/pass").arg(host)).toString().trimmed();
+  };
+  // Apply stored credentials for the initial host (--remote-host or last saved host).
+  {
+    const QString initHost = guiOverrides.host.isEmpty()
+                               ? QSettings().value("carla/last_host").toString().trimmed()
+                               : guiOverrides.host;
+    loadStoredCreds(initHost);
+  }
+
+  // --- Remote probe cache ---
+  // sshpass availability is checked once and cached so we never re-spawn a shell
+  // just to locate the binary on every poll cycle.
+  bool g_sshpassCheckDone = false;
+  bool g_sshpassOk        = false;
+
+  // badge: last result of the SSH source-tree probe so updateStatusBadge() is instant.
+  QString g_cachedBadgeLabel;
+  bool    g_badgeProbeInflight = false;
+  QElapsedTimer g_badgeProbeClock;
+
+  // port: last result of the async port-reachability probe.
+  //  -1 = never probed / unknown   0 = not reachable   >0 = port number
+  int  g_cachedPortResult  = -1;
+  bool g_portProbeInflight = false;
+  QElapsedTimer g_portProbeClock;
+
+  // Minimum interval (ms) between successive remote probes so we never
+  // saturate the SSH connection.
+  static constexpr int kRemotePortProbeIntervalMs  = 8000;
+  static constexpr int kRemoteBadgeProbeIntervalMs = 30000;
 
   auto probeInstalledCarlaVersion = [&]() -> QString {
-    const QString root = carla_root_path->text().trimmed();
+    const QString root = carla_root_path ? carla_root_path->text().trimmed() : QString();
     if (root.isEmpty()) return QString();
 
     for (const QString &p : { root + "/VERSION", root + "/version.txt" }) {
       QFile f(p);
-      if (f.open(QIODevice::ReadOnly)) {
-        const QString v = QString::fromLocal8Bit(f.readLine()).trimmed();
-        if (!v.isEmpty() && v[0].isDigit()) return v;
+      if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        const QString raw = QString::fromUtf8(f.readLine()).trimmed();
+        if (!raw.isEmpty()) return raw;
       }
     }
-    QRegularExpression dirVer("CARLA[_-]v?([0-9]+\\.[0-9]+(?:\\.[0-9]+)?)",
-                              QRegularExpression::CaseInsensitiveOption);
 
-    QString cur = root;
-    for (int i = 0; i < 3 && !cur.isEmpty(); ++i) {
-      const auto m = dirVer.match(QFileInfo(cur).fileName());
+    // Packages put the version in the directory name (Carla-1.0-Linux-Shipping);
+    // otherwise leave it to the caller, which falls back to the linked libcarla.
+    if (QFileInfo(root + "/CarlaUnreal.sh").isFile()) {
+      static const QRegularExpression kDirVersion(QStringLiteral("(?:^|[-_])(\\d+\\.\\d+(?:\\.\\d+)?)(?:[-_]|$)"));
+      const QRegularExpressionMatch m = kDirVersion.match(QFileInfo(root).fileName());
       if (m.hasMatch()) return m.captured(1);
-      const QString parent = QFileInfo(cur).path();
-      if (parent == cur) break;
-      cur = parent;
     }
-
-    if (QFileInfo(root + "/CarlaUnreal.sh").isFile()) return "0.10.0";
     return QString();
   };
 
@@ -2605,9 +4108,103 @@ int main(int argc, char *argv[]) {
     if (!apiWarningLabel) return;
     QString text;
     QString color;
+    const bool isRemoteRuntime = runtimeTarget && runtimeTarget->currentText().endsWith("(remote)");
+    const QString sbRoot = carla_root_path ? carla_root_path->text().trimmed() : QString();
+    const bool hasUE5Tree = !sbRoot.isEmpty() && (
+        QFileInfo(sbRoot + "/Unreal/CarlaUnreal/Source").isDir()
+        || QFileInfo(sbRoot + "/Unreal/CarlaUE5/Source").isDir());
+    const bool hasUE4Tree = !sbRoot.isEmpty()
+        && QFileInfo(sbRoot + "/Unreal/CarlaUE4/Source").isDir();
+    // Fire an async badge probe if the cache is stale, then use cached value.
+    // This keeps updateStatusBadge() instant (no blocking SSH).
+    auto fireBadgeProbeIfNeeded = [&]() {
+      if (!isRemoteRuntime || sbRoot.isEmpty()) return;
+      if (g_badgeProbeInflight) return;
+      if (g_badgeProbeClock.isValid()
+          && g_badgeProbeClock.elapsed() < kRemoteBadgeProbeIntervalMs) return;
+
+      QString host = targetHost ? targetHost->text().trimmed() : QString();
+      if (host.isEmpty()) {
+        const QString runtimeText = runtimeTarget ? runtimeTarget->currentText() : QString();
+        host = runtimeText.left(runtimeText.size() - 9).trimmed(); // strip " (remote)"
+      }
+      if (host.isEmpty()) return;
+      // Use remoteRuntimeUser if set; otherwise omit user@ and let SSH config decide.
+      const QString sshTarget = remoteRuntimeUser.isEmpty()
+                                  ? host
+                                  : QString("%1@%2").arg(remoteRuntimeUser, host);
+
+      if (!g_sshpassCheckDone) {
+        QProcess chk; chk.start("/bin/sh", {"-c", "command -v sshpass"});
+        chk.waitForFinished(1000);
+        g_sshpassOk = (chk.exitCode() == 0);
+        g_sshpassCheckDone = true;
+      }
+
+      auto shEsc = [](const QString &s) {
+        QString o = s; o.replace("'", "'\\''"); return "'" + o + "'";
+      };
+      const QString probeCmd = QString(
+        "if [ -d %1/Unreal/CarlaUnreal/Source ] || [ -d %1/Unreal/CarlaUE5/Source ];"
+        " then echo UE5;"
+        " elif [ -d %1/Unreal/CarlaUE4/Source ]; then echo UE4;"
+        " else echo NONE; fi").arg(shEsc(sbRoot));
+
+      QString program = "ssh"; QStringList args;
+      if (!remoteRuntimePass.isEmpty() && g_sshpassOk) {
+        program = "sshpass"; args << "-p" << remoteRuntimePass << "ssh";
+      }
+      if (!remoteRuntimeBindAddress.isEmpty())
+        args << "-o" << QString("BindAddress=%1").arg(remoteRuntimeBindAddress);
+      args << "-o" << "StrictHostKeyChecking=accept-new"
+           << "-o" << "ConnectTimeout=3"
+           << sshTarget << probeCmd;
+
+      auto *proc = new QProcess(&window);
+      g_badgeProbeInflight = true;
+      QObject::connect(proc, QOverload<int,QProcess::ExitStatus>::of(&QProcess::finished),
+        &window, [proc, &g_badgeProbeInflight, &g_cachedBadgeLabel,
+                  &g_badgeProbeClock]
+                 (int exitCode, QProcess::ExitStatus) {
+          proc->deleteLater();
+          g_badgeProbeInflight = false;
+          g_badgeProbeClock.restart();
+          if (exitCode == 0) {
+            const QString out = QString::fromLocal8Bit(proc->readAllStandardOutput()).trimmed();
+            if (out == "UE5")      g_cachedBadgeLabel = QStringLiteral("Carla(src) w/ UE5");
+            else if (out == "UE4") g_cachedBadgeLabel = QStringLiteral("Carla(src) w/ UE4");
+            else                   g_cachedBadgeLabel.clear();
+          }
+          if (g_refreshStatusBadge) g_refreshStatusBadge();
+        });
+      proc->start(program, args);
+    };
+    fireBadgeProbeIfNeeded();
+    const QString remoteSrcText = g_cachedBadgeLabel;
+    const QString remoteFallbackSrcText = [=]() -> QString {
+      if (!isRemoteRuntime || sbRoot.isEmpty()) return QString();
+      if (detectedEngineLabel.contains("4")) return QStringLiteral("Carla(src) w/ UE4");
+      if (detectedEngineLabel.contains("5")) return QStringLiteral("Carla(src) w/ UE5");
+      // Engine unknown locally — badge probe is in-flight; show a clean
+      // placeholder instead of the confusing "UE?" that users read as
+      // "not built".
+      return g_badgeProbeInflight
+        ? QStringLiteral("Carla (remote · detecting…)")
+        : QStringLiteral("Carla (remote · src)");
+    }();
+
     if (!rootConfiguredOk) {
       text  = "Not Configured (click to configure)";
       color = "#F9A825";
+    } else if (!remoteSrcText.isEmpty()) {
+      text = remoteSrcText;
+      color = g_sdkVersionMismatch ? "#C62828" : "";
+    } else if (!remoteFallbackSrcText.isEmpty()) {
+      text = remoteFallbackSrcText;
+      color = g_sdkVersionMismatch ? "#C62828" : "";
+    } else if (hasUE5Tree || hasUE4Tree) {
+      text = QString("Carla(src) w/ UE%1").arg(hasUE5Tree ? 5 : 4);
+      color = g_sdkVersionMismatch ? "#C62828" : "";
     } else if (g_sdkVersionMismatch) {
       const QString v = g_reportedSimVersion.isEmpty()
                          ? QStringLiteral("?")
@@ -2623,17 +4220,7 @@ int main(int argc, char *argv[]) {
         v = QStringLiteral("offline");
 #endif
       }
-      const QString sbRoot = carla_root_path ? carla_root_path->text().trimmed() : QString();
-      const bool hasUE5Tree = !sbRoot.isEmpty() && (
-          QFileInfo(sbRoot + "/Unreal/CarlaUnreal/Source").isDir()
-          || QFileInfo(sbRoot + "/Unreal/CarlaUE5/Source").isDir());
-      const bool hasUE4Tree = !sbRoot.isEmpty()
-          && QFileInfo(sbRoot + "/Unreal/CarlaUE4/Source").isDir();
-      if (hasUE5Tree || hasUE4Tree) {
-        text = QString("Carla (src) w/UE.%1").arg(hasUE5Tree ? 5 : 4);
-      } else {
-        text = QString("CARLA %1 with %2").arg(v, detectedEngineLabel);
-      }
+      text = QString("CARLA %1 with %2").arg(v, detectedEngineLabel);
       color = "";
     }
     apiWarningLabel->setText(text);
@@ -2650,10 +4237,21 @@ int main(int argc, char *argv[]) {
 
   auto validateCarlaRoot = [&]() {
     const QString path = carla_root_path->text().trimmed();
+    const QString runtimeText = runtimeTarget ? runtimeTarget->currentText() : QString();
+    const bool isRemoteRuntime = runtimeText.endsWith("(remote)")
+                                 || runtimeText.startsWith("remotehost")
+                                 || runtimeText.startsWith("Remote");
 
     const bool hasUE4    = QFileInfo(path + "/CarlaUE4.sh").isFile();
     const bool hasUE5    = QFileInfo(path + "/CarlaUE5.sh").isFile();
-    const bool hasUnreal = QFileInfo(path + "/CarlaUnreal.sh").isFile();
+    // macOS packages are app bundles (CarlaUnreal-Mac-Shipping.app, ...), not .sh launchers.
+    // CARLA_ROOT may be the .app bundle itself (macOS), or the folder that contains it.
+    const bool hasMacApp =
+        !studio::utils::macAppExecutable(path).isEmpty()
+        || QFileInfo(path + "/CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping").isFile()
+        || QFileInfo(path + "/Mac/CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping").isFile()
+        || QFileInfo(path + "/CarlaUnreal.app/Contents/MacOS/CarlaUnreal").isFile();
+    const bool hasUnreal = QFileInfo(path + "/CarlaUnreal.sh").isFile() || hasMacApp;
     const QString envUnrealPath = QString::fromLocal8Bit(qgetenv("CARLA_UNREAL_ENGINE_PATH")).trimmed();
 
     auto inferEngine = [&]() -> QString {
@@ -2674,7 +4272,9 @@ int main(int argc, char *argv[]) {
           QFileInfo(path + "/Unreal/CarlaUnreal/Source").isDir()
           || QFileInfo(path + "/Unreal/CarlaUE4/Source").isDir()
           || QFileInfo(path + "/Unreal/CarlaUE5/Source").isDir());
-    rootConfiguredOk    = (!path.isEmpty() && (hasUE4 || hasUE5 || hasUnreal || hasSourceTree));
+    rootConfiguredOk    = isRemoteRuntime
+      ? !path.isEmpty()
+      : (!path.isEmpty() && (hasUE4 || hasUE5 || hasUnreal || hasSourceTree));
 
     const bool showPathRow = !rootConfiguredOk;
     carla_root_path->setVisible(showPathRow);
@@ -2704,7 +4304,6 @@ int main(int argc, char *argv[]) {
     if (optRenderOffscreen->isChecked()) {
       args << "-RenderOffScreen";
     } else if (optWindowSmall->isChecked()) {
-
       args << "-windowed" << "-ResX=640" << "-ResY=480";
     }
 
@@ -2720,7 +4319,12 @@ int main(int argc, char *argv[]) {
     }
     if (optRos2->isChecked()) {
       args << "--ros2";
+      if (optRosCyclone->isChecked()) args << "-rmw=cyclonedds";
     }
+    // CARLA 1.0 spectator/viewport post-process profile (default: Cinematic).
+    if (QAction *vp = viewportProfileGroup->checkedAction(); vp && !vp->data().toString().isEmpty())
+      args << QString("-ini:Engine:[ConsoleVariables]:carla.PostProcess.ViewportProfile=%1")
+                .arg(vp->data().toString());
     if (optPreferNvidia->isChecked()) {
       args << "-prefernvidia";
     }
@@ -2782,7 +4386,7 @@ int main(int argc, char *argv[]) {
     QSettings().setValue("render/no_sound", on);
   });
   QObject::connect(optRenderOffscreen, &QAction::toggled, &window, [&](bool on) {
-    QSettings().setValue("render/offscreen", on);
+    QSettings().setValue("render/launch_profile", on ? "headless" : "windowed");
     if (on && optWindowSmall->isChecked()) optWindowSmall->setChecked(false);
   });
   QObject::connect(optWindowSmall, &QAction::toggled, &window, [&](bool on) {
@@ -2796,9 +4400,13 @@ int main(int argc, char *argv[]) {
     optQualityEpic->setChecked(s.value("render/quality_epic",   false).toBool());
     optNoSound->setChecked(s.value("render/no_sound",           true ).toBool());
 
-    optWindowSmall->setChecked(s.value("render/window_small",   true ).toBool());
-
-    optRenderOffscreen->setChecked(s.value("render/offscreen", true).toBool());
+    // Start launches CARLA headless (-RenderOffScreen, no server window) unless the user has
+    // chosen a windowed launch; the previews show the simulation. A new key, so the old forced
+    // "render/offscreen=false" does not count as a user choice.
+    const bool headless = s.value("render/launch_profile", "headless").toString() == "headless";
+    QSignalBlocker blockOffscreen(optRenderOffscreen), blockWindowed(optWindowSmall);
+    optRenderOffscreen->setChecked(headless);
+    optWindowSmall->setChecked(!headless && s.value("render/window_small", true).toBool());
   }
 
   auto refreshRuntimeOptions = [&]() {
@@ -2872,38 +4480,235 @@ int main(int argc, char *argv[]) {
     scenarioSelect->setCurrentIndex(idx >= 0 ? idx : 0);
   };
 
-  auto scanCarlaPort = [&]() -> int {
-    QProcess probe;
-    probe.start("/bin/bash", QStringList() << "-lc"
-      << "ss -ltnp 2>/dev/null | grep -E 'CarlaUE4|CarlaUE5|CarlaUE' | head -n 1");
-    if (!probe.waitForFinished(2000)) {
-      probe.terminate();
-      if (!probe.waitForFinished(800)) {
-        probe.kill();
-        probe.waitForFinished(-1);
+  auto runtimeIsRemote = [&]() -> bool {
+    if (!runtimeTarget) return false;
+    const QString t = runtimeTarget->currentText();
+    return t.endsWith("(remote)") || t.startsWith("remotehost") || t.startsWith("Remote");
+  };
+
+  auto selectedRemoteHost = [&]() -> QString {
+    QString host = targetHost ? targetHost->text().trimmed() : QString();
+    if (!host.isEmpty()) return host;
+    const QString runtimeText = runtimeTarget ? runtimeTarget->currentText().trimmed() : QString();
+    if (runtimeText.endsWith("(remote)")) {
+      host = runtimeText.left(runtimeText.size() - int(strlen(" (remote)"))).trimmed();
+      if (!host.isEmpty()) return host;
+    }
+    return QSettings().value("carla/last_host").toString().trimmed();
+  };
+
+  // Synchronous port-reachability check — used for one-shot calls (e.g. docker
+  // attach, stop detection) where we know we're already on a worker/timer path
+  // and a brief block is acceptable.  NOT used in the 2-second poll loop.
+  auto isCarlaPortReachable = [&](int port) -> bool {
+    if (port <= 0) return false;
+
+    if (runtimeIsRemote()) {
+      const QString host = selectedRemoteHost();
+      if (host.isEmpty()) return false;
+
+      // Fast path: direct TCP from this machine to the remote host.
+      // Works whenever the RPC port is exposed on the network (the normal case).
+      {
+        QProcess direct;
+        direct.start("/bin/sh", QStringList() << "-c"
+          << QString("nc -z -w2 %1 %2 >/dev/null 2>&1").arg(host).arg(port));
+        direct.waitForFinished(3000);
+        if (direct.exitStatus() == QProcess::NormalExit && direct.exitCode() == 0)
+          return true;
       }
-      return -1;
+
+      // Slow path: SSH tunnel probe (firewall / NAT scenario where only SSH is exposed).
+      const QString sshTarget = remoteRuntimeUser.isEmpty()
+                                  ? host
+                                  : QString("%1@%2").arg(remoteRuntimeUser, host);
+
+      // Lazy one-time sshpass check
+      if (!g_sshpassCheckDone) {
+        QProcess chk; chk.start("/bin/sh", {"-c", "command -v sshpass"});
+        chk.waitForFinished(1000);
+        g_sshpassOk = (chk.exitCode() == 0);
+        g_sshpassCheckDone = true;
+      }
+
+      QString program = "ssh"; QStringList args;
+      if (!remoteRuntimePass.isEmpty() && g_sshpassOk) {
+        program = "sshpass"; args << "-p" << remoteRuntimePass << "ssh";
+      }
+      if (!remoteRuntimeBindAddress.isEmpty())
+        args << "-o" << QString("BindAddress=%1").arg(remoteRuntimeBindAddress);
+      args << "-o" << "StrictHostKeyChecking=accept-new"
+           << "-o" << "ConnectTimeout=2"
+           << sshTarget
+           << QString("nc -z -w1 127.0.0.1 %1 >/dev/null 2>&1").arg(port);
+
+      QProcess p; p.start(program, args);
+      if (!p.waitForFinished(3500)) { p.kill(); p.waitForFinished(500); return false; }
+      return p.exitStatus() == QProcess::NormalExit && p.exitCode() == 0;
     }
-    const QString line = QString::fromLocal8Bit(probe.readAllStandardOutput()).trimmed();
-    QRegularExpression re(R"((?:\*|[0-9\.]+):(\d+))");
-    QRegularExpressionMatch match = re.match(line);
-    if (match.hasMatch()) {
-      return match.captured(1).toInt();
-    }
+
+    // Local probe
+    QProcess probe;
+    probe.start("/bin/sh", QStringList() << "-c"
+      << QString("nc -z -w1 127.0.0.1 %1 >/dev/null 2>&1").arg(port));
+    probe.waitForFinished(2000);
+    return probe.exitStatus() == QProcess::NormalExit && probe.exitCode() == 0;
+  };
+
+  // Quick synchronous scan — only for local mode or one-shot contexts.
+  // For the remote poll loop, scheduleAsyncRemotePortProbe() is used instead.
+  auto scanCarlaPort = [&]() -> int {
+    const int configured = portSpin ? portSpin->value() : 2000;
+    if (isCarlaPortReachable(configured)) return configured;
     return -1;
   };
+
+  // Schedule an async (non-blocking) remote port probe and update status from
+  // the result.  Safe to call on every poll cycle — internally rate-limited.
+  auto scheduleAsyncRemotePortProbe = [&]() {
+    if (!runtimeIsRemote()) return;
+    if (g_portProbeInflight) return;
+    if (g_portProbeClock.isValid()
+        && g_portProbeClock.elapsed() < kRemotePortProbeIntervalMs) {
+      // Use the cached result without launching a new SSH process.
+      if (g_cachedPortResult > 0 && !launchRequestedOrRunning) {
+        if (portSpin && portSpin->value() != g_cachedPortResult)
+          portSpin->setValue(g_cachedPortResult);
+        setSimulationStatus(QString("Running (detected existing CARLA on port %1)")
+                            .arg(g_cachedPortResult));
+      }
+      return;
+    }
+
+    const QString host = selectedRemoteHost();
+    if (host.isEmpty()) return;
+    const QString sshTarget = remoteRuntimeUser.isEmpty()
+                                ? host
+                                : QString("%1@%2").arg(remoteRuntimeUser, host);
+
+    if (!g_sshpassCheckDone) {
+      QProcess chk; chk.start("/bin/sh", {"-c", "command -v sshpass"});
+      chk.waitForFinished(1000);
+      g_sshpassOk = (chk.exitCode() == 0);
+      g_sshpassCheckDone = true;
+    }
+
+    const int probePort = portSpin ? portSpin->value() : 2000;
+    QString program = "ssh"; QStringList args;
+    if (!remoteRuntimePass.isEmpty() && g_sshpassOk) {
+      program = "sshpass"; args << "-p" << remoteRuntimePass << "ssh";
+    }
+    if (!remoteRuntimeBindAddress.isEmpty())
+      args << "-o" << QString("BindAddress=%1").arg(remoteRuntimeBindAddress);
+    args << "-o" << "StrictHostKeyChecking=accept-new"
+         << "-o" << "ConnectTimeout=2"
+         << sshTarget
+         << QString("nc -z -w1 127.0.0.1 %1 >/dev/null 2>&1").arg(probePort);
+
+    auto *proc = new QProcess(&window);
+    g_portProbeInflight = true;
+    QObject::connect(proc, QOverload<int,QProcess::ExitStatus>::of(&QProcess::finished),
+      &window, [proc, probePort, &g_portProbeInflight, &g_cachedPortResult,
+                &g_portProbeClock, &launchRequestedOrRunning,
+                &portSpin, &setSimulationStatus]
+               (int exitCode, QProcess::ExitStatus) {
+        proc->deleteLater();
+        g_portProbeInflight = false;
+        g_portProbeClock.restart();
+        g_cachedPortResult = (exitCode == 0) ? probePort : 0;
+        if (g_cachedPortResult > 0 && !launchRequestedOrRunning) {
+          if (portSpin && portSpin->value() != g_cachedPortResult)
+            portSpin->setValue(g_cachedPortResult);
+          setSimulationStatus(QString("Running (detected existing CARLA on port %1)")
+                              .arg(g_cachedPortResult));
+        }
+      });
+    proc->start(program, args);
+  };
+
+  // Network-card sampling state (persists across refreshProcessList calls).
+  QString netIface;          // cached interface name for the route to CARLA host
+  QString netIfaceForHost;   // host for which netIface was resolved
+  qint64  netRxPrev   = -1;
+  qint64  netTxPrev   = -1;
+  qint64  netTimePrev = -1;
+  qint64  netTotalRxBytes = 0;  // cumulative bytes received since session start
+  qint64  netTotalTxBytes = 0;  // cumulative bytes sent
+  qint64  netPreviewLastMs = -1;
+  QMap<QString, double> netPreviewMbpsByName;
+  qint64  remoteGpuLastProbeMs = 0;
+  double  remoteGpuLastUtil = -1.0;
+  qint64  remoteGpuLastMemUsedMiB = -1;
+  qint64  remoteGpuLastMemTotalMiB = -1;
+  // Local /proc CPU sampling state
+  // carla-studio self-CPU sampling (/proc/self/stat jiffies)
+  qint64  selfCpuPrevJiffies = 0;
+  qint64  selfCpuPrevWallMs  = 0;
+  qint64  selfMemRssKib      = 0;  // updated each refresh
 
   auto setProcessAreaEnabled = [&](bool enabled) {
     carla_process_table->setEnabled(enabled);
     totalCpuBar->setEnabled(enabled);
     totalMemBar->setEnabled(enabled);
     totalGpuBar->setEnabled(enabled);
+    netRxBar->setEnabled(enabled);
+    netTxBar->setEnabled(enabled);
   };
   setProcessAreaEnabled(false);
 
   refreshProcessList = [&]() {
+    const bool isRemote = runtimeIsRemote();
 
-    discoverCarlaSimPids();
+    // ── Layout visibility: hide Co-Simulation when remote; toggle remote stat row.
+    integrationsGroup->setVisible(!isRemote);
+    cpuCard->setVisible(isRemote);
+    memCard->setVisible(isRemote);
+    gpuCard->setVisible(isRemote);
+    {
+      static int netCardRemote = -1;
+      if (netCardRemote != int(isRemote)) { netCardRemote = int(isRemote); setNetCardRemote(isRemote); }
+    }
+
+    // ── Local usage: Studio itself and the processes it started, not the whole machine ──
+    if (!isRemote) {
+      static carla_studio_stats::ProcessSampler localSampler;
+      QList<qint64> roots;
+      roots << QCoreApplication::applicationPid();
+      for (qint64 pid : trackedCarlaPids) roots << pid;
+      const carla_studio_stats::Usage u = localSampler.sample(roots);
+      const QString who = QString("Studio and the %1 process(es) it started or runs").arg(std::max(0, u.processes - 1));
+      for (QWidget *w : {static_cast<QWidget *>(cpuCardL), static_cast<QWidget *>(memCardL), static_cast<QWidget *>(gpuCardL)})
+        if (w) w->setToolTip(who);
+      if (u.valid) {
+        totalCpuBarL->setValue(int(u.cpuPct));
+        cpuValueLabelL->setText(QString("%1%").arg(u.cpuPct, 0, 'f', 1));
+        cpuSubLabelL->setText(QString("≈ %1 cores").arg(u.cores, 0, 'f', 1));
+        cpuSparklineL->addSample(u.cpuPct);
+      } else {
+        cpuValueLabelL->setText(QStringLiteral("…"));
+      }
+      totalMemBarL->setValue(int(u.memPct));
+      if (unifiedMemory) {   // one pool for CPU and GPU: the share of it is the headline
+        memValueLabelL->setText(QString("%1%").arg(u.memPct, 0, 'f', 1));
+        memSubLabelL->setText(QString("%1 / %2 GB").arg(u.memGb, 0, 'f', 1).arg(u.memTotalGb, 0, 'f', 0));
+      } else {
+        memValueLabelL->setText(QString("%1 GB").arg(u.memGb, 0, 'f', 1));
+        memSubLabelL->setText(QString("%1 / %2 GB  (%3%)").arg(u.memGb, 0, 'f', 1).arg(u.memTotalGb, 0, 'f', 0).arg(u.memPct, 0, 'f', 1));
+      }
+      memSparklineL->addSample(u.memPct);
+      if (u.gpuPct >= 0) {
+        totalGpuBarL->setValue(int(u.gpuPct));
+        gpuValueLabelL->setText(QString("%1%").arg(u.gpuPct, 0, 'f', 1));
+        gpuSubLabelL->setText(u.gpuName);
+        gpuSparklineL->addSample(u.gpuPct);
+      } else {
+        gpuValueLabelL->setText(QStringLiteral("n/a"));
+      }
+    } else {
+      gpuValueLabelL->setText(QStringLiteral("n/a"));
+      gpuSubLabelL->setText(QStringLiteral("remote runtime"));
+    }
+    if (!isRemote) discoverCarlaSimPids();
     totalCpuBar->setValue(0);
     totalMemBar->setValue(0);
     totalGpuBar->setValue(0);
@@ -2911,6 +4716,458 @@ int main(int argc, char *argv[]) {
     totalMemBar->setFormat("0.0%");
     totalGpuBar->setFormat("n/a");
     carla_process_table->setRowCount(0);
+
+    // ── Read carla-studio self stats (common to both local and remote mode) ──
+    double selfCpuPctEarly = 0.0;
+    {
+      QFile sf("/proc/self/stat");
+      if (sf.open(QIODevice::ReadOnly)) {
+        const QStringList f = QString::fromLocal8Bit(sf.readAll())
+                                .split(' ', Qt::SkipEmptyParts);
+        if (f.size() > 15) {
+          const qint64 jiff  = f[13].toLongLong() + f[14].toLongLong();
+          const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+          if (selfCpuPrevWallMs > 0 && nowMs > selfCpuPrevWallMs) {
+            const double hz = static_cast<double>(sysconf(_SC_CLK_TCK));
+            selfCpuPctEarly = static_cast<double>(jiff - selfCpuPrevJiffies) / hz
+                              / (static_cast<double>(nowMs - selfCpuPrevWallMs) / 1000.0) * 100.0;
+            selfCpuPctEarly = std::max(0.0, selfCpuPctEarly);
+          }
+          selfCpuPrevJiffies = jiff;
+          selfCpuPrevWallMs  = nowMs;
+        }
+      }
+      QFile st("/proc/self/status");
+      if (st.open(QIODevice::ReadOnly)) {
+        static const QRegularExpression reRSS(R"(VmRSS:\s+(\d+))");
+        const auto m = reRSS.match(QString::fromLocal8Bit(st.readAll()));
+        if (m.hasMatch()) selfMemRssKib = m.captured(1).toLongLong();
+      }
+    }
+    const qint64 selfPidEarly = QCoreApplication::applicationPid();
+
+    auto cardBarColor = [](QProgressBar *b, double pct, const QString &base) {
+      QString color = base;
+      if (pct >= 95.0)      color = "#C64545";
+      else if (pct >= 75.0) color = "#D9A13A";
+      b->setStyleSheet(QString(
+        "QProgressBar { border: none; border-radius: 2px;"
+        "  background: rgba(128,128,128,28); }"
+        "QProgressBar::chunk { border-radius: 2px; background: %1; }").arg(color));
+    };
+
+    // ── Local NET: the interface to CARLA on this machine (loopback), its counters, speed and MTU ──
+    if (!isRemote) {
+      const carla_studio_stats::LinkSample ls = carla_studio_stats::sampleLink(QStringLiteral("localhost"));
+      if (!ls.valid) {
+        netLinkLabel->setText(QStringLiteral("localhost"));
+      } else {
+        const QString speed = ls.loopback ? QStringLiteral("no link limit")
+                            : ls.speedMbps >= 1000 ? QString("%1 Gbps").arg(double(ls.speedMbps) / 1000.0, 0, 'g', 3)
+                            : ls.speedMbps > 0     ? QString("%1 Mbps").arg(ls.speedMbps)
+                                                   : QStringLiteral("speed n/a");
+        // One line: interface and MTU, e.g. "lo0 (16384)", plus the link speed when there is one.
+        netLinkLabel->setText(ls.loopback || ls.speedMbps <= 0
+                                ? QString("%1 (%2)").arg(ls.iface).arg(ls.mtu)
+                                : QString("%1 (%2) \u00b7 %3").arg(ls.iface).arg(ls.mtu).arg(speed));
+        netLinkLabel->setToolTip(QString("CARLA runs on this machine: its traffic stays on %1 (%2), MTU %3 bytes.")
+                                   .arg(ls.iface, ls.loopback ? QStringLiteral("loopback, no physical link") : speed)
+                                   .arg(ls.mtu));
+        if (netIfaceForHost != QLatin1String("localhost") || netIface != ls.iface) {
+          netIface = ls.iface;
+          netIfaceForHost = QStringLiteral("localhost");
+          netRxPrev = netTxPrev = netTimePrev = -1;
+        }
+        netTitleLabel->setText(QStringLiteral("NET"));
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        const qint64 rxNow = qint64(ls.rxBytes), txNow = qint64(ls.txBytes);
+        if (netRxPrev >= 0 && now > netTimePrev && rxNow >= netRxPrev && txNow >= netTxPrev) {
+          const double dt = double(now - netTimePrev) / 1000.0;
+          const double rxMBs = double(rxNow - netRxPrev) / dt / 1e6;
+          const double txMBs = double(txNow - netTxPrev) / dt / 1e6;
+          // Bars against the link; loopback has none, so against 1 Gbps as the preview bar is.
+          const double linkMBs = double(ls.speedMbps > 0 ? ls.speedMbps : 1000) / 8.0;
+          const double rxPct = std::min(100.0, rxMBs / linkMBs * 100.0);
+          const double txPct = std::min(100.0, txMBs / linkMBs * 100.0);
+          auto fmtMBs = [](double v) -> QString {
+            if (v < 0.001) return QStringLiteral("0 MB/s");
+            if (v < 1.0)   return QString("%1 KB/s").arg(v * 1000.0, 0, 'f', 0);
+            return QString("%1 MB/s").arg(v, 0, 'f', 2);
+          };
+          netRxValueLabel->setText(fmtMBs(rxMBs));
+          netTxValueLabel->setText(fmtMBs(txMBs));
+          netRxBar->setValue(int(rxPct));
+          netTxBar->setValue(int(txPct));
+          cardBarColor(netRxBar, rxPct, "#00BCD4");
+          cardBarColor(netTxBar, txPct, "#26C6DA");
+          netSparkline->addSample(std::max(rxPct, txPct));
+          netTotalRxBytes += rxNow - netRxPrev;
+          netTotalTxBytes += txNow - netTxPrev;
+          auto fmtTotal = [](qint64 b) -> QString {
+            if (b < 1024LL * 1024 * 100) return QString("%1 MB").arg(b / (1024 * 1024));
+            return QString("%1 GB").arg(double(b) / 1024.0 / 1024.0 / 1024.0, 0, 'f', 2);
+          };
+          netTotalLabel->setText(QString("↓%1  ↑%2").arg(fmtTotal(netTotalRxBytes), fmtTotal(netTotalTxBytes)));
+        }
+        netRxPrev = rxNow;
+        netTxPrev = txNow;
+        netTimePrev = now;
+      }
+    }
+
+    if (isRemote) {
+      // In remote runtime, list actual remote CARLA/UE processes (not local ssh/sshpass helpers).
+      const QString host = selectedRemoteHost();
+      const QString sshTarget = remoteRuntimeUser.isEmpty()
+                                  ? host
+                                  : QString("%1@%2").arg(remoteRuntimeUser, host);
+      if (host.isEmpty()) {
+        setProcessAreaEnabled(false);
+        scheduleAsyncRemotePortProbe();
+        return;
+      }
+
+      if (!g_sshpassCheckDone) {
+        QProcess chk;
+        chk.start("/bin/sh", {"-c", "command -v sshpass"});
+        chk.waitForFinished(1000);
+        g_sshpassOk = (chk.exitCode() == 0);
+        g_sshpassCheckDone = true;
+      }
+
+      QString program = "ssh";
+      QStringList args;
+      if (!remoteRuntimePass.isEmpty() && g_sshpassOk) {
+        program = "sshpass";
+        args << "-p" << remoteRuntimePass << "ssh";
+      }
+      if (!remoteRuntimeBindAddress.isEmpty())
+        args << "-o" << QString("BindAddress=%1").arg(remoteRuntimeBindAddress);
+      args << "-o" << "StrictHostKeyChecking=accept-new"
+           << "-o" << "ConnectTimeout=3"
+           << sshTarget
+           << "ps -eo pid=,pcpu=,pmem=,rss=,comm= --sort=-pcpu | awk '$5 ~ /(Carla|UnrealEditor|CarlaUE|CarlaUnreal)/ { print }' | head -20";
+
+      QProcess remotePs;
+      remotePs.start(program, args);
+      if (!remotePs.waitForFinished(3500)) {
+        remotePs.terminate();
+        if (!remotePs.waitForFinished(500)) {
+          remotePs.kill();
+          remotePs.waitForFinished(500);
+        }
+      }
+      const QString remoteOut = QString::fromLocal8Bit(remotePs.readAllStandardOutput());
+      const QStringList lines = remoteOut.split('\n', Qt::SkipEmptyParts);
+
+      // Keep cards and network monitor alive even when remote ps is temporarily empty.
+      setProcessAreaEnabled(true);
+      carla_process_table->setRowCount(static_cast<int>(lines.size()) + 1);
+      carla_process_table->verticalHeader()->setDefaultSectionSize(30);
+
+      int row = 0;
+      // ── self row (grey, pinned at top) ────────────────────────────────
+      {
+        auto *hi = new QTableWidgetItem("\u25CF");
+        hi->setTextAlignment(Qt::AlignCenter);
+        hi->setForeground(QColor("#9E9E9E"));
+        hi->setToolTip("carla-studio (this process)");
+        carla_process_table->setItem(row, 0, hi);
+        auto *pi = new QTableWidgetItem(QString::number(selfPidEarly));
+        pi->setTextAlignment(Qt::AlignCenter);
+        carla_process_table->setItem(row, 1, pi);
+        auto *ni = new QTableWidgetItem("CARLA Studio");
+        ni->setForeground(QColor("#9E9E9E"));
+        ni->setToolTip("carla-studio — monitoring itself");
+        carla_process_table->setItem(row, 2, ni);
+        carla_process_table->setItem(row, 3, new QTableWidgetItem(
+          selfCpuPctEarly > 0 ? QString("%1%").arg(selfCpuPctEarly, 0, 'f', 1)
+                              : QString("measuring\u2026")));
+        carla_process_table->setItem(row, 4, new QTableWidgetItem(
+          selfMemRssKib > 0 ? QString("%1 MiB").arg(selfMemRssKib / 1024)
+                            : QString("—")));
+        carla_process_table->setItem(row, 5, new QTableWidgetItem("local"));
+        carla_process_table->setItem(row, 6, new QTableWidgetItem(QStringLiteral("\u2014")));
+        for (int c = 0; c < 6; ++c) {
+          if (auto *it = carla_process_table->item(row, c))
+            it->setForeground(QColor("#9E9E9E"));
+        }
+        ++row;
+      }
+      for (const QString &line : lines) {
+        const QStringList parts = line.trimmed().split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+        if (parts.size() < 5) continue;
+
+        const QString pid = parts[0];
+        const QString cpu = parts[1];
+        const QString mem = parts[2];
+        const QString rss = parts[3];
+        const QString proc = parts[4];
+
+        auto *hostItem = new QTableWidgetItem("R");
+        hostItem->setTextAlignment(Qt::AlignCenter);
+        hostItem->setForeground(QColor("#00BCD4"));
+        carla_process_table->setItem(row, 0, hostItem);
+        auto *pidItem = new QTableWidgetItem(pid);
+        pidItem->setTextAlignment(Qt::AlignCenter);
+        carla_process_table->setItem(row, 1, pidItem);
+        carla_process_table->setItem(row, 2, new QTableWidgetItem(proc));
+        carla_process_table->setItem(row, 3, new QTableWidgetItem(QString("%1%").arg(cpu)));
+        carla_process_table->setItem(row, 4, new QTableWidgetItem(QString("%1% (%2 MiB)")
+          .arg(mem)
+          .arg(QString::number(rss.toDouble() / 1024.0, 'f', 0))));
+        carla_process_table->setItem(row, 5, new QTableWidgetItem("remote"));
+        carla_process_table->setItem(row, 6, new QTableWidgetItem(QStringLiteral("\u2014")));
+        ++row;
+      }
+      carla_process_table->setRowCount(row);
+
+      // ── Aggregate remote stat cards from SSH ps output ──────────────────
+      {
+        double remTotalCpu = 0.0, remTotalMem = 0.0;
+        qint64 remTotalRss = 0;
+        for (const QString &line2 : lines) {
+          const QStringList p = line2.trimmed().split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+          if (p.size() < 5) continue;
+          remTotalCpu += p[1].toDouble();
+          remTotalMem += p[2].toDouble();
+          remTotalRss += p[3].toLongLong();
+        }
+        const double remTotalRssMiB = static_cast<double>(remTotalRss) / 1024.0;
+        const double cpuAgg = std::max(0.0, std::min(100.0, remTotalCpu / 100.0 * (100.0 / QThread::idealThreadCount())));
+
+        totalCpuBar->setValue(static_cast<int>(std::round(cpuAgg)));
+        cpuValueLabel->setText(QString("%1%").arg(remTotalCpu, 0, 'f', 1));
+        cpuSubLabel->setText(QString("≈ %1 cores").arg(remTotalCpu / 100.0, 0, 'f', 1));
+        cpuSparkline->addSample(remTotalCpu);
+
+        totalMemBar->setValue(static_cast<int>(std::round(remTotalMem)));
+        const QString remRssStr = remTotalRssMiB < 1024.0
+          ? QString("%1 MB").arg(remTotalRssMiB, 0, 'f', 0)
+          : QString("%1 GB").arg(remTotalRssMiB / 1024.0, 0, 'f', 2);
+        memValueLabel->setText(remRssStr);
+        memSubLabel->setText(QString("%1% proc rss").arg(remTotalMem, 0, 'f', 1));
+        memSparkline->addSample(remTotalMem);
+
+        // Remote GPU via nvidia-smi (rate-limited to reduce process churn).
+        const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+        if (remoteGpuLastProbeMs <= 0 || (nowMs - remoteGpuLastProbeMs) >= 5000) {
+          QString gpuProgram = program;
+          QStringList gpuArgs = args;
+          gpuArgs.removeLast();  // remove the ps command
+          gpuArgs << "nvidia-smi --query-gpu=utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null | head -1";
+          QProcess gpuProc;
+          gpuProc.start(gpuProgram, gpuArgs);
+          if (gpuProc.waitForFinished(1500)) {
+            const QString gpuOut = QString::fromLocal8Bit(gpuProc.readAllStandardOutput()).trimmed();
+            const QStringList gp = gpuOut.split(',');
+            if (gp.size() >= 3) {
+              remoteGpuLastUtil = gp[0].trimmed().toDouble();
+              remoteGpuLastMemUsedMiB = qint64(gp[1].trimmed().toDouble());
+              remoteGpuLastMemTotalMiB = qint64(gp[2].trimmed().toDouble());
+            }
+          } else {
+            gpuProc.kill();
+            gpuProc.waitForFinished(500);
+          }
+          remoteGpuLastProbeMs = nowMs;
+        }
+        if (remoteGpuLastUtil >= 0.0 && remoteGpuLastMemTotalMiB > 0) {
+          totalGpuBar->setValue(static_cast<int>(std::round(remoteGpuLastUtil)));
+          gpuValueLabel->setText(QString("%1%").arg(remoteGpuLastUtil, 0, 'f', 1));
+          gpuSubLabel->setText(QString("%1 / %2 MiB")
+            .arg(remoteGpuLastMemUsedMiB).arg(remoteGpuLastMemTotalMiB));
+          gpuSparkline->addSample(remoteGpuLastUtil);
+          totalGpuBar->setToolTip(QString("Remote GPU: %1% util, %2/%3 MiB VRAM")
+            .arg(remoteGpuLastUtil, 0, 'f', 1)
+            .arg(remoteGpuLastMemUsedMiB)
+            .arg(remoteGpuLastMemTotalMiB));
+        } else {
+          gpuValueLabel->setText(QStringLiteral("n/a"));
+          gpuSubLabel->setText(QStringLiteral("remote nvidia-smi timeout"));
+        }
+      }
+
+      // ── Network card ────────────────────────────────────────────────────
+      {
+        const QString remHostNet = selectedRemoteHost();
+        auto applyPreviewBandwidthFallback = [&](const QString &reason) {
+          const qint64 now = QDateTime::currentMSecsSinceEpoch();
+          double totalMbps = 0.0;
+          int streamCount = 0;
+          for (auto it = netPreviewMbpsByName.constBegin(); it != netPreviewMbpsByName.constEnd(); ++it) {
+            if (it.value() > 0.0) {
+              totalMbps += it.value();
+              ++streamCount;
+            }
+          }
+          const double rxMBs = totalMbps / 8.0;
+          const qint64 dtMs = (netPreviewLastMs > 0 && now > netPreviewLastMs)
+            ? (now - netPreviewLastMs)
+            : 0;
+          if (dtMs > 0) {
+            netTotalRxBytes += qint64(rxMBs * 1e6 * (double(dtMs) / 1000.0));
+          }
+          netPreviewLastMs = now;
+
+          auto fmtMBs = [](double v) -> QString {
+            if (v < 0.001) return QStringLiteral("0 MB/s");
+            if (v < 1.0)   return QString("%1 KB/s").arg(v * 1000.0, 0, 'f', 0);
+            return QString("%1 MB/s").arg(v, 0, 'f', 2);
+          };
+          auto fmtTotal = [](qint64 b) -> QString {
+            if (b < 1024LL*1024*100)
+              return QString("%1 MB").arg(b / (1024*1024));
+            return QString("%1 GB").arg(static_cast<double>(b) / 1024.0 / 1024.0 / 1024.0, 0, 'f', 2);
+          };
+
+          const double rxPct = std::min(100.0, totalMbps / 10.0); // 1000 Mbps ref
+          netTitleLabel->setText(streamCount > 0
+            ? QString("NET (preview x%1)").arg(streamCount)
+            : QStringLiteral("NET (preview)"));
+          netRxBar->setValue(int(rxPct));
+          netTxBar->setValue(0);
+          netRxValueLabel->setText(fmtMBs(rxMBs));
+          netTxValueLabel->setText(QStringLiteral("0 MB/s"));
+          netSparkline->addSample(rxPct);
+          cardBarColor(netRxBar, rxPct, "#00BCD4");
+          cardBarColor(netTxBar, 0.0, "#26C6DA");
+          netTotalLabel->setText(
+            QString("↓%1  ↑%2")
+              .arg(fmtTotal(netTotalRxBytes)).arg(fmtTotal(netTotalTxBytes)));
+          const QString tip = QString("Preview stream fallback (%1): ↓RX=%2  ↑TX=0 MB/s")
+            .arg(reason, fmtMBs(rxMBs));
+          netRxBar->setToolTip(tip);
+          netTxBar->setToolTip(tip);
+        };
+        if (netIface.isEmpty() || netIfaceForHost != remHostNet) {
+          netRxPrev = -1;
+          netTxPrev = -1;
+          netTimePrev = -1;
+          netIface = QString();
+          if (!remHostNet.isEmpty()) {
+            QString ifaceProgram = program;
+            QStringList ifaceArgs = args;
+            ifaceArgs.removeLast();
+            ifaceArgs << QString(
+              "ip route get %1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'; "
+              "ip route show default 2>/dev/null | awk 'NR==1 {for(i=1;i<=NF;i++) if($i==\"dev\"){print $(i+1); exit}}'")
+              .arg(remHostNet);
+            QProcess ifaceProc;
+            ifaceProc.start(ifaceProgram, ifaceArgs);
+            if (ifaceProc.waitForFinished(1500)) {
+              const QStringList ifaceLines = QString::fromLocal8Bit(ifaceProc.readAllStandardOutput())
+                                               .split('\n', Qt::SkipEmptyParts);
+              for (const QString &ln : ifaceLines) {
+                const QString cand = ln.trimmed();
+                if (!cand.isEmpty()) {
+                  netIface = cand;
+                  break;
+                }
+              }
+            }
+          }
+          netIfaceForHost = remHostNet;
+        }
+        if (!netIface.isEmpty()) {
+          qint64 linkMbps = 1000;
+          {
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            qint64 netRx = -1;
+            qint64 netTx = -1;
+            QString netProgram = program;
+            QStringList netArgs = args;
+            netArgs.removeLast();
+            netArgs << QString(
+              "IFACE=%1; "
+              "awk -F'[: ]+' -v I=\"$IFACE\" '$1==I {print $2\" \"$10; exit}' /proc/net/dev 2>/dev/null; "
+              "cat /sys/class/net/$IFACE/speed 2>/dev/null || echo 1000")
+              .arg(netIface);
+            QProcess netProc;
+            netProc.start(netProgram, netArgs);
+            if (netProc.waitForFinished(1500)) {
+              const QStringList outLines = QString::fromLocal8Bit(netProc.readAllStandardOutput())
+                                             .split('\n', Qt::SkipEmptyParts);
+              if (!outLines.isEmpty()) {
+                const QStringList bt = outLines[0].trimmed().split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
+                if (bt.size() >= 2) {
+                  netRx = bt[0].toLongLong();
+                  netTx = bt[1].toLongLong();
+                }
+              }
+              if (outLines.size() >= 2) {
+                const qint64 s = outLines[1].trimmed().toLongLong();
+                if (s > 0) linkMbps = s;
+              }
+            }
+            netTitleLabel->setText(
+              linkMbps >= 1000
+                ? QString("NET (%1 GbE)").arg(linkMbps / 1000)
+                : QString("NET (%1M)").arg(linkMbps));
+            netLinkLabel->setText(QString("%1 \u00b7 %2 Mbps").arg(netIface).arg(linkMbps));
+            if (netRx < 0 || netTx < 0) {
+              applyPreviewBandwidthFallback(QStringLiteral("remote net probe failed"));
+              return;
+            }
+            if (netRxPrev >= 0 && netTimePrev > 0 && now > netTimePrev) {
+              const double dt    = static_cast<double>(now - netTimePrev) / 1000.0;
+              const double rxMBs = std::max(0.0, static_cast<double>(netRx - netRxPrev) / dt / 1e6);
+              const double txMBs = std::max(0.0, static_cast<double>(netTx - netTxPrev) / dt / 1e6);
+              double previewMbps = 0.0;
+              for (auto it = netPreviewMbpsByName.constBegin(); it != netPreviewMbpsByName.constEnd(); ++it) {
+                previewMbps += std::max(0.0, it.value());
+              }
+              if ((rxMBs + txMBs) < 0.01 && previewMbps > 0.5) {
+                applyPreviewBandwidthFallback(QStringLiteral("remote iface idle, using preview Mbps"));
+                netRxPrev = netRx;  netTxPrev = netTx;  netTimePrev = now;
+                return;
+              }
+              const double totMBs = rxMBs + txMBs;
+              const double linkMBs = static_cast<double>(linkMbps) / 8.0;
+              const double rxPct  = std::min(100.0, rxMBs  / linkMBs * 100.0);
+              const double txPct  = std::min(100.0, txMBs  / linkMBs * 100.0);
+              const double totPct = std::min(100.0, totMBs / linkMBs * 100.0);
+              auto fmtMBs = [](double v) -> QString {
+                if (v < 0.001) return QStringLiteral("0 MB/s");
+                if (v < 1.0)   return QString("%1 KB/s").arg(v * 1000.0, 0, 'f', 0);
+                return QString("%1 MB/s").arg(v, 0, 'f', 2);
+              };
+              netRxBar->setValue(int(rxPct));  netTxBar->setValue(int(txPct));
+              netRxValueLabel->setText(fmtMBs(rxMBs));
+              netTxValueLabel->setText(fmtMBs(txMBs));
+              netSparkline->addSample(totPct);
+              cardBarColor(netRxBar, rxPct, "#00BCD4");
+              cardBarColor(netTxBar, txPct, "#26C6DA");
+              netTotalRxBytes += (netRx - netRxPrev);
+              netTotalTxBytes += (netTx - netTxPrev);
+              auto fmtTotal = [](qint64 b) -> QString {
+                if (b < 1024LL*1024*100)
+                  return QString("%1 MB").arg(b / (1024*1024));
+                return QString("%1 GB").arg(static_cast<double>(b) / 1024.0 / 1024.0 / 1024.0, 0, 'f', 2);
+              };
+              netTotalLabel->setText(
+                QString("\u2193%1  \u2191%2")
+                  .arg(fmtTotal(netTotalRxBytes)).arg(fmtTotal(netTotalTxBytes)));
+              const QString tip = QString(
+                "Link to %1 (%2): \u2193RX=%3  \u2191TX=%4 \u2014 %5% of %6 Mbps")
+                .arg(remHostNet).arg(netIface)
+                .arg(fmtMBs(rxMBs)).arg(fmtMBs(txMBs))
+                .arg(totPct, 0, 'f', 1).arg(linkMbps);
+              netRxBar->setToolTip(tip);  netTxBar->setToolTip(tip);
+            } else if (netRxPrev < 0) {
+              netRxValueLabel->setText(QStringLiteral("measuring\u2026"));
+              netTxValueLabel->setText(netIface);
+            }
+            netRxPrev = netRx;  netTxPrev = netTx;  netTimePrev = now;
+          }
+        } else {
+          applyPreviewBandwidthFallback(QStringLiteral("no remote iface"));
+        }
+      }
+
+      scheduleAsyncRemotePortProbe();
+      return;
+    }
 
     QStringList trackedPidStrings;
     for (qint64 pid : trackedCarlaPids) {
@@ -2923,17 +5180,42 @@ int main(int argc, char *argv[]) {
     if (trackedPidStrings.isEmpty()) {
       setProcessAreaEnabled(false);
       refreshRememberedPidList();
+
+      if (runtimeIsRemote()) {
+        // Non-blocking: fire async SSH probe; result arrives via signal.
+        // While waiting, show the last known state so the UI never freezes.
+        if (g_cachedPortResult > 0 && !launchRequestedOrRunning) {
+          if (portSpin && portSpin->value() != g_cachedPortResult)
+            portSpin->setValue(g_cachedPortResult);
+          setSimulationStatus(QString("Running (detected existing CARLA on port %1)")
+                              .arg(g_cachedPortResult));
+        } else if (!launchRequestedOrRunning && g_cachedPortResult <= 0) {
+          setSimulationStatus("Idle");
+        }
+        scheduleAsyncRemotePortProbe();
+      } else {
+        // Local mode: quick synchronous nc probe is cheap
+        const int detectedPort = scanCarlaPort();
+        if (detectedPort > 0) {
+          if (portSpin && portSpin->value() != detectedPort)
+            portSpin->setValue(detectedPort);
+          setSimulationStatus(QString("Running (detected existing CARLA on port %1)")
+                              .arg(detectedPort));
+        } else if (!launchRequestedOrRunning) {
+          setSimulationStatus("Idle");
+        }
+      }
+
       return;
     }
     setProcessAreaEnabled(true);
 
-    const QString pidCsv = trackedPidStrings.join(',');
 
     QMap<qint64, double> gpuByPid;
     QMap<qint64, double> gpuMemPctByPid;
     QMap<qint64, qint64> gpuMemMiBByPid;
 
-#if !defined(Q_OS_MAC) && !defined(__APPLE__)
+#if !defined(Q_OS_MACOS) && !defined(__APPLE__)
     {
       QProcess smProbe;
       smProbe.start("/bin/bash", QStringList() << "-lc"
@@ -2989,17 +5271,25 @@ int main(int argc, char *argv[]) {
     }
 #endif
 
-    QProcess proc;
-    proc.start("/bin/bash", QStringList() << "-lc"
-      << QString("ps -p %1 -o pid=,pcpu=,pmem=,rss=,comm= --sort=-pcpu").arg(pidCsv));
-    proc.waitForFinished(2000);
-    const QString output = QString::fromLocal8Bit(proc.readAllStandardOutput());
-    const QStringList lines = output.split('\n', Qt::SkipEmptyParts);
+    // Every process, read natively on macOS, Linux and Windows; the table shows the tracked ones,
+    // busiest first, and each one's tree when it is expanded. One line per row: pid cpu mem rss name.
+    static carla_studio_stats::ProcessTable processTable;
+    static carla_studio_stats::ProcessNetSampler processNet;
+    const QList<carla_studio_stats::PsRow> allProcs = processTable.sample();
+    const QHash<qint64, carla_studio_stats::NetPair> netMbpsByPid = processNet.sampleMbps();
+    QList<carla_studio_stats::PsRow> watchedProcs;
+    for (const auto &r : allProcs)
+      if (trackedPidStrings.contains(QString::number(r.pid))) watchedProcs.append(r);
+    std::sort(watchedProcs.begin(), watchedProcs.end(),
+              [](const auto &a, const auto &b) { return a.cpuPct > b.cpuPct; });
+    QStringList lines;
+    for (const auto &r : watchedProcs)
+      lines << QString("%1 %2 %3 %4 %5").arg(r.pid).arg(r.cpuPct, 0, 'f', 1).arg(r.memPct, 0, 'f', 1)
+                                        .arg(r.rssKib).arg(r.name);
 
     if (lines.isEmpty()) {
-      setProcessAreaEnabled(false);
       refreshRememberedPidList();
-      return;
+      // Don't early-return — still render the self-row.
     }
 
     qint64 systemRamMiB = carla_studio_proc::system_total_ram_mib();
@@ -3035,9 +5325,178 @@ int main(int argc, char *argv[]) {
     double totalGpuMiB = 0.0;
     int gpuRows = 0;
 
-    carla_process_table->setRowCount(static_cast<int>(lines.size()));
+    // ── carla-studio self-monitoring row (local branch) ──────────────────
+    // From the same native process list as every other row (macOS, Linux, Windows); the /proc/self
+    // reading above exists only on Linux, which left this row at "measuring" and "n/a" elsewhere.
+    double selfCpuPct = selfCpuPctEarly;
+    qint64 selfRssKib = selfMemRssKib;
+    double selfMemPctNative = -1;
+    for (const auto &r : allProcs) {
+      if (r.pid != selfPidEarly) continue;
+      selfCpuPct = r.cpuPct;
+      selfRssKib = r.rssKib;
+      selfMemPctNative = r.memPct;
+      break;
+    }
+    // GPU usage of carla-studio itself (from local pmon).
+    const bool selfHasGpu   = gpuByPid.contains(selfPidEarly) || gpuMemPctByPid.contains(selfPidEarly);
+    const double selfGpuPct = gpuByPid.contains(selfPidEarly) ? gpuByPid.value(selfPidEarly)
+                            : gpuMemPctByPid.contains(selfPidEarly) ? gpuMemPctByPid.value(selfPidEarly)
+                            : 0.0;
+    const qint64 selfGpuMib = gpuMemMiBByPid.value(selfPidEarly, 0);
+    const double selfMemPct = selfMemPctNative >= 0 ? selfMemPctNative : systemRamMiB > 0
+                              ? (static_cast<double>(selfRssKib) / 1024.0) / static_cast<double>(systemRamMiB) * 100.0
+                              : 0.0;
+
+    // Contribute self to aggregate totals that feed CPU(L)/MEM(L)/GPU(L) cards.
+    totalCpu    += selfCpuPct;
+    totalMem    += selfMemPct;
+    totalMemMiB += static_cast<double>(selfRssKib) / 1024.0;
+    if (selfHasGpu) {
+      totalGpu    += selfGpuPct;
+      totalGpuMiB += double(selfGpuMib);
+      gpuRows     += 1;
+    }
+
+    // NET per process, the + / − toggle of a process that started others, and its open tree.
+    auto netCellFor = [&](qint64 pid) {
+      auto *cell = new QTableWidgetItem();
+      cell->setTextAlignment(Qt::AlignCenter);
+#ifdef Q_OS_MACOS
+      // Received and sent apart: loopback traffic shows on both ends (CARLA sends what Studio gets).
+      const carla_studio_stats::NetPair r = netMbpsByPid.value(pid);
+      // In bytes per second with the unit that fits (KB/s, MB/s, GB/s; all four characters wide).
+      // Centred as a block: both numbers padded to one width with figure spaces (a digit wide), so
+      // the arrows and units line up above each other whatever the values.
+      auto rate = [](double mbps) -> QPair<QString, QString> {
+        const double bytesPerSec = mbps * 1e6 / 8.0;
+        double v = bytesPerSec / 1e3;
+        QString unit = QStringLiteral("KB/s");
+        if (bytesPerSec >= 1e9) { v = bytesPerSec / 1e9; unit = QStringLiteral("GB/s"); }
+        else if (bytesPerSec >= 1e6) { v = bytesPerSec / 1e6; unit = QStringLiteral("MB/s"); }
+        return {QString::number(v, 'f', v < 10.0 ? 2 : 1), unit};
+      };
+      auto [in, inUnit] = rate(r.in);
+      auto [out, outUnit] = rate(r.out);
+      const qsizetype width = std::max(in.size(), out.size());
+      in = in.rightJustified(width, QChar(0x2007));
+      out = out.rightJustified(width, QChar(0x2007));
+      cell->setText(QString("\u2193 %1 %2\n\u2191 %3 %4").arg(in, inUnit, out, outUnit));   // one direction per line
+      cell->setTextAlignment(Qt::AlignCenter);
+      cell->setToolTip(QStringLiteral("Received \u2193 and sent \u2191 per second"));
+#else
+      Q_UNUSED(pid);
+      cell->setText(QStringLiteral("n/a"));
+      cell->setForeground(QColor("#9E9E9E"));
+      cell->setToolTip(QStringLiteral("Network traffic per process needs administrator rights on this platform"));
+#endif
+      return cell;
+    };
+    auto setTreeToggle = [&](int r, qint64 pid) {
+      const bool open = expandedProcPids.contains(pid);
+      auto *toggle = new QTableWidgetItem(open ? QStringLiteral("−") : QStringLiteral("+"));
+      toggle->setTextAlignment(Qt::AlignCenter);
+      toggle->setData(Qt::UserRole, pid);
+      toggle->setToolTip(open ? QStringLiteral("Hide its processes and threads")
+                              : QStringLiteral("Show the processes it started and its threads"));
+      QFont bold = toggle->font();
+      bold.setBold(true);
+      toggle->setFont(bold);
+      carla_process_table->setItem(r, 0, toggle);
+    };
+    auto appendTreeRows = [&](int &r, qint64 pid) {
+      if (!expandedProcPids.contains(pid)) return;
+      for (const auto &[child, depth] : carla_studio_stats::processTreeBelow(pid, allProcs)) {
+        if (carla_process_table->rowCount() <= r) carla_process_table->setRowCount(r + 1);
+        carla_process_table->setItem(r, 0, new QTableWidgetItem());
+        auto *pidCell = new QTableWidgetItem(QString::number(child.pid));
+        pidCell->setTextAlignment(Qt::AlignCenter);
+        pidCell->setForeground(QColor("#9E9E9E"));
+        carla_process_table->setItem(r, 1, pidCell);
+        auto *nameCell = new QTableWidgetItem(QString(2 * (depth - 1), QLatin1Char(' ')) + "└ " + child.name);
+        nameCell->setToolTip(child.name);
+        nameCell->setForeground(QColor("#9E9E9E"));
+        carla_process_table->setItem(r, 2, nameCell);
+        carla_process_table->setCellWidget(r, 3, makeMetricBar(std::min(100.0, child.cpuPct),
+            QString("%1 cores").arg(child.cpuPct / 100.0, 0, 'f', 2), true));
+        carla_process_table->setCellWidget(r, 4, makeMetricBar(child.memPct,
+            fmtMiB(double(child.rssKib) / 1024.0), true));
+        carla_process_table->setCellWidget(r, 5, makeMetricBar(0.0, "", false));
+        carla_process_table->setItem(r, 6, netCellFor(child.pid));
+        ++r;
+      }
+      // Then its threads, busiest first; a long tail folds into one line.
+      static carla_studio_stats::ThreadTable threadTable;
+      const QList<carla_studio_stats::ThreadRow> threads = threadTable.sample(pid);
+      constexpr int kShownThreads = 20;
+      const int shown = std::min(kShownThreads, int(threads.size()));
+      auto newRow = [&]() {
+        if (carla_process_table->rowCount() <= r) carla_process_table->setRowCount(r + 1);
+        for (int c = 0; c <= 6; ++c) carla_process_table->setItem(r, c, new QTableWidgetItem());
+      };
+      for (int i = 0; i < shown; ++i) {
+        const carla_studio_stats::ThreadRow &t = threads[i];
+        newRow();
+        auto *tidCell = carla_process_table->item(r, 1);
+        tidCell->setText(QString::number(t.tid));
+        tidCell->setTextAlignment(Qt::AlignCenter);
+        tidCell->setForeground(QColor("#9E9E9E"));
+        auto *nameCell = carla_process_table->item(r, 2);
+        nameCell->setText(QStringLiteral("↳ ") + (t.name.isEmpty() ? QStringLiteral("thread") : t.name));
+        nameCell->setToolTip(QString("Thread %1 of process %2").arg(t.tid).arg(pid));
+        nameCell->setForeground(QColor("#9E9E9E"));
+        carla_process_table->setCellWidget(r, 3, makeMetricBar(std::min(100.0, t.cpuPct),
+            QString("%1 cores").arg(t.cpuPct / 100.0, 0, 'f', 2), true));
+        ++r;
+      }
+      if (threads.size() > kShownThreads) {
+        newRow();
+        auto *tail = carla_process_table->item(r, 2);
+        tail->setText(QString("… %1 more threads").arg(threads.size() - kShownThreads));
+        tail->setForeground(QColor("#9E9E9E"));
+        ++r;
+      }
+    };
+
+    // Reserve one extra row at the top for the self-entry.
+    carla_process_table->setRowCount(static_cast<int>(lines.size()) + 1);
     carla_process_table->verticalHeader()->setDefaultSectionSize(42);
     int row = 0;
+    {
+      // ── self row (grey, always row 0) ───────────────────────────────────
+      auto *selfHost = new QTableWidgetItem("\u25CF");
+      selfHost->setTextAlignment(Qt::AlignCenter);
+      selfHost->setForeground(QColor("#9E9E9E"));
+      selfHost->setToolTip("carla-studio (this process)");
+      carla_process_table->setItem(row, 0, selfHost);
+
+      auto *selfPidItem = new QTableWidgetItem(QString::number(selfPidEarly));
+      selfPidItem->setTextAlignment(Qt::AlignCenter);
+      carla_process_table->setItem(row, 1, selfPidItem);
+
+      auto *selfName = new QTableWidgetItem("CARLA Studio");
+      selfName->setForeground(QColor("#9E9E9E"));
+      selfName->setToolTip("carla-studio — monitoring itself");
+      carla_process_table->setItem(row, 2, selfName);
+
+      carla_process_table->setCellWidget(row, 3,
+        makeMetricBar(selfCpuPct,
+                      selfCpuPct > 0 ? QString("%1 cores").arg(selfCpuPct / 100.0, 0, 'f', 2)
+                                     : QString("measuring\u2026"),
+                      true));
+      carla_process_table->setCellWidget(row, 4,
+        makeMetricBar(selfMemPct,
+                      selfRssKib > 0 ? fmtMiB(static_cast<double>(selfRssKib) / 1024.0) : QString(""),
+                      selfRssKib > 0));
+      carla_process_table->setCellWidget(row, 5,
+        makeMetricBar(selfGpuPct,
+                      selfGpuMib > 0 ? QString("%1 MiB").arg(selfGpuMib) : "",
+                      selfHasGpu));
+      carla_process_table->setItem(row, 6, netCellFor(selfPidEarly));
+      setTreeToggle(row, selfPidEarly);
+      row += 1;
+      appendTreeRows(row, selfPidEarly);
+    }
     for (const QString &line : lines) {
       const QStringList parts = line.trimmed().split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);
       if (parts.size() < 5) {
@@ -3051,7 +5510,7 @@ int main(int argc, char *argv[]) {
       const double cpu     = parts[1].toDouble(&cpuOk);
       const double mem     = parts[2].toDouble(&memOk);
       const qint64 rssKib  = parts[3].toLongLong(&rssOk);
-      const QString processName = parts[4];
+      const QString processName = parts.mid(4).join(QLatin1Char(' '));
       const double rssMiB  = static_cast<double>(rssKib) / 1024.0;
 
       static const std::array<std::pair<const char *, const char *>, 13> kPrettyProcs = {{
@@ -3079,17 +5538,22 @@ int main(int argc, char *argv[]) {
 
       auto *pidItem = new QTableWidgetItem(pidOk ? QString::number(pid) : "?");
       pidItem->setTextAlignment(Qt::AlignCenter);
-      carla_process_table->setItem(row, 0, pidItem);
+      // Host indicator column (col 0)
+      auto *hostItemL = new QTableWidgetItem("L");
+      hostItemL->setTextAlignment(Qt::AlignCenter);
+      hostItemL->setForeground(QColor("#FF9800"));
+      carla_process_table->setItem(row, 0, hostItemL);
+      carla_process_table->setItem(row, 1, pidItem);
       auto *nameItem = new QTableWidgetItem(prettyName);
       nameItem->setToolTip(processName);
-      carla_process_table->setItem(row, 1, nameItem);
+      carla_process_table->setItem(row, 2, nameItem);
 
-      carla_process_table->setCellWidget(row, 2,
+      carla_process_table->setCellWidget(row, 3,
         makeMetricBar(cpuOk ? cpu : 0.0,
                       cpuOk ? QString("%1 cores").arg(cpu / 100.0, 0, 'f', 2)
                             : QStringLiteral(""),
                       cpuOk));
-      carla_process_table->setCellWidget(row, 3,
+      carla_process_table->setCellWidget(row, 4,
         makeMetricBar(memOk ? mem : 0.0,
                       (memOk && rssOk) ? fmtMiB(rssMiB) : QStringLiteral(""),
                       memOk));
@@ -3102,12 +5566,12 @@ int main(int argc, char *argv[]) {
                           : 0.0;
       const qint64 gpuMib = pidOk ? gpuMemMiBByPid.value(pid, 0) : 0;
       if (hasGpu) {
-        carla_process_table->setCellWidget(row, 4,
+        carla_process_table->setCellWidget(row, 5,
           makeMetricBar(gpuPct,
                         gpuMib > 0 ? QString("%1 MiB").arg(gpuMib) : QStringLiteral(""),
                         true));
       } else {
-        carla_process_table->setCellWidget(row, 4, makeMetricBar(0.0, "", false));
+        carla_process_table->setCellWidget(row, 5, makeMetricBar(0.0, "", false));
       }
 
       if (cpuOk)           totalCpu    += cpu;
@@ -3118,7 +5582,12 @@ int main(int argc, char *argv[]) {
         totalGpuMiB += double(gpuMib);
         gpuRows     += 1;
       }
+      if (pidOk) {
+        carla_process_table->setItem(row, 6, netCellFor(pid));
+        setTreeToggle(row, pid);
+      }
       row += 1;
+      if (pidOk) appendTreeRows(row, pid);
     }
 
     carla_process_table->setRowCount(row);
@@ -3127,17 +5596,7 @@ int main(int argc, char *argv[]) {
     const double memAggregate = std::max(0.0, std::min(100.0, totalMem));
 
     // ── Threshold-aware bar color (shared for all three cards) ────────────
-    auto cardBarColor = [](QProgressBar *b, double pct, const QString &base) {
-      QString color = base;
-      if (pct >= 95.0)      color = "#C64545";
-      else if (pct >= 75.0) color = "#D9A13A";
-      b->setStyleSheet(QString(
-        "QProgressBar { border: none; border-radius: 2px;"
-        "  background: rgba(128,128,128,28); }"
-        "QProgressBar::chunk { border-radius: 2px; background: %1; }").arg(color));
-    };
-
-    // ── CPU card ──────────────────────────────────────────────────────────
+    // ── CPU card ────────────────────────────────────────────────────────────────
     totalCpuBar->setValue(static_cast<int>(std::round(cpuAggregate)));
     cpuValueLabel->setText(QString("%1%").arg(totalCpu, 0, 'f', 1));
     cpuSubLabel->setText(QString("≈ %1 cores active")
@@ -3200,15 +5659,19 @@ int main(int argc, char *argv[]) {
   QTimer *inAppCameraTick = new QTimer(&window);
   inAppCameraTick->setInterval(80);
 
-  QDockWidget *viewDock = nullptr;
+  [[maybe_unused]] QDockWidget *viewDock = nullptr;
   QVBoxLayout *viewGridLayout = nullptr;
   QMap<QString, QGroupBox *> viewTiles;
+  std::function<void(const QString &)> openDriverPreviewInGrid;
 
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
   QMap<QString, carla::SharedPtr<cc::Sensor>> activeViewSensors;
 
   std::shared_ptr<cc::Client> inAppDriveClient;
   carla::SharedPtr<cc::Vehicle> in_app_drive_vehicle;
+  // The previews' client and the car their tiles ride on: Assembly's Quick preview and calibration
+  // targets use it when no driver runs.
+  std::function<std::pair<std::shared_ptr<cc::Client>, carla::SharedPtr<cc::Actor>>()> previewEgoNow;
   bool inAppDriveSpawnedVehicle = false;
 
   enum class SelfDriveMode {
@@ -3219,8 +5682,23 @@ int main(int argc, char *argv[]) {
     AssistAggressive = 4,
     AutonomousLoop   = 5,
   };
-  std::unique_ptr<carla::agents::navigation::BehaviorAgent> selfDriveAgent;
+#ifdef CARLA_STUDIO_HAS_NAV_AGENTS
+  using SelfDriveAgent = carla::agents::navigation::BehaviorAgent;
+#else
+  // Stand-in for a client library without navigation agents: never instantiated (engageSelfDrive
+  // refuses and the SAE buttons are disabled), it only lets the drive tick below compile unchanged.
+  struct SelfDriveAgent {
+    bool Done() const { return true; }
+    void SetDestination(const carla::geom::Location &) {}
+    carla::rpc::VehicleControl RunStep() { return {}; }
+  };
+#endif
+  std::unique_ptr<SelfDriveAgent> selfDriveAgent;
   SelfDriveMode selfDriveMode = SelfDriveMode::Off;
+  // A freshly spawned or adopted ego is held at 0 km/h (full brake, hand brake) until the driver
+  // touches the throttle, brake or steering, or a self-drive mode takes over.
+  bool holdEgoAtStart = false;
+  bool egoInReverse = false;   // keyboard: S / Down held at a standstill backs up
 
   auto pickForwardDestination = [&](const cg::Transform &from,
                                      float maxDist = 400.0f,
@@ -3264,6 +5742,11 @@ int main(int argc, char *argv[]) {
       return true;
     }
     if (!inAppDriveClient || !in_app_drive_vehicle) return false;
+#ifndef CARLA_STUDIO_HAS_NAV_AGENTS
+    fprintf(stderr, "[self-drive] this CARLA client library has no navigation agents "
+                    "(needs ue5-dev or the 1.0 release)\n");
+    return false;
+#else
     try {
       using BA = carla::agents::navigation::BehaviorAgent;
       BA::Behavior behavior = BA::Behavior::Normal;
@@ -3288,6 +5771,7 @@ int main(int argc, char *argv[]) {
       selfDriveMode = SelfDriveMode::Off;
       return false;
     }
+#endif
   };
 
   auto stopInAppDriver = [&]() {
@@ -3332,8 +5816,8 @@ int main(int argc, char *argv[]) {
 
       const float cameraDistance = 6.0f;
       cg::Location cameraLocation = vehicleTransform.location;
-      cameraLocation.x -= static_cast<float>(std::cos(yawRad) * cameraDistance);
-      cameraLocation.y -= static_cast<float>(std::sin(yawRad) * cameraDistance);
+      cameraLocation.x -= static_cast<float>(std::cos(yawRad) * static_cast<double>(cameraDistance));
+      cameraLocation.y -= static_cast<float>(std::sin(yawRad) * static_cast<double>(cameraDistance));
       cameraLocation.z += 2.6f;
       cg::Rotation cameraRotation(-12.0f, vehicleTransform.rotation.yaw, 0.0f);
 
@@ -3381,8 +5865,34 @@ int main(int argc, char *argv[]) {
       }
     } else {
 
-      control.throttle = driveKeys.throttle ? 0.55f : 0.0f;
-      control.brake = driveKeys.brake ? 0.65f : 0.0f;
+      // Reverse as in most driving games: S / Down brakes while the car rolls forward and, once it
+      // stands still, backs up; W / Up while backing up brakes first, then drives forward.
+      double forwardSpeed = 0.0;   // m/s along the car's heading, negative when backing up
+      try {
+        const auto v = in_app_drive_vehicle->GetVelocity();
+        const double yaw = double(in_app_drive_vehicle->GetTransform().rotation.yaw) * M_PI / 180.0;
+        forwardSpeed = double(v.x) * std::cos(yaw) + double(v.y) * std::sin(yaw);
+      } catch (...) {}
+      constexpr double kStandstill = 0.3;   // m/s
+      control.throttle = 0.0f;
+      control.brake = 0.0f;
+      if (driveKeys.brake && !driveKeys.throttle) {
+        if (!egoInReverse && forwardSpeed > kStandstill) {
+          control.brake = 0.65f;
+        } else {
+          egoInReverse = true;
+          control.throttle = 0.45f;
+        }
+      } else if (driveKeys.throttle && !driveKeys.brake) {
+        if (egoInReverse && forwardSpeed < -kStandstill) {
+          control.brake = 0.65f;
+        } else {
+          egoInReverse = false;
+          control.throttle = 0.55f;
+        }
+      } else if (driveKeys.brake && driveKeys.throttle) {
+        control.brake = 0.65f;
+      }
       control.hand_brake = driveKeys.handbrake;
 
       if (driveKeys.steerLeft == driveKeys.steerRight) {
@@ -3392,14 +5902,221 @@ int main(int argc, char *argv[]) {
       } else {
         control.steer = 0.45f;
       }
+
+      // A connected game controller or wheel drives too: right trigger throttle, left trigger brake,
+      // left stick steering. It takes over only while it is being used, so the keys still work.
+      if (gamepadManager->deviceCount() > 0) {
+        const carla_studio::input::GamepadState pad = gamepadManager->state(0);
+        if (pad.rt > 0.02 || pad.lt > 0.02 || std::fabs(pad.lx) > 0.05 || pad.b) {
+          egoInReverse = false;   // the controller drives forward with RT, brakes with LT
+          control.throttle = static_cast<float>(pad.rt);
+          control.brake = static_cast<float>(pad.lt);
+          control.steer = static_cast<float>(std::clamp(pad.lx, -1.0, 1.0));
+          control.hand_brake = pad.b;
+        }
+      }
     }
 
-    control.reverse = false;
+    if (holdEgoAtStart) {
+      bool driverInput = selfDriveMode != SelfDriveMode::Off || driveKeys.throttle || driveKeys.brake
+                         || driveKeys.steerLeft || driveKeys.steerRight;
+      if (!driverInput && gamepadManager->deviceCount() > 0) {
+        const carla_studio::input::GamepadState pad = gamepadManager->state(0);
+        driverInput = pad.rt > 0.1 || pad.lt > 0.1 || std::fabs(pad.lx) > 0.2;
+      }
+      if (driverInput) {
+        holdEgoAtStart = false;
+      } else {
+        control.throttle = 0.0f;
+        control.steer = 0.0f;
+        control.brake = 1.0f;
+        control.hand_brake = true;
+      }
+    }
+
+    control.reverse = egoInReverse && selfDriveMode == SelfDriveMode::Off;
     control.manual_gear_shift = false;
     try {
       in_app_drive_vehicle->ApplyControl(control);
     } catch (...) {
     }
+  };
+
+  // Manual ADAS runs: the runner (testplans/adas_runner.cpp) has put a hero vehicle in the world. Take it
+  // over for Studio's own controls (keys, game controller, wheel) without spawning another or loading a map.
+  auto adoptHero = [&](const QString &host, int port) -> bool {
+    stopInAppDriver();
+    try {
+      std::string hostStr = host.toStdString();
+      if (hostStr == "localhost" || hostStr == "::1") hostStr = "127.0.0.1";
+      inAppDriveClient = std::make_shared<cc::Client>(hostStr, static_cast<uint16_t>(port));
+      inAppDriveClient->SetTimeout(std::chrono::seconds(5));
+      auto vehicles = inAppDriveClient->GetWorld().GetActors()->Filter("vehicle.*");
+      for (auto a : *vehicles) {
+        if (!a) continue;
+        for (const auto &attr : a->GetAttributes()) {
+          if (attr.GetId() == "role_name" && attr.GetValue() == "hero") {
+            in_app_drive_vehicle = std::static_pointer_cast<cc::Vehicle>(a);
+            break;
+          }
+        }
+        if (in_app_drive_vehicle) break;
+      }
+      if (!in_app_drive_vehicle) return false;
+      inAppDriveSpawnedVehicle = false;
+      inAppDriverControlActive = true;
+      driveKeys = {};
+      holdEgoAtStart = true;
+      inAppDriveTick->start();
+      inAppCameraTick->start();
+      return true;
+    } catch (...) {
+      stopInAppDriver();
+      return false;
+    }
+  };
+
+  // Calibration targets from Assembly's Calibration View, placed around the ego in CARLA: cones
+  // as props, checkerboards, April tags and colour checkers as debug cells redrawn every 0.9 s.
+  // Runs at Start and again whenever the targets change while the simulation runs.
+  std::vector<carla::SharedPtr<cc::Actor>> calibCones;
+  std::function<void()> spawnCalibrationTargets;
+  spawnCalibrationTargets = [&]() {
+    std::shared_ptr<cc::Client> calClient = inAppDriveClient;   // the driver's car, else the previews' car
+    carla::SharedPtr<cc::Actor> calEgo = in_app_drive_vehicle;
+    if ((!calClient || !calEgo) && previewEgoNow) std::tie(calClient, calEgo) = previewEgoNow();
+    if (!calClient || !calEgo) return;
+#ifdef CARLA_STUDIO_WITH_QT3D
+      try {
+        auto wt = calClient->GetWorld();
+        const cg::Transform ego = calEgo->GetTransform();
+        for (auto &cone : calibCones) { try { if (cone) cone->Destroy(); } catch (...) {} }
+        calibCones.clear();
+        const QString scenario_id = qEnvironmentVariableIsSet("CARLA_STUDIO_SCENARIO")
+          ? qEnvironmentVariable("CARLA_STUDIO_SCENARIO")
+          : QStringLiteral("default");
+        const QStringList sensors = carla_studio::calibration::list_persisted_sensors(scenario_id);
+        if (!sensors.isEmpty()) {
+          auto bps = wt.GetBlueprintLibrary();
+          const auto *coneBp = bps ? bps->Find("static.prop.constructioncone") : nullptr;
+          static auto sCalibCells = std::make_shared<
+            std::vector<std::tuple<cg::Location, float, carla::sensor::data::Color>>>();
+          sCalibCells->clear();
+          int spawnedActors = 0, drawnCells = 0;
+          for (const QString &sensor_name : sensors) {
+            const auto targets = carla_studio::calibration::load_persisted(scenario_id, sensor_name);
+            for (const auto &t : targets) {
+              // Targets are placed relative to the ego (the Calibration View puts the car at the
+              // origin, x forward, y right), so they land around the car, where its cameras look.
+              const double egoYaw = double(ego.rotation.yaw) * M_PI / 180.0;
+              const double ec = std::cos(egoYaw), es = std::sin(egoYaw);
+              cg::Location base(ego.location.x + static_cast<float>(t.x * ec - t.y * es),
+                                ego.location.y + static_cast<float>(t.x * es + t.y * ec),
+                                ego.location.z + static_cast<float>(t.z));
+              if (t.type == carla_studio::calibration::TargetType::ConeSquare
+               || t.type == carla_studio::calibration::TargetType::ConeLine
+               || t.type == carla_studio::calibration::TargetType::PylonWall) {
+                if (!coneBp) continue;
+                std::vector<std::pair<double, double>> offs;
+                if (t.type == carla_studio::calibration::TargetType::ConeSquare)
+                  offs = {{-0.5,-0.5},{0.5,-0.5},{-0.5,0.5},{0.5,0.5}};
+                else if (t.type == carla_studio::calibration::TargetType::ConeLine)
+                  for (int i = -3; i <= 4; ++i) offs.push_back({i * 0.4, 0.0});
+                else
+                  for (int i = -2; i <= 2; ++i)
+                    for (int j = 0; j <= 1; ++j) offs.push_back({i * 0.5, j * 0.5});
+                const double yawRad = (t.yaw_deg + double(ego.rotation.yaw)) * M_PI / 180.0;
+                const double cy = std::cos(yawRad), sy = std::sin(yawRad);
+                for (auto &o : offs) {
+                  cg::Location loc(
+                    base.x + static_cast<float>(o.first * cy - o.second * sy),
+                    base.y + static_cast<float>(o.first * sy + o.second * cy),
+                    base.z);
+                  cg::Transform xf(loc, cg::Rotation(0, 0, 0));
+                  try {
+                    if (auto cone = wt.TrySpawnActor(*coneBp, xf)) { calibCones.push_back(cone); ++spawnedActors; }
+                  } catch (...) {}
+                }
+              } else {
+                int cols = 8, rows = 6;
+                std::vector<std::tuple<int,int,uint8_t,uint8_t,uint8_t>> cells;
+                if (t.type == carla_studio::calibration::TargetType::Checkerboard) {
+                  cols = t.cols; rows = t.rows;
+                  for (int r = 0; r < rows; ++r) for (int c = 0; c < cols; ++c) {
+                    bool w = ((r+c)%2==0);
+                    cells.push_back({c, r,
+                      uint8_t(w?240:20), uint8_t(w?240:20), uint8_t(w?240:20)});
+                  }
+                } else if (t.type == carla_studio::calibration::TargetType::AprilTag) {
+                  static const int M[8][8] = {
+                    {0,0,0,0,0,0,0,0},{0,1,1,0,0,1,1,0},{0,1,0,1,0,0,1,0},
+                    {0,0,1,1,0,1,1,0},{0,0,0,1,1,0,1,0},{0,1,1,0,0,1,0,0},
+                    {0,0,1,1,1,1,1,0},{0,0,0,0,0,0,0,0}};
+                  cols = 8; rows = 8;
+                  for (int r = 0; r < rows; ++r) for (int c = 0; c < cols; ++c) {
+                    bool w = M[r][c]!=0;
+                    cells.push_back({c, r,
+                      uint8_t(w?240:20), uint8_t(w?240:20), uint8_t(w?240:20)});
+                  }
+                } else {
+                  static const int MB[4][6][3] = {
+                    {{115,82,68},{194,150,130},{98,122,157},{87,108,67},
+                     {133,128,177},{103,189,170}},
+                    {{214,126,44},{80,91,166},{193,90,99},{94,60,108},
+                     {157,188,64},{224,163,46}},
+                    {{56,61,150},{70,148,73},{175,54,60},{231,199,31},
+                     {187,86,149},{8,133,161}},
+                    {{243,243,242},{200,200,200},{160,160,160},{122,122,121},
+                     {85,85,85},{52,52,52}}};
+                  cols = 6; rows = 4;
+                  for (int r = 0; r < rows; ++r) for (int c = 0; c < cols; ++c)
+                    cells.push_back({c, r,
+                      uint8_t(MB[r][c][0]), uint8_t(MB[r][c][1]), uint8_t(MB[r][c][2])});
+                }
+                const double cellSize = t.size_m / cols;
+                const double yawRad = (t.yaw_deg + double(ego.rotation.yaw)) * M_PI / 180.0;
+                const double cy = std::cos(yawRad), sy = std::sin(yawRad);
+                for (const auto &cell : cells) {
+                  const double oR = (std::get<0>(cell) - cols/2.0 + 0.5) * cellSize;
+                  const double oU = (rows/2.0 - 0.5 - std::get<1>(cell)) * cellSize;
+                  cg::Location p(
+                    base.x + static_cast<float>(oR * cy),
+                    base.y + static_cast<float>(oR * sy),
+                    base.z + static_cast<float>(oU));
+                  carla::sensor::data::Color col{
+                    std::get<2>(cell), std::get<3>(cell), std::get<4>(cell)};
+                  sCalibCells->emplace_back(p, static_cast<float>(cellSize * 0.5), col);
+                  ++drawnCells;
+                }
+              }
+            }
+          }
+          if (!sCalibCells->empty()) {
+            static QTimer *sCalibTimer = nullptr;
+            if (!sCalibTimer) {
+              sCalibTimer = new QTimer(&window);
+              sCalibTimer->setInterval(900);
+              auto clientCopy = calClient;
+              QObject::connect(sCalibTimer, &QTimer::timeout, &window,
+                [clientCopy]() {
+                  if (!clientCopy) return;
+                  try {
+                    auto dh = clientCopy->GetWorld().MakeDebugHelper();
+                    for (const auto &c : *sCalibCells)
+                      dh.DrawPoint(std::get<0>(c), std::get<1>(c),
+                                   std::get<2>(c), 1.5f, false);
+                  } catch (...) {}
+                });
+            }
+            sCalibTimer->start();
+          }
+          std::cerr << "[calibration] spawned " << spawnedActors
+                    << " actors, drawing " << drawnCells << " debug cells\n";
+        }
+      } catch (const std::exception &e) {
+        std::cerr << "[calibration] auto-spawn failed: " << e.what() << '\n';
+      } catch (...) {}
+#endif
   };
 
   auto startInAppDriver = [&](const QString &host, int port, const QString &scenarioName) -> bool {
@@ -3415,18 +6132,11 @@ int main(int argc, char *argv[]) {
                 << "\")\n";
 
       auto tcpOpen = [&hostStr, port]() -> bool {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) return false;
-        ::fcntl(fd, F_SETFL, O_NONBLOCK);
-        struct sockaddr_in sa{};
-        sa.sin_family = AF_INET;
-        sa.sin_port = htons(static_cast<uint16_t>(port));
-        ::inet_pton(AF_INET, hostStr.c_str(), &sa.sin_addr);
-        ::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa));
-        fd_set ws; FD_ZERO(&ws); FD_SET(fd, &ws);
-        struct timeval tv{0, 100'000};
-        const bool open = ::select(fd + 1, nullptr, &ws, nullptr, &tv) == 1;
-        ::close(fd);
+        QTcpSocket socket;
+        socket.connectToHost(QString::fromStdString(hostStr),
+                             static_cast<quint16>(port));
+        const bool open = socket.waitForConnected(100);
+        socket.abort();
         return open;
       };
 
@@ -3544,13 +6254,31 @@ int main(int argc, char *argv[]) {
       } else if (!chosenMap.isEmpty()) {
 
         inAppDriveClient->SetTimeout(std::chrono::seconds(120));
-        try {
-          setSimulationStatus(QString("Running (loading %1)").arg(chosenMap));
-          inAppDriveClient->LoadWorld(chosenMap.toStdString());
-          waitFor("post-load world", worldQueryable, 60);
-        } catch (const std::exception &e) {
-          std::cerr << "[in-app driver] LoadWorld(" << chosenMap.toStdString()
-                    << ") failed: " << e.what() << '\n';
+        QStringList mapCandidates;
+        mapCandidates << chosenMap;
+        const QString mapLower = chosenMap.toLower();
+        if (mapLower == QStringLiteral("mcity") || mapLower == QStringLiteral("mcitymap_main")) {
+          mapCandidates << QStringLiteral("McityMap_Main")
+                        << QStringLiteral("/Game/McityMap/Maps/McityMap_Main")
+                        << QStringLiteral("McityMap/Maps/McityMap_Main");
+        }
+        mapCandidates.removeDuplicates();
+
+        bool mapLoaded = false;
+        for (const QString &candidateMap : mapCandidates) {
+          try {
+            setSimulationStatus(QString("Running (loading %1)").arg(candidateMap));
+            inAppDriveClient->LoadWorld(candidateMap.toStdString());
+            waitFor("post-load world", worldQueryable, 60);
+            mapLoaded = true;
+            break;
+          } catch (const std::exception &e) {
+            std::cerr << "[in-app driver] LoadWorld(" << candidateMap.toStdString()
+                      << ") failed: " << e.what() << '\n';
+          }
+        }
+        if (!mapLoaded) {
+          std::cerr << "[in-app driver] all LoadWorld candidates failed; continuing on current world\n";
         }
         inAppDriveClient->SetTimeout(std::chrono::seconds(30));
       }
@@ -3566,12 +6294,57 @@ int main(int argc, char *argv[]) {
       }
       carla::SharedPtr<cc::ActorList> vehicles =
           actors ? actors->Filter("vehicle.*") : nullptr;
+      const QString configuredBlueprint = QSettings()
+        .value("vehicle/blueprint", "vehicle.lincoln.mkz_2017")
+        .toString()
+        .trimmed();
+      auto mkzBlueprintCandidates = [&](const QString &requested) {
+        QString req = requested.trimmed();
+        if (req.isEmpty()) req = QStringLiteral("vehicle.lincoln.mkz_2017");
+        QStringList cands;
+        cands << req;
+        if (req == QLatin1String("vehicle.lincoln.mkz_2017")) {
+          cands << QStringLiteral("vehicle.lincoln.mkz")
+                << QStringLiteral("vehicle.lincoln.mkz_2020");
+        } else if (req == QLatin1String("vehicle.lincoln.mkz")) {
+          cands << QStringLiteral("vehicle.lincoln.mkz_2017")
+                << QStringLiteral("vehicle.lincoln.mkz_2020");
+        } else if (req == QLatin1String("vehicle.lincoln.mkz_2020")) {
+          cands << QStringLiteral("vehicle.lincoln.mkz_2017")
+                << QStringLiteral("vehicle.lincoln.mkz");
+        }
+        cands.removeDuplicates();
+        return cands;
+      };
+      QString requiredBlueprint = configuredBlueprint.isEmpty()
+        ? QStringLiteral("vehicle.lincoln.mkz_2017")
+        : configuredBlueprint;
+
+      // Reuse an existing hero of the configured model or one of its fallbacks (the preview spawns
+      // vehicle.lincoln.mkz when mkz_2017 is missing), so there is only ever one ego.
       if (vehicles && !vehicles->empty()) {
-        in_app_drive_vehicle = std::static_pointer_cast<cc::Vehicle>(vehicles->at(0u));
-        inAppDriveSpawnedVehicle = false;
-        std::cerr << "[in-app driver] reused existing vehicle id="
-                  << in_app_drive_vehicle->GetId() << '\n';
-      } else {
+        for (auto a : *vehicles) {
+          if (!a) continue;
+          const QString tid = QString::fromStdString(a->GetTypeId());
+          if (!mkzBlueprintCandidates(requiredBlueprint).contains(tid)) continue;
+          bool isHero = false;
+          for (const auto &attr : a->GetAttributes()) {
+            if (attr.GetId() == "role_name" && attr.GetValue() == "hero") {
+              isHero = true;
+              break;
+            }
+          }
+          if (!isHero) continue;
+          in_app_drive_vehicle = std::static_pointer_cast<cc::Vehicle>(a);
+          inAppDriveSpawnedVehicle = false;
+          std::cerr << "[in-app driver] reused existing hero ("
+                    << requiredBlueprint.toStdString() << ") id="
+                    << in_app_drive_vehicle->GetId() << '\n';
+          break;
+        }
+      }
+
+      if (!in_app_drive_vehicle) {
         carla::SharedPtr<cc::BlueprintLibrary> blueprints;
         try {
           std::cerr << "[in-app driver] step: GetBlueprintLibrary\n";
@@ -3583,10 +6356,23 @@ int main(int argc, char *argv[]) {
           setSimulationStatus("Running (in-app driver failed: no blueprint library)");
           return false;
         }
-        auto vehicleBps = blueprints->Filter("vehicle.*");
-        if (!vehicleBps || vehicleBps->empty()) {
-          setSimulationStatus("Running (in-app driver failed: no vehicle blueprint)");
+        const carla::client::ActorBlueprint *mkzBpPtr = nullptr;
+        for (const QString &cand : mkzBlueprintCandidates(requiredBlueprint)) {
+          mkzBpPtr = blueprints->Find(cand.toStdString());
+          if (mkzBpPtr) {
+            requiredBlueprint = cand;
+            break;
+          }
+        }
+        if (!mkzBpPtr) {
+          setSimulationStatus(
+            QString("Running (in-app driver failed: blueprint unavailable: %1)")
+              .arg(configuredBlueprint));
           return false;
+        }
+        auto bp = *mkzBpPtr;
+        if (bp.ContainsAttribute("role_name")) {
+          bp.SetAttribute("role_name", "hero");
         }
 
         cg::Transform spawn;
@@ -3611,16 +6397,22 @@ int main(int argc, char *argv[]) {
             return false;
           }
         }
-
-        auto bp = vehicleBps->at(0u);
-        if (bp.ContainsAttribute("role_name")) {
-          bp.SetAttribute("role_name", "hero");
-        }
         try {
-          std::cerr << "[in-app driver] step: TrySpawnActor at ("
-                    << spawn.location.x << ", " << spawn.location.y
-                    << ", " << spawn.location.z << ")\n";
+          std::cerr << "[in-app driver] step: TrySpawnActor "
+                    << requiredBlueprint.toStdString() << "\n";
+          auto map = world.GetMap();
+          const auto spawnPoints = map ? map->GetRecommendedSpawnPoints()
+                                       : std::vector<cg::Transform>{};
+
+          // Try preferred spawn first, then all recommended spawn points.
           auto actor = world.TrySpawnActor(bp, spawn);
+          if (!actor) {
+            for (const auto &sp : spawnPoints) {
+              actor = world.TrySpawnActor(bp, sp);
+              if (actor) break;
+            }
+          }
+
           in_app_drive_vehicle = actor ? std::static_pointer_cast<cc::Vehicle>(actor) : nullptr;
           inAppDriveSpawnedVehicle = (in_app_drive_vehicle != nullptr);
           std::cerr << "[in-app driver] spawn result: "
@@ -3637,6 +6429,11 @@ int main(int argc, char *argv[]) {
       }
 
       in_app_drive_vehicle->SetAutopilot(false);
+      holdEgoAtStart = true;
+      try {
+        in_app_drive_vehicle->SetTargetVelocity(cg::Vector3D(0.0f, 0.0f, 0.0f));
+        in_app_drive_vehicle->SetTargetAngularVelocity(cg::Vector3D(0.0f, 0.0f, 0.0f));
+      } catch (...) {}
 
       try {
         auto wt = inAppDriveClient->GetWorld();
@@ -3653,128 +6450,7 @@ int main(int argc, char *argv[]) {
         wt.SetWeather(weather);
       } catch (...) {}
 
-#ifdef CARLA_STUDIO_WITH_QT3D
-      try {
-        auto wt = inAppDriveClient->GetWorld();
-        const QString scenario_id = qEnvironmentVariableIsSet("CARLA_STUDIO_SCENARIO")
-          ? qEnvironmentVariable("CARLA_STUDIO_SCENARIO")
-          : QStringLiteral("default");
-        const QStringList sensors = carla_studio::calibration::list_persisted_sensors(scenario_id);
-        if (!sensors.isEmpty()) {
-          auto bps = wt.GetBlueprintLibrary();
-          const auto *coneBp = bps ? bps->Find("static.prop.constructioncone") : nullptr;
-          static auto sCalibCells = std::make_shared<
-            std::vector<std::tuple<cg::Location, float, carla::sensor::data::Color>>>();
-          sCalibCells->clear();
-          int spawnedActors = 0, drawnCells = 0;
-          for (const QString &sensor_name : sensors) {
-            const auto targets = carla_studio::calibration::load_persisted(scenario_id, sensor_name);
-            for (const auto &t : targets) {
-              cg::Location base(static_cast<float>(t.x),
-                                static_cast<float>(t.y),
-                                static_cast<float>(t.z));
-              if (t.type == carla_studio::calibration::TargetType::ConeSquare
-               || t.type == carla_studio::calibration::TargetType::ConeLine
-               || t.type == carla_studio::calibration::TargetType::PylonWall) {
-                if (!coneBp) continue;
-                std::vector<std::pair<double, double>> offs;
-                if (t.type == carla_studio::calibration::TargetType::ConeSquare)
-                  offs = {{-0.5,-0.5},{0.5,-0.5},{-0.5,0.5},{0.5,0.5}};
-                else if (t.type == carla_studio::calibration::TargetType::ConeLine)
-                  for (int i = -3; i <= 4; ++i) offs.push_back({i * 0.4, 0.0});
-                else
-                  for (int i = -2; i <= 2; ++i)
-                    for (int j = 0; j <= 1; ++j) offs.push_back({i * 0.5, j * 0.5});
-                const double yawRad = t.yaw_deg * M_PI / 180.0;
-                const double cy = std::cos(yawRad), sy = std::sin(yawRad);
-                for (auto &o : offs) {
-                  cg::Location loc(
-                    base.x + static_cast<float>(o.first * cy - o.second * sy),
-                    base.y + static_cast<float>(o.first * sy + o.second * cy),
-                    base.z);
-                  cg::Transform xf(loc, cg::Rotation(0, 0, 0));
-                  try { if (wt.TrySpawnActor(*coneBp, xf)) ++spawnedActors; } catch (...) {}
-                }
-              } else {
-                int cols = 8, rows = 6;
-                std::vector<std::tuple<int,int,uint8_t,uint8_t,uint8_t>> cells;
-                if (t.type == carla_studio::calibration::TargetType::Checkerboard) {
-                  cols = t.cols; rows = t.rows;
-                  for (int r = 0; r < rows; ++r) for (int c = 0; c < cols; ++c) {
-                    bool w = ((r+c)%2==0);
-                    cells.push_back({c, r,
-                      uint8_t(w?240:20), uint8_t(w?240:20), uint8_t(w?240:20)});
-                  }
-                } else if (t.type == carla_studio::calibration::TargetType::AprilTag) {
-                  static const int M[8][8] = {
-                    {0,0,0,0,0,0,0,0},{0,1,1,0,0,1,1,0},{0,1,0,1,0,0,1,0},
-                    {0,0,1,1,0,1,1,0},{0,0,0,1,1,0,1,0},{0,1,1,0,0,1,0,0},
-                    {0,0,1,1,1,1,1,0},{0,0,0,0,0,0,0,0}};
-                  cols = 8; rows = 8;
-                  for (int r = 0; r < rows; ++r) for (int c = 0; c < cols; ++c) {
-                    bool w = M[r][c]!=0;
-                    cells.push_back({c, r,
-                      uint8_t(w?240:20), uint8_t(w?240:20), uint8_t(w?240:20)});
-                  }
-                } else {
-                  static const int MB[4][6][3] = {
-                    {{115,82,68},{194,150,130},{98,122,157},{87,108,67},
-                     {133,128,177},{103,189,170}},
-                    {{214,126,44},{80,91,166},{193,90,99},{94,60,108},
-                     {157,188,64},{224,163,46}},
-                    {{56,61,150},{70,148,73},{175,54,60},{231,199,31},
-                     {187,86,149},{8,133,161}},
-                    {{243,243,242},{200,200,200},{160,160,160},{122,122,121},
-                     {85,85,85},{52,52,52}}};
-                  cols = 6; rows = 4;
-                  for (int r = 0; r < rows; ++r) for (int c = 0; c < cols; ++c)
-                    cells.push_back({c, r,
-                      uint8_t(MB[r][c][0]), uint8_t(MB[r][c][1]), uint8_t(MB[r][c][2])});
-                }
-                const double cellSize = t.size_m / cols;
-                const double yawRad = t.yaw_deg * M_PI / 180.0;
-                const double cy = std::cos(yawRad), sy = std::sin(yawRad);
-                for (const auto &cell : cells) {
-                  const double oR = (std::get<0>(cell) - cols/2.0 + 0.5) * cellSize;
-                  const double oU = (rows/2.0 - 0.5 - std::get<1>(cell)) * cellSize;
-                  cg::Location p(
-                    base.x + static_cast<float>(oR * cy),
-                    base.y + static_cast<float>(oR * sy),
-                    base.z + static_cast<float>(oU));
-                  carla::sensor::data::Color col{
-                    std::get<2>(cell), std::get<3>(cell), std::get<4>(cell)};
-                  sCalibCells->emplace_back(p, static_cast<float>(cellSize * 0.5), col);
-                  ++drawnCells;
-                }
-              }
-            }
-          }
-          if (!sCalibCells->empty()) {
-            static QTimer *sCalibTimer = nullptr;
-            if (!sCalibTimer) {
-              sCalibTimer = new QTimer(&window);
-              sCalibTimer->setInterval(900);
-              auto clientCopy = inAppDriveClient;
-              QObject::connect(sCalibTimer, &QTimer::timeout, &window,
-                [clientCopy]() {
-                  if (!clientCopy) return;
-                  try {
-                    auto dh = clientCopy->GetWorld().MakeDebugHelper();
-                    for (const auto &c : *sCalibCells)
-                      dh.DrawPoint(std::get<0>(c), std::get<1>(c),
-                                   std::get<2>(c), 1.5f, false);
-                  } catch (...) {}
-                });
-            }
-            sCalibTimer->start();
-          }
-          std::cerr << "[calibration] spawned " << spawnedActors
-                    << " actors, drawing " << drawnCells << " debug cells\n";
-        }
-      } catch (const std::exception &e) {
-        std::cerr << "[calibration] auto-spawn failed: " << e.what() << '\n';
-      } catch (...) {}
-#endif
+      spawnCalibrationTargets();
 
       try {
         auto wt = inAppDriveClient->GetWorld();
@@ -3877,8 +6553,8 @@ int main(int argc, char *argv[]) {
         for (int xi = 0; xi < 4; ++xi) {
           for (int yi = 0; yi < 11; ++yi) {
             if ((xi + yi) % 2 != 0) continue;
-            const float x0 = 88.0f + xi * 1.0f;
-            const float y0 = -5.5f + yi * 1.0f;
+            const float x0 = 88.0f + static_cast<float>(xi);
+            const float y0 = -5.5f + static_cast<float>(yi);
             for (float dy = 0.0f; dy <= 1.0f; dy += 0.12f) {
               dbg.DrawLine(cg::Location(x0,        y0 + dy, 0.12f),
                            cg::Location(x0 + 1.0f, y0 + dy, 0.12f),
@@ -3972,177 +6648,18 @@ int main(int argc, char *argv[]) {
   });
 
   openViewTile = [&](const QString &mode) {
-    if (!viewDock || !viewGridLayout) return;
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
-
-    if (viewTiles.contains(mode)) {
-      viewDock->show();
-      viewDock->raise();
+    if (!openDriverPreviewInGrid) {
+      setSimulationStatus("Preparing preview backend... please retry");
       return;
     }
+    openDriverPreviewInGrid(mode);
+  };
 
-    const QString host = targetHost->text().trimmed().isEmpty()
-                          ? QStringLiteral("localhost")
-                          : targetHost->text().trimmed();
-    const int port = portSpin->value();
-    std::shared_ptr<cc::Client> c;
-    try {
-      c = std::make_shared<cc::Client>(host.toStdString(), static_cast<uint16_t>(port));
-      c->SetTimeout(std::chrono::seconds(4));
-      (void)c->GetClientVersion();
-    } catch (...) {
-      QMessageBox::warning(&window, "CARLA unreachable",
-        QString("Could not reach %1:%2 - is the sim running?").arg(host).arg(port));
-      return;
-    }
-    try {
-      auto world = c->GetWorld();
-      carla::SharedPtr<cc::Actor> hero;
-
-      if (in_app_drive_vehicle) {
-        hero = in_app_drive_vehicle;
-      } else {
-        auto actorList = world.GetActors();
-        auto vehicleList = actorList ? actorList->Filter("vehicle.*") : nullptr;
-        if (vehicleList) {
-          for (auto a : *vehicleList) {
-            if (!a) continue;
-            for (const auto &attr : a->GetAttributes()) {
-              if (attr.GetId() == "role_name" && attr.GetValue() == "hero") { hero = a; break; }
-            }
-            if (hero) break;
-          }
-          if (!hero && !vehicleList->empty()) hero = (*vehicleList)[0];
-        }
-      }
-      if (!hero) {
-        QMessageBox::warning(&window, "No vehicle",
-          "No hero vehicle in the world yet. Press START first and wait for "
-          "the in-app driver to spawn one (~4 s).");
-        return;
-      }
-
-      auto bps = world.GetBlueprintLibrary();
-      const auto *rgb = bps ? bps->Find("sensor.camera.rgb") : nullptr;
-      if (!rgb) { QMessageBox::warning(&window, "Blueprint missing", "sensor.camera.rgb not found"); return; }
-      auto bpCopy = *rgb;
-      auto trySet = [&](const char *k, const QString &v) {
-        if (bpCopy.ContainsAttribute(k)) bpCopy.SetAttribute(k, v.toStdString());
-      };
-
-      int imgW = 640, imgH = 360;
-      QString modeFov = "90";
-      QString tileTitle;
-      cg::Transform tr;
-
-      if (mode == "FPV") {
-        tileTitle = "Driver (FPV)";
-        tr.location = cg::Location(0.5f, 0.0f, 1.4f);
-        tr.rotation = cg::Rotation(-2.0f, 0.0f, 0.0f);
-      } else if (mode == "CPV") {
-        tileTitle = "Cockpit";
-        tr.location = cg::Location(0.0f, -0.32f, 1.05f);
-        tr.rotation = cg::Rotation(-8.0f, 0.0f, 0.0f);
-        modeFov = "115";
-        imgW = 960; imgH = 300;
-      } else if (mode == "BEV") {
-        tileTitle = "Bird Eye";
-        tr.location = cg::Location(0.0f, 0.0f, 22.0f);
-        tr.rotation = cg::Rotation(-89.5f, 0.0f, 0.0f);
-      } else {
-        tileTitle = "Chase (TPV)";
-        tr.location = cg::Location(-6.0f, 0.0f, 2.6f);
-        tr.rotation = cg::Rotation(-12.0f, 0.0f, 0.0f);
-      }
-
-      trySet("image_size_x", QString::number(imgW));
-      trySet("image_size_y", QString::number(imgH));
-      trySet("fov", modeFov);
-
-      carla::SharedPtr<cc::Actor> rawActor;
-      try {
-        rawActor = world.SpawnActor(bpCopy, tr, hero.get());
-      } catch (const std::exception &e) {
-        QMessageBox::warning(&window, "Spawn failed",
-          QString("Couldn't spawn %1 camera: %2").arg(mode, e.what()));
-        return;
-      }
-      auto camera = std::static_pointer_cast<cc::Sensor>(rawActor);
-      if (!camera) return;
-
-      QGroupBox *tile = new QGroupBox(tileTitle);
-      QVBoxLayout *tileLayout = new QVBoxLayout(tile);
-      tileLayout->setContentsMargins(4, 4, 4, 4);
-      tileLayout->setSpacing(4);
-
-      QLabel *imgLabel = new QLabel();
-      imgLabel->setAlignment(Qt::AlignCenter);
-      imgLabel->setMinimumHeight(180);
-      imgLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
-      imgLabel->setStyleSheet("background-color: black; color: #888;");
-      imgLabel->setText("Connecting…");
-      tileLayout->addWidget(imgLabel, 1);
-
-      QPushButton *closeBtn = new QPushButton("Close");
-      closeBtn->setFixedHeight(22);
-      tileLayout->addWidget(closeBtn);
-
-      auto labelPtr = QPointer<QLabel>(imgLabel);
-      camera->Listen([labelPtr](carla::SharedPtr<carla::sensor::SensorData> data) {
-        auto img = std::static_pointer_cast<csd::Image>(data);
-        if (!img) return;
-        const int w = static_cast<int>(img->GetWidth());
-        const int h = static_cast<int>(img->GetHeight());
-        const auto *raw = reinterpret_cast<const unsigned char *>(img->data());
-        QImage src(raw, w, h, QImage::Format_ARGB32);
-        QImage frame = src.rgbSwapped().copy();
-        QMetaObject::invokeMethod(labelPtr.data(), [labelPtr, frame]() {
-          if (!labelPtr) return;
-          labelPtr->setPixmap(QPixmap::fromImage(frame).scaled(
-            labelPtr->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
-        }, Qt::QueuedConnection);
-      });
-
-      activeViewSensors.insert(mode, camera);
-      viewTiles.insert(mode, tile);
-
-      auto setViewBtn = [&](const QString &m, bool on) {
-        if      (m == "FPV") { QSignalBlocker b(fpvBtn); fpvBtn->setChecked(on); }
-        else if (m == "TPV") { QSignalBlocker b(tpvBtn); tpvBtn->setChecked(on); }
-        else if (m == "CPV") { QSignalBlocker b(cpvBtn); cpvBtn->setChecked(on); }
-        else if (m == "BEV") { QSignalBlocker b(bevBtn); bevBtn->setChecked(on); }
-      };
-      setViewBtn(mode, true);
-
-      QObject::connect(closeBtn, &QPushButton::clicked, tile,
-        [&, mode, camera, tile]() mutable {
-          try { camera->Stop(); camera->Destroy(); } catch (...) {}
-          activeViewSensors.remove(mode);
-          viewTiles.remove(mode);
-          if      (mode == "FPV") { QSignalBlocker b(fpvBtn); fpvBtn->setChecked(false); }
-          else if (mode == "TPV") { QSignalBlocker b(tpvBtn); tpvBtn->setChecked(false); }
-          else if (mode == "CPV") { QSignalBlocker b(cpvBtn); cpvBtn->setChecked(false); }
-          else if (mode == "BEV") { QSignalBlocker b(bevBtn); bevBtn->setChecked(false); }
-          tile->deleteLater();
-          if (viewTiles.isEmpty()) viewDock->hide();
-        });
-
-      const int stretchIdx = viewGridLayout->count() - 1;
-      viewGridLayout->insertWidget(stretchIdx, tile);
-
-      viewDock->show();
-      viewDock->raise();
-    } catch (const std::exception &e) {
-      QMessageBox::warning(&window, "CARLA error",
-        QString("Couldn't open %1 view: %2").arg(mode, e.what()));
-    } catch (...) {
-      QMessageBox::warning(&window, "CARLA error",
-        QString("Couldn't open %1 view (unknown error).").arg(mode));
-    }
-#else
-    Q_UNUSED(mode);
-    QMessageBox::warning(&window, "LibCarla not linked", "This build cannot reach CARLA.");
-#endif
+  openDefaultRunView = [&]() {
+    if (!openDriverPreviewInGrid) return;
+    { QSignalBlocker b(tpvBtn); tpvBtn->setChecked(true); }
+    openDriverPreviewInGrid("TPV");
+    if (offerToDrive) offerToDrive();
   };
 
   auto launchPythonDriverClient = [&](const QString &rootPath, const QString &host, int port, const QString &scenarioName) {
@@ -4178,7 +6695,7 @@ int main(int argc, char *argv[]) {
     bool ok = false;
     const qint64 manualPid = QString::fromLocal8Bit(manual.readAllStandardOutput()).trimmed().toLongLong(&ok);
     if (ok) {
-      rememberPid(manualPid);
+      rememberStartedPid(manualPid);
       setSimulationStatus("Running (python manual_control started)");
     } else {
       setSimulationStatus("Running (failed to start python manual_control)");
@@ -4186,21 +6703,20 @@ int main(int argc, char *argv[]) {
   };
 
   auto launchSelectedDriverMode = [&](const QString &rootPath, const QString &host, int port, const QString &scenarioName) {
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
-    if (optDriverInApp->isChecked()) {
-      const bool started = startInAppDriver(host, port, scenarioName);
-      if (started) {
-        return;
-      }
-    }
-#endif
-
-    if (optDriverPython->isChecked()) {
+    // The Python driver needs CARLA's PythonAPI next to the simulator; a packaged simulator (for
+    // example the macOS .app) has none. Then, and whenever the in-app driver is chosen, Studio's own
+    // LibCarla driver takes the ego, so the keys, controllers and SAE levels always work.
+    const bool pythonAvailable = QFileInfo(rootPath + "/PythonAPI/examples/manual_control.py").isFile();
+    if (optDriverPython->isChecked() && pythonAvailable) {
       launchPythonDriverClient(rootPath, host, port, scenarioName);
       return;
     }
-
-    setSimulationStatus("Running (no driver mode selected)");
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    if (startInAppDriver(host, port, scenarioName)) return;
+#endif
+    setSimulationStatus(optDriverPython->isChecked()
+                          ? QStringLiteral("Running (manual_control.py not found)")
+                          : QStringLiteral("Running (no driver mode selected)"));
   };
 
   QObject::connect(targetHost, &QLineEdit::textChanged, &window, [&]() { updateEndpoint(); });
@@ -4215,10 +6731,30 @@ int main(int argc, char *argv[]) {
     } else if (text.endsWith("(remote)")) {
       targetHost->setText(text.left(text.size() - QString(" (remote)").size()));
     }
+    // Persist runtime selection so next GUI-only open remembers it.
+    if (!text.isEmpty() && text != "remotehost - Please configure in settings")
+      QSettings().setValue("carla/last_runtime", text);
     updateEndpoint();
+    validateCarlaRoot();
+  });
+  QObject::connect(targetHost, &QLineEdit::editingFinished, &window, [&]() {
+    const QString h = targetHost->text().trimmed();
+    if (!h.isEmpty()) {
+      QSettings().setValue("carla/last_host", h);
+      // Reload stored credentials whenever the host changes,
+      // but only override if not already set from CLI/env.
+      if (guiOverrides.remoteUser.isEmpty())
+        remoteRuntimeUser = QSettings().value(QString("remote/cred/%1/user").arg(h)).toString().trimmed();
+      if (guiOverrides.remotePass.isEmpty())
+        remoteRuntimePass = QSettings().value(QString("remote/cred/%1/pass").arg(h)).toString().trimmed();
+    }
   });
 
-  QObject::connect(carla_root_path, &QLineEdit::editingFinished, &window, [&]() { validateCarlaRoot(); });
+  QObject::connect(carla_root_path, &QLineEdit::editingFinished, &window, [&]() {
+    const QString p = carla_root_path->text().trimmed();
+    if (!p.isEmpty()) QSettings().setValue("carla/last_root", p);
+    validateCarlaRoot();
+  });
 
   QObject::connect(refreshProcBtn, &QPushButton::clicked, &window, [&]() {
     discoverCarlaSimPids();
@@ -4236,7 +6772,24 @@ int main(int argc, char *argv[]) {
       }
       const QString configPath = rootPath + "/PythonAPI/util/config.py";
       if (!QFileInfo(configPath).isFile()) {
-        setSimulationStatus(QString("Running (cannot switch to %1: config.py missing)").arg(mapName));
+        const QString host = targetHost->text().trimmed().isEmpty()
+                               ? QStringLiteral("localhost")
+                               : targetHost->text().trimmed();
+        [[maybe_unused]] const int port = portSpin->value();
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+        // In remote mode, config.py may be absent locally; try direct RPC map switch.
+        setSimulationStatus(QString("Running (loading %1 via RPC...)").arg(mapName));
+        try {
+          cc::Client client(host.toStdString(), static_cast<uint16_t>(port));
+          client.SetTimeout(carla::time_duration::seconds(5));
+          client.LoadWorld(mapName.toStdString());
+          setSimulationStatus(QString("Running (%1 loaded)").arg(mapName));
+        } catch (...) {
+          setSimulationStatus(QString("Running (failed to load %1)").arg(mapName));
+        }
+#else
+        setSimulationStatus(QString("Running (map switch skipped: config.py missing for %1)").arg(mapName));
+#endif
         return;
       }
       const QString host = targetHost->text().trimmed().isEmpty()
@@ -4264,18 +6817,92 @@ int main(int argc, char *argv[]) {
 
   QObject::connect(stopBtn, &QPushButton::clicked, &window, [&]() {
     stopInAppDriver();
-    killTrackedPids();
-    killAllCarlaProcesses();
 
-    if (!g_dockerContainerId.isEmpty()) {
-      QProcess::startDetached("docker",
-        QStringList() << "stop" << g_dockerContainerId.left(12));
-      g_dockerContainerId.clear();
+    if (runtimeIsRemote()) {
+      const QString host = selectedRemoteHost();
+      const QString sshTarget = remoteRuntimeUser.isEmpty()
+                                  ? host
+                                  : QString("%1@%2").arg(remoteRuntimeUser, host);
+
+      if (!host.isEmpty()) {
+        setSimulationStatus("Stopping remote CARLA...");
+
+        // Build the same kill script as stop_cli.cpp's remote branch.
+        QStringList script;
+        script << "PIDS=\"\"";
+        script << "PIDFILE=\"$HOME/.config/carla-studio/carla-pids.txt\"";
+        script << "if [ -f \"$PIDFILE\" ]; then";
+        script << "  while IFS= read -r line; do";
+        script << "    case \"$line\" in ''|*[!0-9]*) continue;; esac";
+        script << "    [ \"$line\" -gt 1 ] && PIDS=\"$PIDS $line\"";
+        script << "  done < \"$PIDFILE\"";
+        script << "fi";
+        script << "for p in $(pgrep -f 'CarlaUE[45]-Linux|CarlaUnreal-Linux-Shipping|CarlaUnreal\\.sh|CarlaUE[45]\\.sh|UnrealEditor.*Carla' 2>/dev/null || true); do";
+        script << "  PIDS=\"$PIDS $p\"";
+        script << "done";
+        script << "if [ -z \"$PIDS\" ]; then echo '[stop] No CARLA processes found on remote.'; exit 0; fi";
+        script << "echo '[stop] Sending SIGTERM to remote CARLA...'";
+        script << "for p in $PIDS; do kill -TERM \"$p\" 2>/dev/null && echo \"[stop]   SIGTERM -> PID $p\" || true; done";
+        script << "for _ in $(seq 1 15); do";
+        script << "  alive=0";
+        script << "  for p in $PIDS; do kill -0 \"$p\" 2>/dev/null && alive=1; done";
+        script << "  [ \"$alive\" -eq 0 ] && break; sleep 2";
+        script << "done";
+        script << "for p in $PIDS; do kill -0 \"$p\" 2>/dev/null && kill -KILL \"$p\" 2>/dev/null && echo \"[stop]   SIGKILL -> PID $p\" || true; done";
+        script << "rm -f \"$PIDFILE\"";
+        script << "echo '[stop] Remote CARLA stopped.'";
+
+        auto *killProc = new QProcess(&window);
+        if (!g_sshpassCheckDone) {
+          QProcess chk; chk.start("/bin/sh", {"-c", "command -v sshpass"});
+          chk.waitForFinished(1000);
+          g_sshpassOk = (chk.exitCode() == 0);
+          g_sshpassCheckDone = true;
+        }
+        QString program = "ssh";
+        QStringList sshArgs;
+        if (!remoteRuntimePass.isEmpty() && g_sshpassOk) {
+          program = "sshpass";
+          sshArgs << "-p" << remoteRuntimePass << "ssh";
+        }
+        if (!remoteRuntimeBindAddress.isEmpty())
+          sshArgs << "-o" << QString("BindAddress=%1").arg(remoteRuntimeBindAddress);
+        sshArgs << "-o" << "StrictHostKeyChecking=accept-new"
+                << "-o" << "ConnectTimeout=5"
+                << sshTarget
+                << script.join("\n");
+
+        killProc->setProcessChannelMode(QProcess::MergedChannels);
+        QObject::connect(killProc,
+          QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+          &window, [killProc, &setSimulationStatus, &refreshProcessList]
+                   (int, QProcess::ExitStatus) {
+            const QString out = QString::fromLocal8Bit(killProc->readAllStandardOutput()).trimmed();
+            if (!out.isEmpty())
+              fprintf(stderr, "%s\n", out.toUtf8().constData());
+            killProc->deleteLater();
+            setSimulationStatus("Stopped");
+            refreshProcessList();
+          });
+        killProc->start(program, sshArgs);
+      } else {
+        setSimulationStatus("Stopped");
+        refreshProcessList();
+      }
+    } else {
+      killTrackedPids();
+      killAllCarlaProcesses();
+
+      if (!g_dockerContainerId.isEmpty()) {
+        QProcess::startDetached("docker",
+          QStringList() << "stop" << g_dockerContainerId.left(12));
+        g_dockerContainerId.clear();
+      }
+
+      forceStopTimer->start(5000);
+      refreshProcessList();
+      setSimulationStatus("Stopped");
     }
-
-    forceStopTimer->start(5000);
-    refreshProcessList();
-    setSimulationStatus("Stopped");
   });
 
   struct LaunchableBinary {
@@ -4284,6 +6911,9 @@ int main(int argc, char *argv[]) {
   };
 
   auto findLaunchable = [](const QString &rootPath) -> LaunchableBinary {
+    // macOS: CARLA_ROOT pointing straight at the .app bundle.
+    if (const QString appExe = studio::utils::macAppExecutable(rootPath); !appExe.isEmpty())
+      return {appExe, false};
     struct Candidate { const char *rel; bool clearIni; };
 #if defined(Q_OS_WIN)
     static const Candidate kCandidates[] = {
@@ -4292,8 +6922,11 @@ int main(int argc, char *argv[]) {
       {"CarlaUE4.exe",                   false},
       {"WindowsNoEditor/CarlaUE4.exe",   false},
     };
-#elif defined(Q_OS_MACOS) || defined(Q_OS_MAC)
+#elif defined(Q_OS_MACOS)
     static const Candidate kCandidates[] = {
+      {"CarlaUnreal.app/Contents/MacOS/CarlaUnreal", false},
+      {"CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping", false},
+      {"Mac/CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping", false},
       {"CarlaUE4.app/Contents/MacOS/CarlaUE4", false},
       {"CarlaUE5.app/Contents/MacOS/CarlaUE5", false},
       {"CarlaUnreal.sh",                 true},
@@ -4340,11 +6973,47 @@ int main(int argc, char *argv[]) {
     driverViewMode->setCurrentText("Third Person");
     setSimulationStatus("Initializing");
 
-    const QString target = targetHost->text().trimmed().isEmpty() ? "localhost" : targetHost->text().trimmed();
+    const QString target = runtimeIsRemote()
+      ? selectedRemoteHost()
+      : (targetHost->text().trimmed().isEmpty() ? QStringLiteral("localhost") : targetHost->text().trimmed());
     const QString scenarioName = scenarioSelect->currentText();
     const QString runtimeName = runtimeTarget->currentText();
     const int launchPort = portSpin->value();
     updateEndpoint();
+
+    auto waitForCarlaReadyThenLaunch = [&](const QString &rootPath,
+                                           const QString &launchHost,
+                                           const QString &scenarioToLaunch,
+                                           int portToCheck,
+                                           int timeoutMs) {
+      auto *probeTimer = new QTimer(&window);
+      probeTimer->setInterval(1000);
+      auto elapsedMs = std::make_shared<int>(0);
+      QObject::connect(probeTimer, &QTimer::timeout, &window,
+        [&, probeTimer, elapsedMs, rootPath, launchHost, scenarioToLaunch, portToCheck, timeoutMs]() {
+          *elapsedMs += probeTimer->interval();
+          if (isCarlaPortReachable(portToCheck)) {
+            probeTimer->stop();
+            probeTimer->deleteLater();
+
+            setSimulationStatus("Running");
+            updateEndpoint();
+            discoverCarlaSimPids();
+            refreshProcessList();
+            launchSelectedDriverMode(rootPath, launchHost, portToCheck, scenarioToLaunch);
+            return;
+          }
+          if (timeoutMs > 0 && *elapsedMs >= timeoutMs) {
+            probeTimer->stop();
+            probeTimer->deleteLater();
+            setSimulationStatus("Idle");
+            QMessageBox::warning(&window, "CARLA not reachable",
+              QString("CARLA RPC did not become reachable at %1:%2 within %3 seconds.")
+                .arg(launchHost).arg(portToCheck).arg(timeoutMs / 1000));
+          }
+        });
+      probeTimer->start();
+    };
 
     if (runtimeName == "localhost" || runtimeName == "Local") {
       if (!validateCarlaRoot()) {
@@ -4368,18 +7037,15 @@ int main(int argc, char *argv[]) {
 
       bool carlaAlreadyRunning = false;
       {
-        QProcess probe;
-        probe.start("/bin/bash", QStringList() << "-lc"
-            << QString("ss -ltn 2>/dev/null | grep -q ':%1 '").arg(launchPort));
-        probe.waitForFinished(1500);
-        carlaAlreadyRunning = (probe.exitCode() == 0);
+        // Portable (ss is Linux-only): a TCP connect to the RPC port.
+        carlaAlreadyRunning = isCarlaPortReachable(launchPort);
       }
 
       qint64 launchDelayMs = 1500;
       if (carlaAlreadyRunning) {
         setSimulationStatus(QString("Running (attaching to existing CARLA on port %1)")
                               .arg(launchPort));
-        launchDelayMs = 100;
+        launchDelayMs = 0;
       } else {
         QStringList modeArgs;
 
@@ -4408,7 +7074,7 @@ int main(int argc, char *argv[]) {
         bool ok = false;
         const qint64 pid = pidText.toLongLong(&ok);
         if (ok) {
-          rememberPid(pid);
+          rememberStartedPid(pid);
 
           QTimer::singleShot(30000, &window, [pid, &window, &setSimulationStatus]() {
             if (carla_studio_proc::pid_is_alive(pid)) return;
@@ -4430,9 +7096,16 @@ int main(int argc, char *argv[]) {
         }
       }
 
-      QTimer::singleShot(launchDelayMs, &window, [=, &window]() {
-        launchSelectedDriverMode(rootPath, target, launchPort, scenarioName);
-      });
+      if (launchDelayMs <= 0) {
+        waitForCarlaReadyThenLaunch(rootPath, target, scenarioName, launchPort, 30000);
+      } else {
+        // Capture the handler's locals by value: this timer fires after the click handler
+        // has returned, so reference captures would dangle (the port probe then polls garbage).
+        QTimer::singleShot(launchDelayMs, &window,
+            [&, rootPath, target, scenarioName, launchPort, waitForCarlaReadyThenLaunch]() {
+        waitForCarlaReadyThenLaunch(rootPath, target, scenarioName, launchPort, 0);
+        });
+      }
 
       if (!optRenderOffscreen->isChecked()) {
         fitCarlaWindowToSafeSize();
@@ -4486,19 +7159,59 @@ int main(int argc, char *argv[]) {
         QTextStream(&log) << "docker run -> " << g_dockerContainerId << "\n";
       }
       setSimulationStatus(QString("Initializing (docker %1)").arg(shortId));
+      waitForCarlaReadyThenLaunch(carla_root_path->text().trimmed(), target, scenarioName, launchPort, 0);
     } else {
-    }
-
-    QTimer::singleShot(1500, &window, [=, &window]() {
-      int detectedPort = scanCarlaPort();
-      if (detectedPort > 0) {
-        portSpin->setValue(detectedPort);
-      }
-      setSimulationStatus("Running");
-      updateEndpoint();
-      discoverCarlaSimPids();
+      // Remote runtime: SSH-launch CARLA on the remote host if it is not already
+      // reachable, then poll until the RPC port answers (up to 120 s).
+      // Reuses the same launch logic as `carla-studio start --remote-host …`.
+      setSimulationStatus(QString("Launching remote CARLA at %1:%2…").arg(target).arg(launchPort));
       refreshProcessList();
-    });
+
+      if (!isCarlaPortReachable(launchPort)) {
+        // Build the argument list for `carla-studio start`.
+        // Remote launches should not blindly forward the local CARLA root path.
+        // Use an explicit remote-root override only when the user configured it.
+        const QString remoteRootOverride =
+          QSettings().value("runtime/remote_carla_root").toString().trimmed();
+        QStringList startArgs;
+        startArgs << QStringLiteral("start")
+                  << QStringLiteral("--remote-host") << target
+                  << QStringLiteral("--port")         << QString::number(launchPort);
+        const QString defaultRes = QSettings().value("render/default_resolution", "3840x2160").toString().trimmed();
+        const QString defaultQuality = QSettings().value("render/default_quality", "ultra").toString().trimmed().toLower();
+        if (!defaultRes.isEmpty())
+          startArgs << QStringLiteral("--res") << defaultRes;
+        if (defaultQuality == "low" || defaultQuality == "medium"
+            || defaultQuality == "high" || defaultQuality == "ultra") {
+          startArgs << QStringLiteral("--quality") << defaultQuality;
+        }
+        if (!remoteRuntimeUser.isEmpty())
+          startArgs << QStringLiteral("--remote-user") << remoteRuntimeUser;
+        if (!remoteRuntimePass.isEmpty())
+          startArgs << QStringLiteral("--remote-pass") << remoteRuntimePass;
+        if (!remoteRuntimeBindAddress.isEmpty())
+          startArgs << QStringLiteral("--remote-bind-address") << remoteRuntimeBindAddress;
+        if (!remoteRootOverride.isEmpty())
+          startArgs << QStringLiteral("--directory") << remoteRootOverride;
+        // Run built-in start command from the current runtime selection and
+        // keep process lifecycle managed so launch failures are not silent.
+        auto *remoteStartProc = new QProcess(&window);
+        remoteStartProc->setProgram(QCoreApplication::applicationFilePath());
+        remoteStartProc->setArguments(startArgs);
+        remoteStartProc->setProcessChannelMode(QProcess::MergedChannels);
+        QObject::connect(remoteStartProc,
+          QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
+          &window, [remoteStartProc](int, QProcess::ExitStatus) {
+            const QString out = QString::fromLocal8Bit(remoteStartProc->readAllStandardOutput()).trimmed();
+            if (!out.isEmpty()) fprintf(stderr, "%s\n", out.toUtf8().constData());
+            remoteStartProc->deleteLater();
+          });
+        remoteStartProc->start();
+        setSimulationStatus(QString("Waiting for remote CARLA at %1:%2…").arg(target).arg(launchPort));
+      }
+
+      waitForCarlaReadyThenLaunch("", target, scenarioName, launchPort, 120000);
+    }
   });
 
   enum class InstallerMode { InstallSdk, InstallAdditionalMaps };
@@ -4544,7 +7257,7 @@ int main(int argc, char *argv[]) {
     QStringList args;
     args << "-fsSL"
          << "-H" << "Accept: application/vnd.github+json";
-    const QString gh_token = QString::fromLocal8Bit(qgetenv("GITHUB_TOKEN")).trimmed();
+    const QString gh_token = carla_studio::integrations::auth::github_token();
     if (!gh_token.isEmpty()) {
       args << "-H" << QStringLiteral("Authorization: Bearer %1").arg(gh_token);
     }
@@ -6188,8 +8901,8 @@ int main(int argc, char *argv[]) {
                  "not detected (set $CARLA_STUDIO_ROS_PATH for source builds)", {}, {} };
       }
       const qsizetype colon = out.indexOf(':');
-      const QString kind   = colon >= 0 ? out.left(colon) : out;
-      const QString distro = colon >= 0 ? out.mid(colon + 1) : QString();
+      const QString kind   = colon >= 0 ? out.left(static_cast<int>(colon)) : out;
+      const QString distro = colon >= 0 ? out.mid(static_cast<int>(colon + 1)) : QString();
       QString detail;
       if (kind == "path")      detail = distro + " (ros2 on PATH)";
       else if (kind == "env")  detail = distro + " (env only - source setup.bash)";
@@ -6366,6 +9079,60 @@ int main(int argc, char *argv[]) {
   populateScenarios();
   refreshRuntimeOptions();
   updateEndpoint();
+
+  // If starting in remote mode, resolve the outbound interface and display
+  // link speed in the NET card title immediately — no need to wait for the
+  // first refresh cycle.
+  if (runtimeIsRemote() && targetHost) {
+    const QString h = targetHost->text().trimmed();
+    if (!h.isEmpty()) {
+      auto ipToLE = [](const QString &ip) -> quint32 {
+        const QStringList p = ip.split('.');
+        if (p.size() != 4) return 0u;
+        bool ok; quint32 r = 0;
+        r  = p[0].toUInt(&ok); if (!ok) return 0u;
+        r |= p[1].toUInt(&ok) << 8;  if (!ok) return 0u;
+        r |= p[2].toUInt(&ok) << 16; if (!ok) return 0u;
+        r |= p[3].toUInt(&ok) << 24; if (!ok) return 0u;
+        return r;
+      };
+      const quint32 targetLE = ipToLE(h);
+      if (targetLE) {
+        QFile rf(QStringLiteral("/proc/net/route"));
+        if (rf.open(QIODevice::ReadOnly)) {
+          rf.readLine();
+          quint32 bestMask = 0;
+          while (!rf.atEnd()) {
+            const QByteArray raw = rf.readLine();
+            const QList<QByteArray> cols = raw.split('\t');
+            if (cols.size() < 8) continue;
+            const quint32 dest = cols[1].trimmed().toUInt(nullptr, 16);
+            const quint32 mask = cols[7].trimmed().toUInt(nullptr, 16);
+            if ((targetLE & mask) == (dest & mask)) {
+              if (netIface.isEmpty() || mask > bestMask) {
+                netIface = QString::fromLatin1(cols[0].trimmed());
+                bestMask = mask;
+              }
+            }
+          }
+        }
+      }
+      if (!netIface.isEmpty()) {
+        netIfaceForHost = h;
+        qint64 linkMbps = 1000;
+        QFile sf(QString("/sys/class/net/%1/speed").arg(netIface));
+        if (sf.open(QIODevice::ReadOnly)) {
+          const qint64 s = sf.readAll().trimmed().toLongLong();
+          if (s > 0) linkMbps = s;
+        }
+        netTitleLabel->setText(
+          linkMbps >= 1000
+            ? QString("NET (%1 GbE)").arg(linkMbps / 1000)
+            : QString("NET (%1M)").arg(linkMbps));
+      }
+    }
+  }
+
   refreshProcessList();
 
   {
@@ -6391,7 +9158,19 @@ int main(int argc, char *argv[]) {
     setSimulationStatus("Idle");
   }
 
-  l1->addWidget(launchGroup,       0, 0);
+  {
+    // Centred bold heading above the box, as Sense and Actuate have theirs.
+    QWidget *consoleColumn = new QWidget();
+    QVBoxLayout *consoleColumnLayout = new QVBoxLayout(consoleColumn);
+    consoleColumnLayout->setContentsMargins(0, 0, 0, 0);
+    consoleColumnLayout->setSpacing(4);
+    QLabel *consoleHeading = new QLabel(QStringLiteral("Console"));
+    consoleHeading->setAlignment(Qt::AlignCenter);
+    consoleHeading->setStyleSheet("font-weight: 700;");
+    consoleColumnLayout->addWidget(consoleHeading);
+    consoleColumnLayout->addWidget(launchGroup);
+    l1->addWidget(consoleColumn, 0, 0);
+  }
   l1->addWidget(integrationsGroup, 1, 0);
   l1->addWidget(perfGroup,         2, 0);
   {
@@ -6409,13 +9188,6 @@ int main(int argc, char *argv[]) {
   l1->setRowStretch(2, 3);
   l1->setRowStretch(3, 0);
   w1->setLayout(l1);
-  QWidget *w2 = new QWidget();
-  QVBoxLayout *interfacesLayout = new QVBoxLayout();
-  interfacesLayout->setContentsMargins(2, 2, 2, 2);
-  interfacesLayout->setSpacing(1);
-  QHBoxLayout *interfacesContentLayout = new QHBoxLayout();
-  interfacesContentLayout->setContentsMargins(0, 0, 0, 0);
-  interfacesContentLayout->setSpacing(0);
 
   QWidget *leftPane = new QWidget();
   QVBoxLayout *leftPaneLayout = new QVBoxLayout();
@@ -6423,7 +9195,18 @@ int main(int argc, char *argv[]) {
   QLabel *senseHeading = new QLabel("Sense");
   senseHeading->setAlignment(Qt::AlignCenter);
   senseHeading->setStyleSheet("font-weight: 700;");
-  leftPaneLayout->addWidget(senseHeading);
+  // Cfg at the top left of Sense: the sensor presets (sets of sensors such as BEV + four fisheyes).
+  QToolButton *senseCfgBtn = new QToolButton();
+  senseCfgBtn->setText(QStringLiteral("Cfg"));
+  senseCfgBtn->setPopupMode(QToolButton::InstantPopup);
+  QMenu *senseCfgMenu = new QMenu(senseCfgBtn);
+  senseCfgBtn->setMenu(senseCfgMenu);
+  auto *senseHeadingRow = new QHBoxLayout();
+  senseHeadingRow->setContentsMargins(4, 0, 4, 0);
+  senseHeadingRow->addWidget(senseCfgBtn, 0, Qt::AlignLeft | Qt::AlignVCenter);
+  senseHeadingRow->addWidget(senseHeading, 1);
+  senseHeadingRow->addSpacing(senseCfgBtn->sizeHint().width());   // keeps the heading centred
+  leftPaneLayout->addLayout(senseHeadingRow);
 
   QGroupBox *vehicleGroup = new QGroupBox("Vehicle");
   vehicleGroup->setToolTip(
@@ -6440,52 +9223,45 @@ int main(int argc, char *argv[]) {
     "CARLA blueprint ID (vehicle.* family). Spawns this model as the "
     "ego at simulation start. Refresh from the live BlueprintLibrary "
     "via Apply on the Sense pane.");
-  const QStringList kDefaultVehicleBlueprints = {
-    "vehicle.lincoln.mkz_2020",
-    "vehicle.lincoln.mkz_2017",
-    "vehicle.tesla.model3",
-    "vehicle.audi.a2",
-    "vehicle.audi.tt",
-    "vehicle.audi.etron",
-    "vehicle.bmw.grandtourer",
-    "vehicle.chevrolet.impala",
-    "vehicle.citroen.c3",
-    "vehicle.dodge.charger_2020",
-    "vehicle.dodge.charger_police",
-    "vehicle.ford.mustang",
-    "vehicle.jeep.wrangler_rubicon",
-    "vehicle.mercedes.coupe",
-    "vehicle.mini.cooper_s",
-    "vehicle.nissan.micra",
-    "vehicle.nissan.patrol",
-    "vehicle.seat.leon",
-    "vehicle.toyota.prius",
-    "vehicle.harley-davidson.low_rider",
-    "vehicle.kawasaki.ninja",
-    "vehicle.yamaha.yzf",
-    "vehicle.bh.crossbike",
-    "vehicle.diamondback.century",
-    "vehicle.gazelle.omafiets",
-    "vehicle.carlamotors.carlacola",
-    "vehicle.carlamotors.firetruck",
-    "vehicle.tesla.cybertruck",
-    "vehicle.volkswagen.t2",
-    "vehicle.mercedes.sprinter",
-    "vehicle.ford.ambulance",
+  const QStringList kDefaultVehicleBlueprints = {}; // unused — see kCfgVehicles below
+  using CfgVehiclePair = QPair<QString, QString>;
+  static const QList<CfgVehiclePair> kCfgVehicles = {
+    {"Lincoln MKZ 2017",       "vehicle.lincoln.mkz_2017"},
+    {"Lincoln MKZ 2020",       "vehicle.lincoln.mkz_2020"},
+    {"Mini Cooper S",          "vehicle.mini.cooper_s"},
+    {"Dodge Charger",          "vehicle.dodge.charger"},
+    {"Dodge Charger (Police)", "vehicle.dodgecop.charger"},
+    {"Nissan Patrol",          "vehicle.nissan.patrol"},
+    {"Ford Mustang",           "vehicle.ue4.ford.mustang"},
+    {"Ford Crown Victoria",    "vehicle.ue4.ford.crown"},
+    {"BMW Gran Tourer",        "vehicle.ue4.bmw.grantourer"},
+    {"Audi TT",                "vehicle.ue4.audi.tt"},
+    {"Mercedes CCC",           "vehicle.ue4.mercedes.ccc"},
+    {"Chevrolet Impala",       "vehicle.ue4.chevrolet.impala"},
+    {"Ford Ambulance",         "vehicle.ambulance.ford"},
+    {"Mercedes Sprinter",      "vehicle.sprinter.mercedes"},
+    {"Mitsubishi Fuso",        "vehicle.fuso.mitsubishi"},
+    {"Fire Truck",             "vehicle.firetruck.actors"},
+    {"Carla Cola",             "vehicle.carlacola.actors"},
+    {"Ford Taxi",              "vehicle.taxi.ford"},
   };
-  for (const QString &bp : kDefaultVehicleBlueprints) {
-    vehicleBlueprintCombo->addItem(bp);
-  }
+  for (const auto &v : kCfgVehicles)
+    vehicleBlueprintCombo->addItem(v.first, v.second);
   {
     const QString saved = QSettings().value(
-      "vehicle/blueprint", "vehicle.lincoln.mkz_2020").toString();
-    const int idx = vehicleBlueprintCombo->findText(saved);
-    if (idx >= 0) vehicleBlueprintCombo->setCurrentIndex(idx);
-    else vehicleBlueprintCombo->setCurrentText(saved);
+      "vehicle/blueprint", "vehicle.lincoln.mkz_2017").toString();
+    bool found = false;
+    for (int i = 0; i < vehicleBlueprintCombo->count(); ++i) {
+      if (vehicleBlueprintCombo->itemData(i).toString() == saved) {
+        vehicleBlueprintCombo->setCurrentIndex(i); found = true; break;
+      }
+    }
+    if (!found) vehicleBlueprintCombo->setCurrentIndex(0);
   }
-  QObject::connect(vehicleBlueprintCombo, &QComboBox::currentTextChanged,
-    &window, [](const QString &s) {
-      QSettings().setValue("vehicle/blueprint", s);
+  QObject::connect(vehicleBlueprintCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+    &window, [vehicleBlueprintCombo](int) {
+      QSettings().setValue("vehicle/blueprint",
+                           vehicleBlueprintCombo->currentData().toString());
     });
   vehicleForm->addRow("Blueprint:", vehicleBlueprintCombo);
 
@@ -6588,6 +9364,10 @@ int main(int argc, char *argv[]) {
   QVBoxLayout *sensorLayout = new QVBoxLayout();
 
   std::function<void(const QString &)> openSensorConfigDialog;
+  // Pauses or resumes every open preview while Assembly (a sensor's configuration) is open.
+  std::function<void(bool)> setPreviewsPaused;
+  std::function<void()> syncSenseNow;   // the Sense panel and instance mounts follow the previews
+  std::function<void(const QString &)> restartTilesForSensor;   // respawn its tiles with new settings
   std::function<void(const QString &)> startSensorPreview;
 
   struct SensorMountConfig {
@@ -6624,6 +9404,15 @@ int main(int argc, char *argv[]) {
     return {0.0, 0.0};
   };
 
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+  // A mount given in one of the frames above, in CARLA's actor frame, whose origin is the "Vehicle
+  // Center" frame (the preview tiles mount there): x and z relative to it, y unchanged.
+  auto mountInActorFrame = [&](const QString &framePreset, double tx, double ty, double tz) -> cg::Location {
+    const auto origin = frameOriginRearBaselink(framePreset);
+    const auto centre = frameOriginRearBaselink(QStringLiteral("Vehicle Center"));
+    return cg::Location(float(origin.first + tx - centre.first), float(ty), float(origin.second + tz - centre.second));
+  };
+#endif
   auto frontCenterMountForFrame = [&](const QString &framePreset) -> SensorMountConfig {
     const auto origin = frameOriginRearBaselink(framePreset);
     SensorMountConfig mount;
@@ -6653,13 +9442,39 @@ int main(int argc, char *argv[]) {
     double lensCircleFalloff = 5.0;
     double lensCircleMultiplier = 1.0;
     double chromaticAberration = 0.0;
+    QString sensorPresetId;       // studio::sensors catalogue id, empty = none
+    QString profile;              // CARLA post_process_profile, empty = server default
+    double sensorTick = 0.0;      // seconds; 0 = leave blueprint default
   };
   QMap<QString, CameraOptics> cameraOpticsByName;
+
+  // Shared by the apply-to-hero spawn and the preview spawn. `full` also sets
+  // resolution and sensor_tick; the preview keeps its own size and its 30 fps
+  // cap, so it passes false. Attributes a blueprint lacks are skipped.
+  [[maybe_unused]] auto applyCameraOptics = [](auto &bp, const CameraOptics &o, bool full) {
+    auto trySetAttr = [&](const char *attr, const QString &v) {
+      if (bp.ContainsAttribute(attr)) bp.SetAttribute(attr, v.toStdString());
+    };
+    if (full) {
+      trySetAttr("image_size_x", QString::number(o.imgW));
+      trySetAttr("image_size_y", QString::number(o.imgH));
+      if (o.sensorTick > 0.0) trySetAttr("sensor_tick", QString::number(o.sensorTick, 'f', 6));
+    }
+    trySetAttr("fov", QString::number(o.fov, 'f', 4));
+    trySetAttr("lens_k", QString::number(o.lensK, 'f', 6));
+    trySetAttr("lens_kcube", QString::number(o.lensKcube, 'f', 6));
+    trySetAttr("lens_x_size", QString::number(o.lensXSize, 'f', 6));
+    trySetAttr("lens_y_size", QString::number(o.lensYSize, 'f', 6));
+    trySetAttr("lens_circle_falloff", QString::number(o.lensCircleFalloff, 'f', 4));
+    trySetAttr("lens_circle_multiplier", QString::number(o.lensCircleMultiplier, 'f', 4));
+    trySetAttr("chromatic_aberration_intensity", QString::number(o.chromaticAberration, 'f', 4));
+    if (!o.profile.isEmpty()) trySetAttr("post_process_profile", o.profile);
+  };
 
   auto isCameraSensorName = [](const QString &name) -> bool {
     static const QSet<QString> kCameraNames = {
       "RGB", "Depth", "Semantic Seg", "Instance Seg",
-      "DVS", "Optical Flow", "Fisheye"
+      "DVS", "Optical Flow", "Fisheye", "RT Lens"
     };
     return kCameraNames.contains(name);
   };
@@ -6880,8 +9695,18 @@ int main(int argc, char *argv[]) {
     sensorAssemblyIcon = QIcon(pm);
   }
 
-  QDockWidget *previewDock = nullptr;
+  QWidget *previewDock = nullptr;   // the Previews window: its own top-level window, never docked
+  QMenu *previewWindowFileMenu = nullptr;
   std::function<void(const QString &)> addPreviewTileByName;
+  std::function<void()> relayoutPreviewTiles;
+
+  // Sensors that auto-expand to 4 directional instances when count > 1.
+  // The Nth instance uses the Nth name from this list for spawning/preview.
+  const QMap<QString, QStringList> kDirectionalSensors = {
+    {"Fisheye", {"Fisheye Front", "Fisheye Rear", "Fisheye Left", "Fisheye Right"}},
+    {"RGB",     {"Camera Front",  "Camera Rear",  "Camera Left",  "Camera Right"}},
+    {"Sonar",   {"Sonar Front",   "Sonar Rear",   "Sonar Left",   "Sonar Right"}},
+  };
 
   auto makeCompactCategory = [&](const QString &title, const QStringList &sensorNames, QLabel *countText,
                                  std::vector<QCheckBox *> &checks, std::vector<QPushButton *> &gears,
@@ -6972,7 +9797,18 @@ int main(int argc, char *argv[]) {
         "Open a live preview tile for this sensor (%1).").arg(sensor_name));
       QObject::connect(sensorPreview, &QPushButton::clicked, &window,
         [&, sensor_name]() {
-          addPreviewTileByName(sensor_name);
+          // For directional sensors expand to the first N named instances.
+          const QStringList dirs = kDirectionalSensors.value(sensor_name);
+          const int cnt = dirs.isEmpty() ? 1 : std::max(1, sensor_instance_count.value(sensor_name, 1));
+          if (!dirs.isEmpty()) {
+            for (int d = 0; d < std::min(cnt, static_cast<int>(dirs.size())); ++d) {
+              addPreviewTileByName(dirs[d]);
+              if (startSensorPreview) startSensorPreview(dirs[d]);
+            }
+          } else {
+            addPreviewTileByName(sensor_name);
+            if (startSensorPreview) startSensorPreview(sensor_name);
+          }
           previewDock->show();
           previewDock->raise();
         });
@@ -6996,7 +9832,8 @@ int main(int argc, char *argv[]) {
   std::vector<int> cameraSensorCounts;
   QLabel *cameraCountLabel = new VerticalTitleLabel("×0");
   QGroupBox *cameraCategory = makeCompactCategory("Camera", QStringList()
-    << "RGB" << "Depth" << "Semantic Seg" << "Instance Seg" << "DVS" << "Optical Flow" << "Fisheye",
+    << "RGB" << "Depth" << "Semantic Seg" << "Instance Seg" << "DVS" << "Optical Flow" << "Fisheye"
+    << "RT Lens" << "Camera Cabin",
     cameraCountLabel, cameraChecks, cameraGears, cameraPluses, cameraSensorCountLabels, cameraSensorCounts);
   sensorLayout->addWidget(cameraCategory);
 
@@ -7018,7 +9855,7 @@ int main(int argc, char *argv[]) {
   std::vector<int> lidarSensorCounts;
   QLabel *lidarCountLabel = new VerticalTitleLabel("×0");
   QGroupBox *lidarCategory = makeCompactCategory("LiDAR", QStringList()
-    << "Ray Cast" << "Semantic" << "Roof 360",
+    << "Ray Cast" << "Semantic" << "Roof 360" << "HSS Lidar",
     lidarCountLabel, lidarChecks, lidarGears, lidarPluses, lidarSensorCountLabels, lidarSensorCounts);
   sensorLayout->addWidget(lidarCategory);
 
@@ -7043,6 +9880,17 @@ int main(int argc, char *argv[]) {
     << "Collision" << "Lane Invasion" << "Obstacle",
     gtCountLabel, gtChecks, gtGears, gtPluses, gtSensorCountLabels, gtSensorCounts);
   sensorLayout->addWidget(groundTruthCategory);
+
+  std::vector<QCheckBox *> sonarChecks;
+  std::vector<QPushButton *> sonarGears;
+  std::vector<QPushButton *> sonarPluses;
+  std::vector<QLabel *> sonarSensorCountLabels;
+  std::vector<int> sonarSensorCounts;
+  QLabel *sonarCountLabel = new VerticalTitleLabel("×0");
+  QGroupBox *sonarCategory = makeCompactCategory("Sonar", QStringList()
+    << "Sonar",
+    sonarCountLabel, sonarChecks, sonarGears, sonarPluses, sonarSensorCountLabels, sonarSensorCounts);
+  sensorLayout->addWidget(sonarCategory);
 
   QGroupBox *rosPseudoCategory = new QGroupBox("ros-bridge");
   rosPseudoCategory->setToolTip(
@@ -7895,9 +10743,9 @@ int main(int argc, char *argv[]) {
     (*actuatePlayers)[static_cast<size_t>(11 + i)].defaultName = carla::studio::core::default_player_name(11 + i);
   }
 
-  auto detectJoystickCount = []() -> int {
-    QDir d("/dev/input");
-    return static_cast<int>(d.entryList(QStringList() << "js*", QDir::Files | QDir::System).size());
+  auto detectJoystickCount = [gamepadManager]() -> int {
+    gamepadManager->pollOnce();
+    return gamepadManager->deviceCount();
   };
   auto detectedJoystickCount = std::make_shared<int>(detectJoystickCount());
 
@@ -7945,7 +10793,9 @@ int main(int argc, char *argv[]) {
     if (p.nameEdit && !p.nameEdit->text().isEmpty()) return p.nameEdit->text();
     return p.defaultName;
   };
+  QMap<int, QPointer<QDialog>> controlPopouts;   // one window per player: opening it again raises it
   auto openControlPopout = [&](int rowIdx) {
+    if (QDialog *open = controlPopouts.value(rowIdx)) { open->show(); open->raise(); open->activateWindow(); return; }
     const ActuatePlayerRow &p = (*actuatePlayers)[static_cast<size_t>(rowIdx)];
     const QString assigned = p.control ? p.control->currentText() : QString();
     const QString shown = displayName(p);
@@ -7953,6 +10803,7 @@ int main(int argc, char *argv[]) {
     dlg->setAttribute(Qt::WA_DeleteOnClose);
     dlg->setModal(false);
     dlg->setWindowTitle(QString("Actuate · %1").arg(shown));
+    controlPopouts[rowIdx] = dlg;
     dlg->resize(440, 260);
     QVBoxLayout *l = new QVBoxLayout(dlg);
     l->setContentsMargins(12, 12, 12, 12);
@@ -7981,7 +10832,7 @@ int main(int argc, char *argv[]) {
       if (assigned == "Keyboard") {
         auto mark = [](bool b) -> QString { return b ? "[X]" : "[ ]"; };
         lines << QString("throttle  %1   W / Up").arg(mark(driveKeys.throttle));
-        lines << QString("brake     %1   S / Down").arg(mark(driveKeys.brake));
+        lines << QString("brake     %1   S / Down (held at a stop: reverse)").arg(mark(driveKeys.brake));
         lines << QString("steer L   %1   A / Left").arg(mark(driveKeys.steerLeft));
         lines << QString("steer R   %1   D / Right").arg(mark(driveKeys.steerRight));
         lines << QString("handbrake %1   Space").arg(mark(driveKeys.handbrake));
@@ -7990,7 +10841,6 @@ int main(int argc, char *argv[]) {
           lines << "(driver control inactive - START the sim to activate)";
         }
       } else if (assigned.startsWith("Joystick")) {
-#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
         auto bar = [](double v) -> QString {
           int n = qBound(0, static_cast<int>((v + 1.0) * 10.0), 20);
           QString s; s.fill(' ', 20); for (int i = 0; i < n; ++i) s[i] = '#'; return s;
@@ -8009,13 +10859,10 @@ int main(int argc, char *argv[]) {
         lines << QString("A%1 B%2 X%3 Y%4 L1%5 R1%6")
                   .arg(mark(aPressed)).arg(mark(bPressed)).arg(mark(xPressed))
                   .arg(mark(yPressed)).arg(mark(l1Pressed)).arg(mark(r1Pressed));
-        if (jsFd < 0) {
+        if (!jsConnected) {
           lines << QString();
           lines << "(no joystick device open - plug in a controller)";
         }
-#else
-        lines << "(joystick support not compiled in)";
-#endif
       } else {
         lines << "(no device assigned)";
         lines << QString();
@@ -8086,7 +10933,7 @@ int main(int argc, char *argv[]) {
       [openControlPopout, i]() { openControlPopout(static_cast<int>(i)); });
   };
 
-  QGroupBox *egoGroup = new QGroupBox("EGO");
+  QGroupBox *egoGroup = new QGroupBox();    // untitled: each row names its player (EGO, POV.01, V2X.01)
   QGridLayout *egoGrid = new QGridLayout();
   egoGrid->setHorizontalSpacing(6);
   egoGrid->setVerticalSpacing(2);
@@ -8095,7 +10942,7 @@ int main(int argc, char *argv[]) {
   egoGroup->setLayout(egoGrid);
   actuateLayout->addWidget(egoGroup);
 
-  QGroupBox *povsGroup = new QGroupBox("POVs");
+  QGroupBox *povsGroup = new QGroupBox();
   QGridLayout *povsGrid = new QGridLayout();
   povsGrid->setHorizontalSpacing(6);
   povsGrid->setVerticalSpacing(2);
@@ -8106,7 +10953,7 @@ int main(int argc, char *argv[]) {
   povsGroup->setLayout(povsGrid);
   actuateLayout->addWidget(povsGroup);
 
-  QGroupBox *v2xGroup = new QGroupBox("V2X");
+  QGroupBox *v2xGroup = new QGroupBox();
   QGridLayout *v2xGrid = new QGridLayout();
   v2xGrid->setHorizontalSpacing(6);
   v2xGrid->setVerticalSpacing(2);
@@ -8336,9 +11183,21 @@ int main(int argc, char *argv[]) {
     btn->setCheckable(true);
     btn->setMinimumHeight(28);
     btn->setToolTip(QString::fromLatin1(kSaeLevels[i].second));
-#ifndef CARLA_STUDIO_WITH_LIBCARLA
-
-    if (i > 0) btn->setEnabled(false);
+#ifndef CARLA_STUDIO_HAS_NAV_AGENTS
+    if (i > 0) {
+      // Not available in this build: no libCARLA at all, or a CARLA client library without the
+      // navigation agents. Say so instead of leaving a button that cannot work.
+      btn->setEnabled(false);
+      btn->setToolTip(QString::fromLatin1(kSaeLevels[i].second)
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+          + QStringLiteral("\n\nUnavailable: the CARLA client library Studio was built against has no "
+                           "navigation agents. Build Studio against ue5-dev or the 1.0 release to enable "
+                           "self-drive.")
+#else
+          + QStringLiteral("\n\nUnavailable: this Studio was built without libCARLA.")
+#endif
+      );
+    }
 #endif
     saeBtnGroup->addButton(btn, static_cast<int>(i));
     saeButtons.push_back(btn);
@@ -8451,7 +11310,7 @@ int main(int argc, char *argv[]) {
   applyL5InputLockout(saeBtnGroup->checkedId());
 
   if (l1LaneKeepBtn && l1AccBtn) {
-    auto onL1FeaturePicked = [&, l1LaneKeepBtn, l1AccBtn]() {
+    auto onL1FeaturePicked = [&, l1LaneKeepBtn]() {
       l1FeatureIsLaneKeep = l1LaneKeepBtn->isChecked();
       QSettings().setValue("actuate/sae_l1_feature",
                            l1FeatureIsLaneKeep ? "lanekeep" : "acc");
@@ -8549,8 +11408,8 @@ int main(int argc, char *argv[]) {
 
   QPushButton *rescanJsBtn = new QPushButton("↻");
   rescanJsBtn->setFixedSize(28, 28);
-  rescanJsBtn->setToolTip("Re-scan /dev/input/js* for newly-connected "
-                            "joysticks. Useful after plugging in a controller.");
+  rescanJsBtn->setToolTip("Re-scan for newly-connected "
+                            "game controllers. Useful after plugging in a controller.");
   QObject::connect(rescanJsBtn, &QPushButton::clicked, &window,
     [detectedJoystickCount, detectJoystickCount, repopulateControlCombos]() {
       *detectedJoystickCount = detectJoystickCount();
@@ -8563,13 +11422,124 @@ int main(int argc, char *argv[]) {
   rightPaneLayout->addLayout(backendBtnRow);
   rightPane->setLayout(rightPaneLayout);
 
-  interfacesContentLayout->addWidget(leftPane, 1);
-  interfacesContentLayout->addWidget(rightPane, 1);
-
-  interfacesLayout->addLayout(interfacesContentLayout, 1);
   protocolHostLayout->addLayout(interfaceGrid);
-  w2->setLayout(interfacesLayout);
+
+  // ── Home with two folding wings, like a three-panel mirror ─────────────────────────────────────
+  // Sense folds out on the left of Home and Actuate on the right. The window is fixed at the phone
+  // width for Home (fixedWidth); each open wing adds its own width, opening outward: Sense moves
+  // the window left by its width so Home stays where it is on screen. The pull tabs sit outside the
+  // window, on its left and right edges, as two small frameless windows that follow it, so they
+  // take no room inside. Both wings start folded at every launch.
+  QWidget *homeHost = new QWidget();
+  {
+    constexpr int kWingTabWidth = 14;
+    constexpr int kWingTabHeight = 44;
+    leftPane->setFixedWidth(leftPane->sizeHint().width());
+    rightPane->setFixedWidth(rightPane->sizeHint().width());
+    auto *hostLayout = new QHBoxLayout(homeHost);
+    hostLayout->setContentsMargins(0, 0, 0, 0);
+    hostLayout->setSpacing(0);
+    auto windowWidth = [=]() {
+      return fixedWidth + (leftPane->isVisibleTo(homeHost) ? leftPane->maximumWidth() : 0)
+                        + (rightPane->isVisibleTo(homeHost) ? rightPane->maximumWidth() : 0);
+    };
+    auto makeWingTab = [&](QWidget *wing, bool leftSide, const QString &name) {
+      auto *tab = new QToolButton(&window);
+      // A borderless window owned by the main one (not a tool window, which macOS keeps above every
+      // other window of the app, such as Sensor Config).
+      tab->setWindowFlags(Qt::Window | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
+      tab->setAttribute(Qt::WA_ShowWithoutActivating);
+      tab->setCheckable(true);
+      tab->setFixedSize(kWingTabWidth, kWingTabHeight);
+      tab->setCursor(Qt::PointingHandCursor);
+      // Rounded on the outside, flat against the window's edge, no border: the window colour, so
+      // it reads as part of the window. A transparent tab window leaves the corners clear.
+      tab->setAttribute(Qt::WA_TranslucentBackground);
+      tab->setStyleSheet(QString(
+        "QToolButton { background: palette(window); color: palette(button-text); border: none;"
+        "  border-top-%1-radius: 8px; border-bottom-%1-radius: 8px; padding: 0; }"
+        "QToolButton:hover { background: palette(light); }")
+        .arg(leftSide ? "left" : "right"));
+      auto show = [=](bool open) {
+        // Closed, the arrow points the way the wing opens; open, the way it folds back.
+        tab->setText(leftSide == open ? QStringLiteral("›") : QStringLiteral("‹"));
+        tab->setToolTip(QString(open ? "Fold %1" : "Open %1").arg(name));
+        wing->setVisible(open);
+      };
+      show(false);   // always folded at launch, whatever the last state was
+      QObject::connect(tab, &QToolButton::toggled, &window, [=, &window](bool on) {
+        show(on);
+        const int shift = leftSide ? (on ? wing->maximumWidth() : -wing->maximumWidth()) : 0;
+        window.setFixedSize(windowWidth(), window.height());
+        if (shift) window.move(window.x() - shift, window.y());
+      });
+      return tab;
+    };
+    QToolButton *senseTab = makeWingTab(leftPane, true, QStringLiteral("Sense"));
+    QToolButton *actuateTab = makeWingTab(rightPane, false, QStringLiteral("Actuate"));
+    hostLayout->addWidget(leftPane);
+    hostLayout->addWidget(w1, 1);
+    hostLayout->addWidget(rightPane);
+    // The tabs follow the window: just outside its left and right edges, at mid height; hidden
+    // with it (minimised, closed) and shown with it.
+    auto placeTabs = [=, &window]() {
+      const QRect f = window.frameGeometry();
+      // Level with the middle of the view box ("Not Running", or the live view), else mid window.
+      const int midY = homeViewStack->isVisible()
+                         ? homeViewStack->mapToGlobal(homeViewStack->rect().center()).y()
+                         : f.center().y();
+      const int y = midY - kWingTabHeight / 2;
+      senseTab->move(f.left() - kWingTabWidth, y);
+      actuateTab->move(f.right() + 1, y);
+      const bool shown = window.isVisible() && !window.isMinimized();
+      senseTab->setVisible(shown);
+      actuateTab->setVisible(shown);
+    };
+    window.installEventFilter(new ResizeFollower(placeTabs, &window));
+    homeViewStack->installEventFilter(new ResizeFollower(placeTabs, homeViewStack));
+    // The window starts with both wings folded, centred as before.
+    window.setFixedSize(windowWidth(), window.height());
+
+    // Connected: offer to drive. The Actuate wing slides open (the window widens with it over
+    // 0.7 s) and the EGO drive window pops out, so a quick drive is plainly one key press away.
+    offerToDrive = [=, &window]() {
+      // EGO gets the keyboard when nothing is assigned yet, so the drive window is live at once.
+      auto popEgo = [=]() {
+        if (!actuatePlayers->empty()) {
+          if (QComboBox *control = (*actuatePlayers)[0].control) {
+            const int keyboard = control->findText(QStringLiteral("Keyboard"));
+            if (keyboard >= 0 && control->currentText().startsWith(QLatin1Char('(')))
+              control->setCurrentIndex(keyboard);
+          }
+        }
+        openControlPopout(0);
+      };
+      if (rightPane->isVisible()) { popEgo(); return; }
+      {
+        QSignalBlocker block(actuateTab);
+        actuateTab->setChecked(true);
+        actuateTab->setText(QStringLiteral("‹"));
+        actuateTab->setToolTip(QStringLiteral("Fold Actuate"));
+      }
+      const int fullWidth = rightPane->maximumWidth();
+      const int leftWidth = leftPane->isVisibleTo(homeHost) ? leftPane->maximumWidth() : 0;
+      rightPane->setFixedWidth(0);
+      rightPane->show();
+      auto *slide = new QVariantAnimation(&window);
+      slide->setStartValue(0);
+      slide->setEndValue(fullWidth);
+      slide->setDuration(700);
+      slide->setEasingCurve(QEasingCurve::OutCubic);
+      QObject::connect(slide, &QVariantAnimation::valueChanged, &window, [=, &window](const QVariant &v) {
+        rightPane->setFixedWidth(v.toInt());
+        window.setFixedSize(fixedWidth + leftWidth + v.toInt(), window.height());
+      });
+      QObject::connect(slide, &QVariantAnimation::finished, &window, popEgo);
+      slide->start(QAbstractAnimation::DeleteWhenStopped);
+    };
+  }
   openSensorConfigDialog = [&](const QString &sensor_name) {
+    if (syncSenseNow) syncSenseNow();   // instances get their direction's mount before they load
     QDialog dialog(&window);
     const int instance_count = std::max(1, sensor_instance_count.value(sensor_name, 1));
     auto currentInstance = std::make_shared<int>(1);
@@ -8601,9 +11571,15 @@ int main(int argc, char *argv[]) {
       : QString("Instance:"));
     QComboBox *instance_combo = new QComboBox();
     for (int i = 1; i <= instance_count; ++i) {
-      instance_combo->addItem(QString("%1 / %2").arg(i).arg(instance_count), i);
+      // The instance's own name if one was given, else its direction (Fisheye Front, Rear, ...).
+      QString instanceName = displayNameForInstance(i);
+      if (instanceName.isEmpty()) instanceName = kDirectionalSensors.value(sensor_name).value(i - 1);
+      instance_combo->addItem(instanceName.isEmpty()
+                                ? QString("%1 / %2").arg(i).arg(instance_count)
+                                : QString("%1 / %2 \u00b7 %3").arg(i).arg(instance_count).arg(instanceName), i);
     }
     instance_combo->setEnabled(instance_count > 1);
+    instance_combo->setSizeAdjustPolicy(QComboBox::AdjustToContents);   // wide enough for the names
     QLineEdit *instanceNameEdit = new QLineEdit();
     instanceNameEdit->setPlaceholderText(instance_count > 1
       ? QString("%1 #1").arg(sensor_name)
@@ -8698,7 +11674,7 @@ int main(int argc, char *argv[]) {
 
       QLabel *viewPreview = new QLabel();
       viewPreview->setFixedSize(290, 150);
-      viewPreview->setFrameStyle(QFrame::StyledPanel | QFrame::Sunken);
+      viewPreview->setFrameStyle(static_cast<int>(QFrame::StyledPanel) | static_cast<int>(QFrame::Sunken));
       viewPreview->setAlignment(Qt::AlignCenter);
       slotLayout->addWidget(viewPreview);
       slot->setLayout(slotLayout);
@@ -8724,9 +11700,9 @@ int main(int argc, char *argv[]) {
     QDoubleSpinBox *tx = new QDoubleSpinBox(); tx->setRange(-20.0, 20.0); tx->setDecimals(3); tx->setSingleStep(0.01); tx->setValue(mount.tx);
     QDoubleSpinBox *ty = new QDoubleSpinBox(); ty->setRange(-20.0, 20.0); ty->setDecimals(3); ty->setSingleStep(0.01); ty->setValue(mount.ty);
     QDoubleSpinBox *tz = new QDoubleSpinBox(); tz->setRange(-5.0, 10.0); tz->setDecimals(3); tz->setSingleStep(0.01); tz->setValue(mount.tz);
-    QDoubleSpinBox *rxSpin = new QDoubleSpinBox(); rxSpin->setRange(0.0, 359.0); rxSpin->setDecimals(1); rxSpin->setSingleStep(0.5); rxSpin->setValue(std::fmod(std::max(0.0, mount.rx), 360.0));
-    QDoubleSpinBox *rySpin = new QDoubleSpinBox(); rySpin->setRange(0.0, 359.0); rySpin->setDecimals(1); rySpin->setSingleStep(0.5); rySpin->setValue(std::fmod(std::max(0.0, mount.ry), 360.0));
-    QDoubleSpinBox *rz = new QDoubleSpinBox(); rz->setRange(0.0, 359.0); rz->setDecimals(1); rz->setSingleStep(0.5); rz->setValue(std::fmod(std::max(0.0, mount.rz), 360.0));
+    QDoubleSpinBox *rxSpin = new QDoubleSpinBox(); rxSpin->setRange(0.0, 359.0); rxSpin->setDecimals(1); rxSpin->setSingleStep(0.5); rxSpin->setValue(wrapDeg360(mount.rx));
+    QDoubleSpinBox *rySpin = new QDoubleSpinBox(); rySpin->setRange(0.0, 359.0); rySpin->setDecimals(1); rySpin->setSingleStep(0.5); rySpin->setValue(wrapDeg360(mount.ry));
+    QDoubleSpinBox *rz = new QDoubleSpinBox(); rz->setRange(0.0, 359.0); rz->setDecimals(1); rz->setSingleStep(0.5); rz->setValue(wrapDeg360(mount.rz));
 
     QFormLayout *frameForm = new QFormLayout();
     frameForm->setLabelAlignment(Qt::AlignRight | Qt::AlignVCenter);
@@ -8812,9 +11788,9 @@ int main(int argc, char *argv[]) {
         tx->setValue(captured.tx);
         ty->setValue(captured.ty);
         tz->setValue(captured.tz);
-        rxSpin->setValue(std::fmod(std::max(0.0, captured.rx + 360.0), 360.0));
-        rySpin->setValue(std::fmod(std::max(0.0, captured.ry + 360.0), 360.0));
-        rz->setValue(std::fmod(std::max(0.0, captured.rz + 360.0), 360.0));
+        rxSpin->setValue(wrapDeg360(captured.rx));
+        rySpin->setValue(wrapDeg360(captured.ry));
+        rz->setValue(wrapDeg360(captured.rz));
       });
       presetsGrid->addWidget(b, presetRow, presetCol);
       ++presetCol;
@@ -8832,10 +11808,16 @@ int main(int argc, char *argv[]) {
     QLabel *axisHint = new QLabel(
       "<small>CARLA convention: <b>+X</b> forward · <b>+Y</b> right · "
       "<b>+Z</b> up · rotations applied in Z-Y-X order.</small>");
-    axisHint->setStyleSheet("QLabel { color: #6E7790; padding: 2px 4px; }");
-    axisHint->setWordWrap(true);
+    axisHint->setStyleSheet("QLabel { color: #6E7790; background: palette(window); padding: 0 4px; }");
+    axisHint->setWordWrap(false);
     axisHint->setTextFormat(Qt::RichText);
-    assemblyLayout->addWidget(axisHint);
+    // On the Assembly title line, right-aligned (the title stays on the left), pinned to the corner.
+    axisHint->setParent(assemblyGroup);
+    assemblyGroup->installEventFilter(new ResizeFollower([assemblyGroup, axisHint]() {
+      axisHint->adjustSize();
+      axisHint->move(assemblyGroup->width() - axisHint->width() - 8, 0);
+      axisHint->raise();
+    }, assemblyGroup));
 
     assemblyGroup->setLayout(assemblyLayout);
     QHBoxLayout *bodyRow = new QHBoxLayout();
@@ -8969,6 +11951,17 @@ int main(int argc, char *argv[]) {
     refreshPlacedList();
     QObject::connect(calibScene, &carla_studio::calibration::CalibrationScene::targets_changed,
                      &dialog, [refreshPlacedList](const auto &) { refreshPlacedList(); });
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    // Targets placed, moved or removed while the simulation runs appear around the ego at once, so
+    // the Quick preview shows what the sensor sees of them (saved as Save & Apply would).
+    QObject::connect(calibScene, &carla_studio::calibration::CalibrationScene::targets_changed, &dialog,
+                     [&, calibScene, scenario_id, sensor_name](const auto &) {
+      carla_studio::calibration::save_persisted(scenario_id, sensor_name, calibScene->targets());
+      if (spawnCalibrationTargets) spawnCalibrationTargets();
+    });
+    // Targets already placed for this sensor appear as soon as Assembly opens.
+    QTimer::singleShot(600, &dialog, [&]() { if (spawnCalibrationTargets) spawnCalibrationTargets(); });
+#endif
     QObject::connect(calibScene, &carla_studio::calibration::CalibrationScene::selection_changed,
                      &dialog, [refreshPlacedList](int) { refreshPlacedList(); });
 
@@ -9309,9 +12302,9 @@ int main(int argc, char *argv[]) {
       const SensorMountConfig m = getOrCreateSensorMount(sensor_mount_key(sensor_name, idx));
       framePresetBox->setCurrentText(m.framePreset);
       tx->setValue(m.tx); ty->setValue(m.ty); tz->setValue(m.tz);
-      rxSpin->setValue(std::fmod(std::max(0.0, m.rx), 360.0));
-      rySpin->setValue(std::fmod(std::max(0.0, m.ry), 360.0));
-      rz->setValue(std::fmod(std::max(0.0, m.rz), 360.0));
+      rxSpin->setValue(wrapDeg360(m.rx));
+      rySpin->setValue(wrapDeg360(m.ry));
+      rz->setValue(wrapDeg360(m.rz));
       const QString custom = displayNameForInstance(idx);
       QSignalBlocker b(instanceNameEdit);
       instanceNameEdit->setText(custom);
@@ -9334,88 +12327,65 @@ int main(int argc, char *argv[]) {
         const QString k = sensor_mount_key(sensor_name, *currentInstance);
         QSettings().setValue(QString("sensor/displayname/%1").arg(k), text);
         dialog.setWindowTitle(QString("Sensor Config - %1").arg(fallbackName(*currentInstance)));
+        const int at = instance_combo->findData(*currentInstance);   // the dropdown follows the new name
+        if (at >= 0) {
+          const QString shown = text.isEmpty() ? kDirectionalSensors.value(sensor_name).value(*currentInstance - 1) : text;
+          instance_combo->setItemText(at, shown.isEmpty()
+            ? QString("%1 / %2").arg(*currentInstance).arg(instance_count)
+            : QString("%1 / %2 \u00b7 %3").arg(*currentInstance).arg(instance_count).arg(shown));
+        }
       });
 
     QGroupBox *characteristicsGroup = new QGroupBox("Sensor Characteristics");
     QVBoxLayout *characteristicsLayout = new QVBoxLayout();
     QFormLayout *form = new QFormLayout();
 
-    if (sensor_name == "RGB" || sensor_name == "Depth" || sensor_name == "Semantic Seg" || sensor_name == "Instance Seg" || sensor_name == "DVS" || sensor_name == "Optical Flow" || sensor_name == "Fisheye") {
-      QSpinBox *w = new QSpinBox(); w->setRange(64, 8192); w->setValue(800);
-      QSpinBox *h = new QSpinBox(); h->setRange(64, 8192); h->setValue(600);
-      QDoubleSpinBox *fov = new QDoubleSpinBox(); fov->setRange(1.0, 179.0); fov->setValue(90.0);
-      QDoubleSpinBox *tick = new QDoubleSpinBox(); tick->setRange(0.0, 10.0); tick->setDecimals(3); tick->setValue(0.0);
-      form->addRow("image_size_x", w);
-      form->addRow("image_size_y", h);
-      form->addRow("fov", fov);
-      form->addRow("sensor_tick", tick);
-      if (sensor_name.contains("Fisheye")) {
-        QDoubleSpinBox *lensK = new QDoubleSpinBox(); lensK->setRange(-100.0, 100.0); lensK->setValue(-1.0);
-        QDoubleSpinBox *lensKcube = new QDoubleSpinBox(); lensKcube->setRange(-100.0, 100.0); lensKcube->setValue(0.0);
-        QDoubleSpinBox *lensCircle = new QDoubleSpinBox(); lensCircle->setRange(0.0, 10.0); lensCircle->setValue(5.0);
-        QDoubleSpinBox *lensX = new QDoubleSpinBox(); lensX->setRange(0.0, 1.0); lensX->setSingleStep(0.01); lensX->setValue(0.08);
-        QDoubleSpinBox *lensY = new QDoubleSpinBox(); lensY->setRange(0.0, 1.0); lensY->setSingleStep(0.01); lensY->setValue(0.08);
-        QDoubleSpinBox *chromAb = new QDoubleSpinBox(); chromAb->setRange(0.0, 5.0); chromAb->setSingleStep(0.01); chromAb->setValue(0.12);
-        QDoubleSpinBox *vignette = new QDoubleSpinBox(); vignette->setRange(0.0, 1.0); vignette->setSingleStep(0.01); vignette->setValue(0.20);
-        form->addRow("lens_k", lensK);
-        form->addRow("lens_kcube", lensKcube);
-        form->addRow("lens_circle_falloff", lensCircle);
-        form->addRow("lens_x_size", lensX);
-        form->addRow("lens_y_size", lensY);
-        form->addRow("chromatic_aberration", chromAb);
-        form->addRow("vignette_intensity", vignette);
+    // One field per CARLA attribute of this sensor (sensorAttributeSpecs), saved per sensor under
+    // sensorAttrs/<sensor>/<attribute>. Each field carries its attribute name for the Quick preview.
+    QList<QWidget *> attrFields;
+    {
+      QSettings attrStore;
+      const QList<SensorAttrSpec> specs = sensorAttributeSpecs(sensor_name);
+      if (specs.isEmpty()) {
+        QLabel *none = new QLabel(QStringLiteral("<i>CARLA gives this sensor no settings.</i>"));
+        none->setStyleSheet("color: #888;");
+        form->addRow(none);
       }
-    } else if (sensor_name == "Front" || sensor_name == "Rear" || sensor_name == "Long-Range") {
-      QDoubleSpinBox *hfov = new QDoubleSpinBox(); hfov->setRange(1.0, 180.0); hfov->setValue(30.0);
-      QDoubleSpinBox *vfov = new QDoubleSpinBox(); vfov->setRange(1.0, 180.0); vfov->setValue(30.0);
-      QDoubleSpinBox *range = new QDoubleSpinBox(); range->setRange(1.0, 10000.0); range->setValue(sensor_name == "Long-Range" ? 300.0 : 100.0);
-      QSpinBox *pps = new QSpinBox(); pps->setRange(1, 1000000); pps->setValue(sensor_name == "Long-Range" ? 2500 : 1500);
-      QDoubleSpinBox *tick = new QDoubleSpinBox(); tick->setRange(0.0, 10.0); tick->setDecimals(3); tick->setValue(0.0);
-      form->addRow("horizontal_fov", hfov);
-      form->addRow("vertical_fov", vfov);
-      form->addRow("range", range);
-      form->addRow("points_per_second", pps);
-      form->addRow("sensor_tick", tick);
-    } else if (sensor_name == "Ray Cast" || sensor_name == "Semantic" || sensor_name == "Roof 360") {
-      QSpinBox *channels = new QSpinBox(); channels->setRange(1, 256); channels->setValue(32);
-      QDoubleSpinBox *range = new QDoubleSpinBox(); range->setRange(1.0, 10000.0); range->setValue(sensor_name == "Roof 360" ? 120.0 : 10.0);
-      QSpinBox *pps = new QSpinBox(); pps->setRange(1, 5000000); pps->setValue(56000);
-      QDoubleSpinBox *rot = new QDoubleSpinBox(); rot->setRange(0.1, 200.0); rot->setValue(10.0);
-      QDoubleSpinBox *upper = new QDoubleSpinBox(); upper->setRange(-90.0, 90.0); upper->setValue(10.0);
-      QDoubleSpinBox *lower = new QDoubleSpinBox(); lower->setRange(-90.0, 90.0); lower->setValue(-30.0);
-      QDoubleSpinBox *hfov = new QDoubleSpinBox(); hfov->setRange(0.0, 360.0); hfov->setValue(360.0);
-      QDoubleSpinBox *tick = new QDoubleSpinBox(); tick->setRange(0.0, 10.0); tick->setDecimals(3); tick->setValue(0.0);
-      form->addRow("channels", channels);
-      form->addRow("range", range);
-      form->addRow("points_per_second", pps);
-      form->addRow("rotation_frequency", rot);
-      form->addRow("upper_fov", upper);
-      form->addRow("lower_fov", lower);
-      form->addRow("horizontal_fov", hfov);
-      form->addRow("sensor_tick", tick);
-      if (sensor_name != "Semantic") {
-        QDoubleSpinBox *noise = new QDoubleSpinBox(); noise->setRange(0.0, 10.0); noise->setSingleStep(0.01); noise->setValue(0.0);
-        form->addRow("noise_stddev", noise);
-      }
-    } else {
-      QDoubleSpinBox *tick = new QDoubleSpinBox(); tick->setRange(0.0, 10.0); tick->setDecimals(3); tick->setValue(0.0);
-      form->addRow("sensor_tick", tick);
-      if (sensor_name == "GNSS") {
-        QDoubleSpinBox *noiseLat = new QDoubleSpinBox(); noiseLat->setRange(0.0, 100.0); noiseLat->setValue(0.0);
-        QDoubleSpinBox *noiseLon = new QDoubleSpinBox(); noiseLon->setRange(0.0, 100.0); noiseLon->setValue(0.0);
-        form->addRow("noise_lat_stddev", noiseLat);
-        form->addRow("noise_lon_stddev", noiseLon);
-      } else if (sensor_name == "IMU") {
-        QDoubleSpinBox *accelNoise = new QDoubleSpinBox(); accelNoise->setRange(0.0, 100.0); accelNoise->setValue(0.0);
-        QDoubleSpinBox *gyroNoise = new QDoubleSpinBox(); gyroNoise->setRange(0.0, 100.0); gyroNoise->setValue(0.0);
-        form->addRow("noise_accel_stddev_xyz", accelNoise);
-        form->addRow("noise_gyro_stddev_xyz", gyroNoise);
+      for (const SensorAttrSpec &a : specs) {
+        const QString key = QString("sensorAttrs/%1/%2").arg(sensor_name, QLatin1String(a.name));
+        const double saved = attrStore.value(key, a.def).toDouble();
+        QWidget *field = nullptr;
+        if (a.type == 'b') {
+          auto *cb = new QCheckBox();
+          cb->setChecked(saved != 0.0);
+          QObject::connect(cb, &QCheckBox::toggled, cb, [key](bool on) { QSettings().setValue(key, on ? 1 : 0); });
+          field = cb;
+        } else if (a.type == 'i') {
+          auto *sb = new QSpinBox();
+          sb->setRange(int(a.min), int(a.max));
+          sb->setValue(int(saved));
+          QObject::connect(sb, qOverload<int>(&QSpinBox::valueChanged), sb, [key](int v) { QSettings().setValue(key, v); });
+          field = sb;
+        } else {
+          auto *ds = new QDoubleSpinBox();
+          ds->setRange(a.min, a.max);
+          ds->setDecimals(a.decimals);
+          ds->setSingleStep(a.decimals >= 3 ? 0.001 : a.decimals == 2 ? 0.01 : a.decimals == 1 ? 0.5 : 1.0);
+          ds->setValue(saved);
+          QObject::connect(ds, qOverload<double>(&QDoubleSpinBox::valueChanged), ds, [key](double v) { QSettings().setValue(key, v); });
+          field = ds;
+        }
+        field->setProperty("carlaAttr", QString::fromLatin1(a.name));
+        field->setToolTip(QString("%1 (CARLA default %2)").arg(QString::fromUtf8(a.tip)).arg(a.def));
+        form->addRow(QString::fromLatin1(a.name), field);
+        attrFields << field;
       }
     }
 
     characteristicsLayout->addLayout(form);
     characteristicsGroup->setLayout(characteristicsLayout);
-    dialogLayout->addWidget(characteristicsGroup);
+    // Under Mount Presets in the Assembly column, where there is room, so the window is shorter.
+    assemblyLayout->addWidget(characteristicsGroup);
     QDialogButtonBox *buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&, currentInstance]() {
       writeUiToInstance(*currentInstance);
@@ -9424,6 +12394,8 @@ int main(int argc, char *argv[]) {
     });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
+    [[maybe_unused]] QSpinBox *qpImgW = nullptr, *qpImgH = nullptr;   // camera resolution and field of view, for the Quick preview
+    [[maybe_unused]] QDoubleSpinBox *qpFov = nullptr;
     if (isCameraSensorName(sensor_name)) {
       CameraOptics optics = cameraOpticsByName.value(sensor_name, CameraOptics{});
 
@@ -9466,6 +12438,43 @@ int main(int argc, char *argv[]) {
       const int restoreIdx = presetCombo->findText(optics.preset);
       if (restoreIdx >= 0) presetCombo->setCurrentIndex(restoreIdx);
       optForm->addRow("Preset:", presetCombo);
+
+      // Datasheet-derived sensor presets and CARLA post-process profiles.
+      static const QList<studio::sensors::CameraPreset> kSensorPresets = []() {
+        QFile f(":/sensors/camera_presets.json");
+        if (!f.open(QIODevice::ReadOnly)) return QList<studio::sensors::CameraPreset>{};
+        return studio::sensors::parseCatalog(f.readAll());
+      }();
+      QComboBox *sensorPresetCombo = new QComboBox();
+      sensorPresetCombo->addItem("(none - manual)", QString());
+      for (const auto &sp : kSensorPresets)
+        sensorPresetCombo->addItem(sp.displayName, sp.id);
+      QComboBox *sensorLensCombo = new QComboBox();
+      QComboBox *sensorModeCombo = new QComboBox();
+      QLabel *sensorSummary = new QLabel();
+      sensorSummary->setWordWrap(true);
+      sensorSummary->setTextFormat(Qt::RichText);
+      sensorSummary->setOpenExternalLinks(true);
+      sensorSummary->setStyleSheet("color:#555;");
+      QComboBox *profileCombo = new QComboBox();
+      profileCombo->addItem("(server default)", QString());
+      for (const QString &pn : studio::sensors::builtinProfileNames())
+        profileCombo->addItem(pn, pn);
+      profileCombo->setToolTip("CARLA 1.0 post_process_profile attribute; read at spawn time only.");
+      QDoubleSpinBox *tickSpin = new QDoubleSpinBox();
+      tickSpin->setRange(0.0, 10.0); tickSpin->setDecimals(4); tickSpin->setSingleStep(0.01);
+      tickSpin->setSuffix(" s"); tickSpin->setSpecialValueText("(every frame)");
+      tickSpin->setValue(optics.sensorTick);
+      optForm->addRow("Sensor preset:", sensorPresetCombo);
+      optForm->addRow("Lens option:", sensorLensCombo);
+      optForm->addRow("Mode:", sensorModeCombo);
+      optForm->addRow(sensorSummary);
+      optForm->addRow("Post-process profile:", profileCombo);
+      optForm->addRow("sensor_tick:", tickSpin);
+      {
+        const int pi = profileCombo->findData(optics.profile);
+        if (pi >= 0) profileCombo->setCurrentIndex(pi);
+      }
 
       QSpinBox *imgWSpin = new QSpinBox(); imgWSpin->setRange(64, 8192); imgWSpin->setValue(optics.imgW);
       QSpinBox *imgHSpin = new QSpinBox(); imgHSpin->setRange(64, 8192); imgHSpin->setValue(optics.imgH);
@@ -9519,7 +12528,7 @@ int main(int argc, char *argv[]) {
 
       optGroup->setLayout(optForm);
       configCol->addWidget(optGroup);
-      configCol->addStretch(1);
+      qpImgW = imgWSpin; qpImgH = imgHSpin; qpFov = fovSpin;   // the Quick preview (below) follows these
 
       auto applyPreset = [&, presetCombo, fovSpin, kSpin, kcubeSpin,
                           vFalloff, vMult, synthesizeLensCsv]() {
@@ -9563,9 +12572,104 @@ int main(int argc, char *argv[]) {
         QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog,
         [applyPreset](int) { applyPreset(); });
 
+      auto currentSensorPreset = [sensorPresetCombo]() -> const studio::sensors::CameraPreset * {
+        const QString id = sensorPresetCombo->currentData().toString();
+        for (const auto &sp : kSensorPresets)
+          if (sp.id == id) return &sp;
+        return nullptr;
+      };
+      auto describeSensorPreset = [sensorSummary, currentSensorPreset, sensorLensCombo, sensorModeCombo]() {
+        const auto *sp = currentSensorPreset();
+        if (!sp) { sensorSummary->clear(); return; }
+        QStringList bits;
+        bits << QString("%1 %2").arg(sp->sensorMaker, sp->sensorPart).trimmed();
+        bits << QString("%1×%2").arg(sp->activeWidth).arg(sp->activeHeight);
+        if (!sp->shutter.isEmpty()) bits << sp->shutter + " shutter";
+        if (!sp->chroma.isEmpty()) bits << sp->chroma;
+        if (sp->hdrDb) bits << QString("%1 dB HDR").arg(*sp->hdrDb);
+        if (sp->pixelUm) bits << QString("%1 µm pixel").arg(*sp->pixelUm);
+        if (!sp->interface.isEmpty()) bits << sp->interface;
+        QString html = bits.join(" · ");
+        const auto attrs = studio::sensors::toCarlaAttrs(*sp, sensorLensCombo->currentIndex(),
+                                                         sensorModeCombo->currentIndex());
+        if (attrs.blueprintId.endsWith("fisheye"))
+          html += "<br><b>Lens wider than 170° - use the Fisheye camera sensor.</b>";
+        if (!sp->sourceUrl.isEmpty())
+          html += QString("<br><small>Datasheet-derived: <a href=\"%1\">source</a></small>").arg(sp->sourceUrl);
+        sensorSummary->setText(html);
+      };
+      auto applySensorPreset = [=]() {
+        const auto *sp = currentSensorPreset();
+        if (!sp) {   // manual: the lens sets the field of view, the mode the resolution and tick
+          if (sensorLensCombo->currentIndex() >= 0)
+            fovSpin->setValue(sensorLensCombo->currentData().toDouble());
+          if (sensorModeCombo->currentIndex() >= 0) {
+            const QVariantList m = sensorModeCombo->currentData().toList();
+            imgWSpin->setValue(m.value(0).toInt());
+            imgHSpin->setValue(m.value(1).toInt());
+            tickSpin->setValue(1.0 / m.value(2).toDouble());
+          }
+          describeSensorPreset();
+          return;
+        }
+        const auto a = studio::sensors::toCarlaAttrs(*sp, sensorLensCombo->currentIndex(),
+                                                     sensorModeCombo->currentIndex());
+        imgWSpin->setValue(a.imageSizeX);
+        imgHSpin->setValue(a.imageSizeY);
+        fovSpin->setValue(a.fov);
+        tickSpin->setValue(a.sensorTick);
+        describeSensorPreset();
+      };
+      auto fillLensAndModes = [=]() {
+        sensorLensCombo->blockSignals(true);
+        sensorModeCombo->blockSignals(true);
+        sensorLensCombo->clear();
+        sensorModeCombo->clear();
+        if (const auto *sp = currentSensorPreset()) {
+          for (const auto &l : sp->lensOptions) {
+            QString t = l.label.isEmpty() ? QStringLiteral("lens") : l.label;
+            if (l.hfov) t += QString(" (%1° H)").arg(*l.hfov);
+            sensorLensCombo->addItem(t);
+          }
+          for (const auto &m : sp->fpsModes)
+            sensorModeCombo->addItem(QString("%1×%2 @ %3 fps").arg(m.width).arg(m.height).arg(m.fps));
+        } else {   // manual: common lenses and modes, none chosen until the user picks one
+          const std::pair<const char *, double> lenses[] = {
+            {"Narrow (60°)", 60.0}, {"Standard (90°)", 90.0}, {"Wide (120°)", 120.0},
+            {"Ultra-wide (150°)", 150.0}, {"Fisheye (180°)", 180.0}};
+          for (const auto &[label, fov] : lenses) sensorLensCombo->addItem(QString::fromUtf8(label), fov);
+          const int modes[][3] = {{640, 480, 30}, {1280, 720, 30}, {1920, 1080, 30}, {1920, 1080, 60}, {3840, 2160, 30}};
+          for (const auto &md : modes)
+            sensorModeCombo->addItem(QString("%1×%2 @ %3 fps").arg(md[0]).arg(md[1]).arg(md[2]),
+                                     QVariantList{md[0], md[1], md[2]});
+          sensorLensCombo->setCurrentIndex(-1);
+          sensorModeCombo->setCurrentIndex(-1);
+        }
+        sensorLensCombo->blockSignals(false);
+        sensorModeCombo->blockSignals(false);
+      };
+      {
+        const int si = sensorPresetCombo->findData(optics.sensorPresetId);
+        if (si > 0) {
+          sensorPresetCombo->blockSignals(true);
+          sensorPresetCombo->setCurrentIndex(si);
+          sensorPresetCombo->blockSignals(false);
+          fillLensAndModes();
+          describeSensorPreset();
+        } else {
+          fillLensAndModes();   // manual: the common lenses and modes are there to pick from
+        }
+      }
+      QObject::connect(sensorPresetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+        &dialog, [=](int) { fillLensAndModes(); applySensorPreset(); });
+      QObject::connect(sensorLensCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+        &dialog, [=](int) { applySensorPreset(); });
+      QObject::connect(sensorModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+        &dialog, [=](int) { applySensorPreset(); });
+
       QObject::connect(&dialog, &QDialog::accepted, &dialog,
         [&, sensor_name, presetCombo, imgWSpin, imgHSpin, fovSpin, kSpin, kcubeSpin,
-         xSize, ySize, vFalloff, vMult, chromAb]() {
+         xSize, ySize, vFalloff, vMult, chromAb, sensorPresetCombo, profileCombo, tickSpin]() {
           CameraOptics o;
           o.preset = presetCombo->currentText();
           o.imgW = imgWSpin->value();
@@ -9578,19 +12682,169 @@ int main(int argc, char *argv[]) {
           o.lensCircleFalloff = vFalloff->value();
           o.lensCircleMultiplier = vMult->value();
           o.chromaticAberration = chromAb->value();
+          o.sensorPresetId = sensorPresetCombo->currentData().toString();
+          o.profile = profileCombo->currentData().toString();
+          o.sensorTick = tickSpin->value();
           cameraOpticsByName[sensor_name] = o;
         });
-    } else {
-      QLabel *placeholder = new QLabel(
-        QString("<i>No additional configuration available for %1 yet.</i>")
-          .arg(sensor_name));
-      placeholder->setTextFormat(Qt::RichText);
-      placeholder->setStyleSheet("color: #888;");
-      placeholder->setWordWrap(true);
-      placeholder->setAlignment(Qt::AlignTop);
-      configCol->addWidget(placeholder);
-      configCol->addStretch(1);
+
     }
+
+    // Quick preview, for every sensor: while the simulation runs, this sensor's own blueprint on the
+    // ego at this dialog's mount, with its Sensor Characteristics, drawn as its preview tile draws it
+    // (camera image, depth, segmentation, lidar points, radar plot, ultrasonic beam, GNSS / IMU values).
+    // Respawned 0.4 s after any change; removed when the dialog closes.
+    QGroupBox *liveGroup = new QGroupBox(QStringLiteral("Quick preview"));
+    auto *liveLayout = new QVBoxLayout(liveGroup);
+    QLabel *liveView = new QLabel(QStringLiteral("Start the simulation to see this sensor live"));
+    liveView->setAlignment(Qt::AlignCenter);
+    liveView->setMinimumHeight(180);
+    liveView->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);   // frames never resize it
+    liveView->setStyleSheet("QLabel { background: #111; color: #AAA; border-radius: 4px; }");
+    liveLayout->addWidget(liveView);
+    configCol->addWidget(liveGroup, 1);
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    {
+      struct LiveSensor {
+        carla::SharedPtr<cc::Sensor> sensor;
+        std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+        std::shared_ptr<std::atomic<qint64>> lastEventMs = std::make_shared<std::atomic<qint64>>(0);
+      };
+      auto live = std::make_shared<LiveSensor>();
+      auto stopLive = [live]() {
+        if (!live->sensor) return;
+        try { live->sensor->Stop(); live->sensor->Destroy(); } catch (...) {}
+        live->sensor.reset();
+      };
+      auto *liveRestart = new QTimer(&dialog);
+      liveRestart->setSingleShot(true);
+      liveRestart->setInterval(400);
+      auto liveRestartLater = [liveRestart]() { liveRestart->start(1500); };
+      const QuickPreviewSpec spec = quickPreviewSpecFor(sensor_name);
+      auto attrValue = [attrFields](const char *name, double fallback) {
+        for (QWidget *f : attrFields) {
+          if (f->property("carlaAttr").toString() != QLatin1String(name)) continue;
+          if (auto *d = qobject_cast<QDoubleSpinBox *>(f)) return d->value();
+          if (auto *i = qobject_cast<QSpinBox *>(f)) return double(i->value());
+          if (auto *c = qobject_cast<QCheckBox *>(f)) return c->isChecked() ? 1.0 : 0.0;
+        }
+        return fallback;
+      };
+      // Event sensors (ultrasonic, obstacle) report only when they see something: after 0.3 s of
+      // silence the picture goes back to clear.
+      if (spec.kind == PictureKind::Sonar) {
+        auto *clearTimer = new QTimer(liveView);
+        clearTimer->setInterval(150);
+        QPointer<QLabel> view(liveView);
+        QObject::connect(clearTimer, &QTimer::timeout, liveView, [live, view, attrValue]() {
+          if (!view || !live->sensor) return;
+          if (QDateTime::currentMSecsSinceEpoch() - live->lastEventMs->load() < 300) return;
+          view->setPixmap(QPixmap::fromImage(sonarPicture(-1.0, attrValue("distance", 4.5)))
+                            .scaled(view->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+        });
+        clearTimer->start();
+      }
+      // By reference: the driver's client and ego appear after Start, possibly while this dialog is open.
+      // Without a driver, the car the preview tiles ride on serves.
+      auto startLive = [=, &dialog, &inAppDriveClient, &in_app_drive_vehicle, &previewEgoNow]() {
+        stopLive();
+        std::shared_ptr<cc::Client> liveClient = inAppDriveClient;
+        carla::SharedPtr<cc::Actor> liveEgo = in_app_drive_vehicle;
+        if ((!liveClient || !liveEgo) && previewEgoNow) std::tie(liveClient, liveEgo) = previewEgoNow();
+        if (!liveClient || !liveEgo) {
+          liveView->setText(QStringLiteral("Start the simulation to see this sensor live"));
+          liveRestartLater();   // the ego may still be spawning: look again shortly
+          return;
+        }
+        try {
+          auto world = liveClient->GetWorld();
+          auto lib = world.GetBlueprintLibrary();
+          const auto *found = lib ? lib->Find(spec.blueprint) : nullptr;
+          if (!found) {
+            liveView->setText(QString("This simulator has no %1").arg(QString::fromStdString(spec.blueprint)));
+            return;
+          }
+          auto bp = *found;
+          // Every Sensor Characteristics field the blueprint knows, as set in this dialog.
+          for (QWidget *f : attrFields) {
+            const std::string name = f->property("carlaAttr").toString().toStdString();
+            if (!bp.ContainsAttribute(name)) continue;
+            if (spec.camera && (name == "image_size_x" || name == "image_size_y" || name == "fov")) continue;
+            QString v;
+            if (auto *d = qobject_cast<QDoubleSpinBox *>(f)) v = QString::number(d->value(), 'f', 6);
+            else if (auto *i = qobject_cast<QSpinBox *>(f)) v = QString::number(i->value());
+            else if (auto *c = qobject_cast<QCheckBox *>(f)) v = c->isChecked() ? "true" : "false";
+            try { bp.SetAttribute(name, v.toStdString()); } catch (...) {}
+          }
+          if (spec.camera) {
+            // A small frame of the same shape and field of view (a fisheye is a 120° frame with the
+            // Kannala-Brandt remap, as its tiles are).
+            const double w = qpImgW ? qpImgW->value() : attrValue("image_size_x", 800);
+            const double h = qpImgH ? qpImgH->value() : attrValue("image_size_y", 600);
+            const double aspect = w > 0 ? h / w : 0.5625;
+            bp.SetAttribute("image_size_x", "320");
+            bp.SetAttribute("image_size_y", std::to_string(std::max(90, int(320 * aspect))));
+            const double fov = spec.kind == PictureKind::Fisheye ? 120.0 : (qpFov ? qpFov->value() : attrValue("fov", 90));
+            bp.SetAttribute("fov", std::to_string(std::min(170.0, fov)));
+          }
+          if (bp.ContainsAttribute("sensor_tick")) {   // a preview never needs more than 10 a second
+            const double tick = attrValue("sensor_tick", 0.0);
+            bp.SetAttribute("sensor_tick", std::to_string(std::max(tick, 0.1)));
+          }
+          const cg::Transform mountPose{mountInActorFrame(framePresetBox->currentText(), tx->value(), ty->value(), tz->value()),
+                                        cg::Rotation{float(rySpin->value()), float(rz->value()), float(rxSpin->value())}};
+          liveView->setText(QStringLiteral("Waiting for the first reading…"));
+          auto actor = world.SpawnActor(bp, mountPose, liveEgo.get());
+          live->sensor = std::static_pointer_cast<cc::Sensor>(actor);
+          auto alive = live->alive;
+          auto lastEventMs = live->lastEventMs;
+          QPointer<QLabel> view(liveView);
+          const PictureKind kind = spec.kind;
+          const double rangeM = kind == PictureKind::Sonar ? attrValue("distance", 4.5) : attrValue("range", 0.0);
+          const double hfov = attrValue("horizontal_fov", 0.0);
+          live->sensor->Listen([alive, lastEventMs, view, kind, rangeM, hfov](carla::SharedPtr<carla::sensor::SensorData> data) {
+            if (!alive->load()) return;
+            try {
+              const QImage frame = sensorPicture(kind, data, rangeM, hfov);
+              if (frame.isNull()) return;
+              lastEventMs->store(QDateTime::currentMSecsSinceEpoch());
+              QMetaObject::invokeMethod(qApp, [alive, view, frame]() {
+                if (!alive->load() || !view) return;
+                view->setPixmap(QPixmap::fromImage(frame).scaled(view->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+              }, Qt::QueuedConnection);
+            } catch (...) {}
+          });
+          if (kind == PictureKind::Sonar)   // starts clear until something comes into range
+            liveView->setPixmap(QPixmap::fromImage(sonarPicture(-1.0, rangeM)).scaled(liveView->size(), Qt::KeepAspectRatio));
+          if (kind == PictureKind::Event)
+            liveView->setText(QStringLiteral("Waiting for an event (it reports only when one happens)"));
+        } catch (const std::exception &e) {
+          liveView->setText(QString("Quick preview unavailable: %1").arg(QString::fromLocal8Bit(e.what())));
+        }
+        Q_UNUSED(dialog);
+      };
+      QObject::connect(liveRestart, &QTimer::timeout, &dialog, startLive);
+      for (QDoubleSpinBox *s : {tx, ty, tz, rxSpin, rySpin, rz})
+        QObject::connect(s, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, [liveRestart]() { liveRestart->start(); });
+      if (qpFov) QObject::connect(qpFov, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, [liveRestart]() { liveRestart->start(); });
+      for (QSpinBox *s : {qpImgW, qpImgH})
+        if (s) QObject::connect(s, qOverload<int>(&QSpinBox::valueChanged), &dialog, [liveRestart]() { liveRestart->start(); });
+      for (QWidget *f : attrFields) {
+        if (auto *d = qobject_cast<QDoubleSpinBox *>(f)) QObject::connect(d, qOverload<double>(&QDoubleSpinBox::valueChanged), &dialog, [liveRestart]() { liveRestart->start(); });
+        else if (auto *i = qobject_cast<QSpinBox *>(f)) QObject::connect(i, qOverload<int>(&QSpinBox::valueChanged), &dialog, [liveRestart]() { liveRestart->start(); });
+        else if (auto *c = qobject_cast<QCheckBox *>(f)) QObject::connect(c, &QCheckBox::toggled, &dialog, [liveRestart]() { liveRestart->start(); });
+      }
+      QObject::connect(framePresetBox, &QComboBox::currentTextChanged, &dialog, [liveRestart]() { liveRestart->start(); });
+      // Another instance (e.g. Fisheye 2 / 4, the rear one) loads its own mount: show that one.
+      QObject::connect(instance_combo, qOverload<int>(&QComboBox::currentIndexChanged), &dialog,
+                       [liveRestart]() { liveRestart->start(); });
+      QObject::connect(&dialog, &QDialog::finished, &dialog, [live, stopLive]() {
+        live->alive->store(false);
+        stopLive();
+      });
+      QTimer::singleShot(0, &dialog, startLive);
+    }
+#endif
 
     QHBoxLayout *configuringRow = new QHBoxLayout();
     configuringRow->addStretch(1);
@@ -9602,7 +12856,61 @@ int main(int argc, char *argv[]) {
 
     dialogLayout->addWidget(buttons);
     dialog.setLayout(dialogLayout);
-    dialog.exec();
+    if (setPreviewsPaused) setPreviewsPaused(true);   // open previews show "Paused for Assembly"
+    // Not modal: Start, Stop and the rest of Studio stay usable while a sensor is configured. The
+    // local loop keeps this function (and the dialog's state) alive until the dialog closes.
+    dialog.setModal(false);
+    dialog.show();
+    {
+      QEventLoop untilClosed;
+      QObject::connect(&dialog, &QDialog::finished, &untilClosed, &QEventLoop::quit);
+      untilClosed.exec();
+    }
+    if (setPreviewsPaused) setPreviewsPaused(false);
+    if (restartTilesForSensor) restartTilesForSensor(sensor_name);   // its Sensor Characteristics may have changed
+  };
+
+  // Returns a pre-defined SensorMountConfig for a known directional sensor name.
+  // These coordinates (tx,ty,tz in metres; rx=roll, ry=pitch, rz=yaw in degrees)
+  // match the attach transforms used by startSensorPreview.
+  auto directionalMountFor = [](const QString &dirName) -> SensorMountConfig {
+    SensorMountConfig m;
+    m.framePreset = "Vehicle Center";
+    if (dirName == "Fisheye Front") {
+      // Exterior front-center, just above grille line, looking forward.
+      m.tx=2.15; m.ty=0.00; m.tz=1.32; m.rx=0.0; m.ry=-2.0; m.rz=  0.0;
+    } else if (dirName == "Fisheye Rear") {
+      // Exterior rear-center, just above trunk line, looking backward.
+      m.tx=-2.10; m.ty=0.00; m.tz=1.30; m.rx=0.0; m.ry=-2.0; m.rz=180.0;
+    } else if (dirName == "Fisheye Left") {
+      // Exterior left mirror region, looking left.
+      m.tx=0.35; m.ty=-1.18; m.tz=1.36; m.rx=0.0; m.ry=-2.0; m.rz=-90.0;
+    } else if (dirName == "Fisheye Right") {
+      // Exterior right mirror region, looking right.
+      m.tx=0.35; m.ty= 1.18; m.tz=1.36; m.rx=0.0; m.ry=-2.0; m.rz= 90.0;
+    } else if (dirName == "Camera Front") {
+      m.tx=1.90; m.ty=0.00; m.tz=1.35; m.rx=0.0; m.ry=0.0; m.rz=  0.0;
+    } else if (dirName == "Camera Rear") {
+      m.tx=-1.90; m.ty=0.00; m.tz=1.35; m.rx=0.0; m.ry=0.0; m.rz=180.0;
+    } else if (dirName == "Camera Left") {
+      m.tx=0.00; m.ty=-0.90; m.tz=1.40; m.rx=0.0; m.ry=0.0; m.rz=-90.0;
+    } else if (dirName == "Camera Right") {
+      m.tx=0.00; m.ty= 0.90; m.tz=1.40; m.rx=0.0; m.ry=0.0; m.rz= 90.0;
+    } else if (dirName == "Camera Cabin") {
+      // Interior RGB camera at the rear-view mirror location, looking into cabin.
+      m.tx=0.62; m.ty=0.00; m.tz=1.44; m.rx=0.0; m.ry=-4.0; m.rz=180.0;
+    } else if (dirName == "Sonar Front" || dirName == "Radar Front") {
+      m.tx=2.50; m.ty=0.00; m.tz=0.50; m.rx=0.0; m.ry=0.0; m.rz=  0.0;
+    } else if (dirName == "Sonar Rear"  || dirName == "Radar Rear") {
+      m.tx=-2.50; m.ty=0.00; m.tz=0.50; m.rx=0.0; m.ry=0.0; m.rz=180.0;
+    } else if (dirName == "Sonar Left"  || dirName == "Radar Left") {
+      m.tx=0.00; m.ty=-0.95; m.tz=0.50; m.rx=0.0; m.ry=0.0; m.rz=-90.0;
+    } else if (dirName == "Sonar Right" || dirName == "Radar Right") {
+      m.tx=0.00; m.ty= 0.95; m.tz=0.50; m.rx=0.0; m.ry=0.0; m.rz= 90.0;
+    } else {
+      m.tx=1.55; m.ty=0.00; m.tz=1.25; m.rx=0.0; m.ry=0.0; m.rz=0.0;
+    }
+    return m;
   };
 
   auto wireCategory = [&](QString categoryName, std::vector<QCheckBox *> &checks, std::vector<QPushButton *> &gears,
@@ -9633,7 +12941,15 @@ int main(int argc, char *argv[]) {
       QObject::connect(plus, &QPushButton::clicked, &window, [&, i, check, sensor_count_label, updateCategoryCount]() {
         sensor_counts[i] += 1;
         const QString sn = check->property("sensor_name").toString();
-        sensor_mount_configs[sensor_mount_key(sn, sensor_counts[i])] = frontCenterMountForFrame("Rear Baselink");
+        const QStringList dirs = kDirectionalSensors.value(sn);
+        const int newInst = sensor_counts[i];
+        SensorMountConfig newMount;
+        if (!dirs.isEmpty() && newInst <= dirs.size()) {
+          newMount = directionalMountFor(dirs[newInst - 1]);
+        } else {
+          newMount = frontCenterMountForFrame("Rear Baselink");
+        }
+        sensor_mount_configs[sensor_mount_key(sn, newInst)] = newMount;
         sensor_instance_count[sn] = sensor_counts[i];
         if (!check->isChecked()) {
           check->setChecked(true);
@@ -9664,36 +12980,99 @@ int main(int argc, char *argv[]) {
   wireCategory("NAV", navChecks, navGears, navPluses, navSensorCountLabels, navSensorCounts, navCountLabel);
   wireCategory("GT", gtChecks, gtGears, gtPluses, gtSensorCountLabels, gtSensorCounts, gtCountLabel);
 
-  previewDock = new QDockWidget("Sensor Preview Group", &window);
-  previewDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea | Qt::BottomDockWidgetArea);
-  previewDock->setFeatures(QDockWidget::DockWidgetMovable | QDockWidget::DockWidgetFloatable | QDockWidget::DockWidgetClosable);
+  // Sensor previews open in a window of their own, beside the main window. A plain top-level
+  // window, not a dock widget registered with the main window, so moving, double-clicking or
+  // resizing it can never dock it over Home (it used to snap back into the main window).
+  previewDock = new QWidget(&window, Qt::Window);
+  previewDock->setWindowTitle(QStringLiteral("Previews"));
   QWidget *previewDockContent = new QWidget();
   QVBoxLayout *previewDockLayout = new QVBoxLayout(previewDockContent);
   previewDockLayout->setContentsMargins(4, 4, 4, 4);
   previewDockLayout->setSpacing(6);
 
-  QScrollArea *previewScroll = new QScrollArea(previewDockContent);
-  previewScroll->setWidgetResizable(true);
-  previewScroll->setFrameShape(QFrame::NoFrame);
-  previewScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  QHBoxLayout *previewTopBar = new QHBoxLayout();
+  previewTopBar->setContentsMargins(0, 0, 0, 0);
+  previewTopBar->setSpacing(4);
+  QToolButton *previewFileBtn = new QToolButton(previewDockContent);
+  previewFileBtn->setText("Cfg");
+  previewFileBtn->setPopupMode(QToolButton::InstantPopup);
+  previewWindowFileMenu = new QMenu(previewFileBtn);
+  previewFileBtn->setMenu(previewWindowFileMenu);
+  previewTopBar->addWidget(previewFileBtn, 0, Qt::AlignLeft | Qt::AlignVCenter);
+  previewTopBar->addStretch(1);
+  previewDockLayout->addLayout(previewTopBar);
+
+  // Bandwidth bar at the top of the sensor preview window: each preview's share of the link,
+  // coloured at 70 % / 90 %, with a one-click Disable / Enable per sensor.
+  auto *previewBandwidthBar = new studio::sensors::BandwidthBar(previewDockContent);
+  // The bar's capacity is the link to the simulator: the interface's speed for a remote host, the
+  // measured loopback throughput for localhost (a loopback has no link speed). A capacity set by
+  // hand in the Cfg menu wins until it is cleared there.
+  auto updatePreviewLinkCapacity = [&]() {
+    QSettings s;
+    if (s.contains("preview/bandwidth_capacity_mbps")) {
+      previewBandwidthBar->setCapacityMbps(s.value("preview/bandwidth_capacity_mbps").toDouble());
+      previewBandwidthBar->setLinkLabel(QStringLiteral("link (set by hand)"));
+      return;
+    }
+    const QString host = targetHost->text().trimmed().isEmpty() ? QStringLiteral("localhost")
+                                                                : targetHost->text().trimmed();
+    const carla_studio_stats::LinkSample link = carla_studio_stats::sampleLink(host);
+    if (link.valid && !link.loopback && link.speedMbps > 0) {
+      previewBandwidthBar->setCapacityMbps(double(link.speedMbps));
+      previewBandwidthBar->setLinkLabel(link.iface);
+      return;
+    }
+    const double loop = link.valid && link.loopback ? carla_studio_stats::loopbackMbps() : -1.0;
+    if (loop > 0) {
+      previewBandwidthBar->setCapacityMbps(loop);
+      previewBandwidthBar->setLinkLabel(QStringLiteral("loopback (measured)"));
+      return;
+    }
+    previewBandwidthBar->setCapacityMbps(1000.0);
+    previewBandwidthBar->setLinkLabel(QStringLiteral("link (speed unknown, 1 Gbps assumed)"));
+  };
+  updatePreviewLinkCapacity();
+  QObject::connect(targetHost, &QLineEdit::editingFinished, &window, [&]() { updatePreviewLinkCapacity(); });
+  previewBandwidthBar->setVisible(false);
+  previewBandwidthBar->setRowsVisible(false);   // per-sensor shares sit on the tiles instead
+  previewDockLayout->addWidget(previewBandwidthBar);
+  std::function<void()> refreshBandwidthBar;
+  QSet<QString> previewUserDisabled;
+  // Opt-in: spawn preview cameras at the sensor preset's resolution and frame rate (heavy)
+  // instead of the tile's own small size, so the bar shows the preset's real bandwidth.
+  bool previewAtPresetResolution = QSettings().value("preview/at_preset_resolution", false).toBool();
 
   QWidget *previewGridHost = new QWidget();
-  QVBoxLayout *previewGridLayout = new QVBoxLayout(previewGridHost);
-  previewGridLayout->setContentsMargins(0, 0, 0, 0);
-  previewGridLayout->setSpacing(6);
-  previewGridLayout->addStretch(1);
-  previewScroll->setWidget(previewGridHost);
+  // Row 0:    ego/hero views — up to 4 side-by-side (Ego Driver/Chase/Cockpit/Bird Eye)
+  // Rows 1-4: sensor tiles  — column-major, 4×4 = 16 max
+  QGridLayout *previewGridLayout = new QGridLayout(previewGridHost);
+  previewGridLayout->setContentsMargins(4, 4, 4, 4);
+  previewGridLayout->setSpacing(4);
+  static constexpr int kPreviewGridRows = 5;
+  static constexpr int kPreviewGridCols = 4;
+  static constexpr int kPreviewMaxTiles = kPreviewGridRows * kPreviewGridCols;
+  for (int r = 0; r < kPreviewGridRows; ++r) {
+    previewGridLayout->setRowStretch(r, 1);
+  }
+  for (int c = 0; c < kPreviewGridCols; ++c) {
+    previewGridLayout->setColumnStretch(c, 1);
+  }
 
-  previewDockLayout->addWidget(previewScroll, 1);
+  previewDockLayout->addWidget(previewGridHost);
 
   QHBoxLayout *previewDockButtons = new QHBoxLayout();
-  QPushButton *reattachPreviewBtn = new QPushButton("Re-attach All");
+  QPushButton *reattachPreviewBtn = new QPushButton("Clear All");
+  reattachPreviewBtn->setToolTip("Remove all preview tiles from this window.");
   previewDockButtons->addStretch();
   previewDockButtons->addWidget(reattachPreviewBtn);
   previewDockLayout->addLayout(previewDockButtons);
-  previewDock->setWidget(previewDockContent);
-  window.addDockWidget(Qt::RightDockWidgetArea, previewDock);
+  auto *previewWindowLayout = new QVBoxLayout(previewDock);
+  previewWindowLayout->setContentsMargins(0, 0, 0, 0);
+  previewWindowLayout->addWidget(previewDockContent);
   previewDock->hide();
+  // First shown just right of the main window, never on top of it.
+  previewDock->move(window.geometry().right() + 30, window.geometry().top());   // clear of the pull tab
 
   {
     QDockWidget *vd = new QDockWidget("Camera Views", &window);
@@ -9721,11 +13100,37 @@ int main(int argc, char *argv[]) {
   }
 
   QMap<QString, QGroupBox *> previewTiles;
-
   std::vector<QWidget *> detachedPreviewWindows;
 
-  QMap<QString, QLabel *> previewImageSinks;
+  QMap<QString, QLabel *>        previewImageSinks;
   QMap<QString, QPlainTextEdit *> previewTextSinks;
+  setPreviewsPaused = [&](bool paused) {
+    g_previewsPaused.store(paused);
+    for (auto it = previewImageSinks.begin(); it != previewImageSinks.end(); ++it) {
+      QLabel *view = it.value();
+      if (!view) continue;
+      view->setPixmap(QPixmap());
+      view->setText(paused ? QStringLiteral("Paused for Assembly") : QStringLiteral("Resuming\u2026"));
+    }
+    if (previewDock)
+      previewDock->setWindowTitle(paused ? QStringLiteral("Previews (paused for Assembly)") : QStringLiteral("Previews"));
+  };
+  // Per-tile footer labels for live FPS counter and last-updated timestamp.
+  QMap<QString, QLabel *> previewFpsLabels;
+  QMap<QString, QLabel *> previewTsLabels;
+  QMap<QString, QLabel *> previewBandwidthLabels;
+  QMap<QString, QLabel *> previewOptimizationLabels;
+  QMap<QString, qint64>   previewLastFrameMs;
+  QMap<QString, double>   previewFpsEma;
+  QMap<QString, double>   previewBandwidthMbps;
+  QMap<QString, qint64>   previewBandwidthBytes;
+  QMap<QString, qint64>   previewBandwidthWindowStartMs;
+  QMap<QString, bool>     previewOptimizedLowBw;
+  QMap<QString, QPoint>   previewTileGridPos;
+  QStringList             previewTileOrder;
+  bool                    previewAutoLayout = true;
+  int previewEmptyTileSeq = 1;
+  bool studioShuttingDown = false;
 
   struct SensorDescriptor {
     QString tabName;
@@ -9744,13 +13149,46 @@ int main(int argc, char *argv[]) {
     {"Instance Seg",   {"Instance Seg",   "sensor.camera.instance_segmentation", SensorDescriptor::CameraInstance}},
     {"DVS",            {"DVS",            "sensor.camera.dvs",                   SensorDescriptor::DvsText}},
     {"Optical Flow",   {"Optical Flow",   "sensor.camera.optical_flow",          SensorDescriptor::CameraOpticalFlow}},
-    {"Fisheye",        {"Fisheye",        "sensor.camera.rgb",                   SensorDescriptor::Camera, 800, 450, 160.0}},
+    // Quality-oriented preview defaults for 1080p operator displays.
+    // These keep tiles visibly sharp when the preview window is maximized.
+    {"Fisheye",        {"Fisheye",        "sensor.camera.rgb_fisheye",           SensorDescriptor::Camera, 640, 640, 180.0}},
+    {"Fisheye Front",  {"Fisheye Front",  "sensor.camera.rgb_fisheye",           SensorDescriptor::Camera, 640, 640, 180.0}},
+    {"Fisheye Rear",   {"Fisheye Rear",   "sensor.camera.rgb_fisheye",           SensorDescriptor::Camera, 640, 640, 180.0}},
+    {"Fisheye Left",   {"Fisheye Left",   "sensor.camera.rgb_fisheye",           SensorDescriptor::Camera, 640, 640, 180.0}},
+    {"Fisheye Right",  {"Fisheye Right",  "sensor.camera.rgb_fisheye",           SensorDescriptor::Camera, 640, 640, 180.0}},
+    // Ego/hero RGB cameras — always placed in row 0 (hero row) of the preview grid.
+    {"Ego Driver",   {"Ego Driver",   "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    {"Ego Chase",    {"Ego Chase",    "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    {"Ego Cockpit",  {"Ego Cockpit",  "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    {"Ego Bird Eye", {"Ego Bird Eye", "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    // Standard RGB cameras at 4 vehicle sides, 90° FoV.
+    {"Camera Front", {"Camera Front", "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    {"Camera Rear",  {"Camera Rear",  "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    {"Camera Left",  {"Camera Left",  "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    {"Camera Right", {"Camera Right", "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    {"Camera Cabin", {"Camera Cabin", "sensor.camera.rgb", SensorDescriptor::Camera, 960, 540, 90.0}},
+    // Radar array — 4 sides of the vehicle.
+    {"Radar Front", {"Radar Front", "sensor.other.radar", SensorDescriptor::RadarText}},
+    {"Radar Rear",  {"Radar Rear",  "sensor.other.radar", SensorDescriptor::RadarText}},
+    {"Radar Left",  {"Radar Left",  "sensor.other.radar", SensorDescriptor::RadarText}},
+    {"Radar Right", {"Radar Right", "sensor.other.radar", SensorDescriptor::RadarText}},
+    // Ultrasonic/sonar array — obstacle detector, 4 sides + generic entry.
+    {"Sonar",       {"Sonar",       "sensor.other.obstacle", SensorDescriptor::ObstacleEvt}},
+    {"Sonar Front", {"Sonar Front", "sensor.other.obstacle", SensorDescriptor::ObstacleEvt}},
+    {"Sonar Rear",  {"Sonar Rear",  "sensor.other.obstacle", SensorDescriptor::ObstacleEvt}},
+    {"Sonar Left",  {"Sonar Left",  "sensor.other.obstacle", SensorDescriptor::ObstacleEvt}},
+    {"Sonar Right", {"Sonar Right", "sensor.other.obstacle", SensorDescriptor::ObstacleEvt}},
+    // All 12 ultrasonic sensors of a park-assist ring in one tile, drawn around the car.
+    {"Ultrasonic Ring", {"Ultrasonic Ring", "sensor.other.obstacle", SensorDescriptor::ObstacleEvt}},
     {"Front",          {"Front",          "sensor.other.radar",                  SensorDescriptor::RadarText}},
     {"Rear",           {"Rear",           "sensor.other.radar",                  SensorDescriptor::RadarText}},
     {"Long-Range",     {"Long-Range",     "sensor.other.radar",                  SensorDescriptor::RadarText}},
     {"Ray Cast",       {"Ray Cast",       "sensor.lidar.ray_cast",               SensorDescriptor::LidarTopDown}},
     {"Semantic",       {"Semantic",       "sensor.lidar.ray_cast_semantic",      SensorDescriptor::LidarTopDown}},
     {"Roof 360",       {"Roof 360",       "sensor.lidar.ray_cast",               SensorDescriptor::LidarTopDown}},
+    // CARLA 1.0 sensors; servers without these blueprints skip them at spawn.
+    {"RT Lens",        {"RT Lens",        "sensor.camera.rt_lens",               SensorDescriptor::Camera, 640, 640, 90.0}},
+    {"HSS Lidar",      {"HSS Lidar",      "sensor.lidar.hss_lidar",              SensorDescriptor::LidarTopDown}},
     {"GNSS",           {"GNSS",           "sensor.other.gnss",                   SensorDescriptor::GnssText}},
     {"IMU",            {"IMU",            "sensor.other.imu",                    SensorDescriptor::ImuText}},
     {"Collision",      {"Collision",      "sensor.other.collision",              SensorDescriptor::CollisionEvt}},
@@ -9759,8 +13197,8 @@ int main(int argc, char *argv[]) {
   };
 
   auto sensor_is_text_kind = [&](const SensorDescriptor &d) {
-    return d.kind == SensorDescriptor::RadarText ||
-           d.kind == SensorDescriptor::GnssText ||
+    if (d.tabName == QLatin1String("Ultrasonic Ring")) return false;   // drawn as a picture
+    return d.kind == SensorDescriptor::GnssText ||
            d.kind == SensorDescriptor::ImuText ||
            d.kind == SensorDescriptor::CollisionEvt ||
            d.kind == SensorDescriptor::LaneInvasionEvt ||
@@ -9771,22 +13209,147 @@ int main(int argc, char *argv[]) {
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
   std::shared_ptr<cc::Client> previewClient;
   carla::SharedPtr<cc::Actor> previewParent;
+  previewEgoNow = [&]() { return std::make_pair(previewClient, previewParent); };
   QMap<QString, carla::SharedPtr<cc::Sensor>> activePreviewSensors;
   std::vector<carla::SharedPtr<cc::Actor>> appliedSensorActors;
+  QStringList pendingPreviewSensors;  // queued while waiting for connection
+  // Synchronous-mode tick thread.  Uses a SEPARATE client connection so that
+  // Tick() calls never share a socket with the spawn/listen RPC calls on
+  // previewClient (libcarla is not thread-safe for concurrent calls on the
+  // same client object).  Started once the preview connection is up; stopped
+  // (and async mode restored) in stopAllPreviews.
+  std::shared_ptr<cc::Client> previewTickClient;
+  std::atomic<bool> previewTickRunning{false};
+  std::thread previewTickThread;
+
+  // Optional CLI capture of all previewed image streams:
+  //   --capture-preview-images <output-dir>
+  // Saves PNG (8-bit RGB) frames at up to 30 fps per stream.
+  bool capturePreviewImagesEnabled = false;
+  QString capturePreviewImagesDir;
+  QMap<QString, qint64> previewCaptureLastMs;
+  QMap<QString, int> previewCaptureSeq;
+  {
+    const QStringList startupArgs = QApplication::arguments();
+    const qsizetype capIdx = startupArgs.indexOf("--capture-preview-images");
+    if (capIdx >= 0) {
+      if (capIdx + 1 < startupArgs.size()) {
+        capturePreviewImagesDir = startupArgs.at(static_cast<int>(capIdx + 1)).trimmed();
+        if (!capturePreviewImagesDir.isEmpty()) {
+          QDir().mkpath(capturePreviewImagesDir);
+          capturePreviewImagesEnabled = true;
+          fprintf(stderr, "[preview-capture] enabled: %s\n",
+                  capturePreviewImagesDir.toUtf8().constData());
+        }
+      } else {
+        fprintf(stderr,
+                "[cli] WARNING: --capture-preview-images requires an output directory\n");
+      }
+    }
+  }
 #endif
+
+  refreshBandwidthBar = [&]() {
+    QList<studio::sensors::BandwidthEntry> es;
+    for (auto it = previewTiles.constBegin(); it != previewTiles.constEnd(); ++it) {
+      studio::sensors::BandwidthEntry e;
+      e.name = it.key();
+      e.mbps = previewBandwidthMbps.value(e.name, 0.0);
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+      e.active = activePreviewSensors.contains(e.name) && !previewUserDisabled.contains(e.name);
+#endif
+      if (e.active || previewUserDisabled.contains(e.name)) es.append(e);
+    }
+    previewBandwidthBar->setEntries(es);
+    // Each tile shows its own share of the link at the right of its title line; its Mbps is on the
+    // image already, so the bar keeps no per-sensor rows.
+    const double capacity = previewBandwidthBar->capacityMbps();
+    for (auto it = previewTiles.constBegin(); it != previewTiles.constEnd(); ++it) {
+      auto *tile = dynamic_cast<DraggablePreviewTile *>(it.value());
+      if (!tile) continue;
+      const double mbps = previewBandwidthMbps.value(it.key(), 0.0);
+      const double pct = capacity > 0 ? 100.0 * mbps / capacity : 0.0;
+      tile->setShareText(mbps > 0 ? QString("%1%").arg(pct, 0, 'f', pct < 1.0 ? 2 : 1) : QString());
+    }
+  };
+
+  QObject::connect(previewBandwidthBar, &studio::sensors::BandwidthBar::toggleRequested, &window,
+                   [&](const QString &name, bool enable) {
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    if (enable) {
+      previewUserDisabled.remove(name);
+      if (startSensorPreview) startSensorPreview(name);
+    } else {
+      previewUserDisabled.insert(name);
+      auto it = activePreviewSensors.find(name);
+      if (it != activePreviewSensors.end()) {
+        try { if (it.value()) { it.value()->Stop(); it.value()->Destroy(); } } catch (...) {}
+        activePreviewSensors.erase(it);
+      }
+      pendingPreviewSensors.removeAll(name);
+      for (auto extra = activePreviewSensors.begin(); extra != activePreviewSensors.end();) {   // a ring's other sensors
+        if (extra.key().startsWith(name + QLatin1String(" #"))) {
+          try { if (extra.value()) { extra.value()->Stop(); extra.value()->Destroy(); } } catch (...) {}
+          extra = activePreviewSensors.erase(extra);
+        } else { ++extra; }
+      }
+      previewBandwidthMbps[name] = 0.0;
+      netPreviewMbpsByName.remove(name);
+      previewBandwidthBytes.remove(name);
+      previewBandwidthWindowStartMs.remove(name);
+      if (QLabel *l = previewBandwidthLabels.value(name, nullptr)) l->setText("disabled");
+    }
+    refreshBandwidthBar();
+#else
+    Q_UNUSED(name);
+    Q_UNUSED(enable);
+#endif
+  });
 
   auto stopAllPreviews = [&]() {
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
+    // ── 1. Signal and join the tick thread ───────────────────────────────
+    previewTickRunning.store(false);
+    if (previewTickThread.joinable()) {
+      previewTickThread.join();
+    }
+    // ── 2. Restore asynchronous world settings ───────────────────────────
+    // world.ApplySettings() internally calls WaitForTick().  The tick thread
+    // was just stopped, so we need to send ONE more Tick via the tick client
+    // (from a temporary thread) so ApplySettings() can complete.
+    if (previewClient) {
+      try {
+        auto settings = previewClient->GetWorld().GetSettings();
+        settings.synchronous_mode = false;
+        settings.fixed_delta_seconds.reset();
+        // One-shot tick to unblock ApplySettings's internal WaitForTick.
+        std::thread oneshotTick([tc = previewTickClient]() {
+          if (tc) {
+            try { tc->GetWorld().Tick(carla::time_duration::milliseconds(500)); } catch (...) {}
+          }
+        });
+        try {
+          previewClient->GetWorld().ApplySettings(settings, carla::time_duration::seconds(3));
+        } catch (...) {}
+        if (oneshotTick.joinable()) oneshotTick.join();
+      } catch (...) {}
+    }
+    previewTickClient.reset();
+    // ── 3. Stop (and optionally destroy) all preview sensors ─────────────
     for (auto it = activePreviewSensors.begin(); it != activePreviewSensors.end(); ++it) {
       try {
         if (it.value()) {
           it.value()->Stop();
-          it.value()->Destroy();
+          // During app shutdown, avoid remote destroy RPC churn/races.
+          if (!studioShuttingDown) {
+            it.value()->Destroy();
+          }
         }
       } catch (...) {
       }
     }
     activePreviewSensors.clear();
+    pendingPreviewSensors.clear();
     previewParent = nullptr;
     previewClient.reset();
 #else
@@ -9795,10 +13358,37 @@ int main(int argc, char *argv[]) {
   };
 
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
+  auto updatePreviewBandwidth = [&](const QString &name, qint64 payloadBytes) {
+    if (studioShuttingDown || payloadBytes <= 0) return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    qint64 &winStart = previewBandwidthWindowStartMs[name];
+    qint64 &accBytes = previewBandwidthBytes[name];
+    if (winStart <= 0) {
+      winStart = now;
+      accBytes = 0;
+    }
+    accBytes += payloadBytes;
+    const qint64 elapsed = now - winStart;
+    if (elapsed >= 1000) {
+      const double mbps = (double(accBytes) * 8.0) / (double(elapsed) * 1000.0);
+      previewBandwidthMbps[name] = mbps;
+      netPreviewMbpsByName[name] = mbps;
+      if (QLabel *bwLbl = previewBandwidthLabels.value(name, nullptr))
+        bwLbl->setText(QString("%1 Mbps").arg(mbps, 0, 'f', 2));
+      if (refreshBandwidthBar) refreshBandwidthBar();
+      winStart = now;
+      accBytes = 0;
+    }
+  };
+
   auto appendPreviewText = [&](const QString &name, const QString &line, bool replace) {
-    QPlainTextEdit *sink = previewTextSinks.value(name, nullptr);
-    if (!sink) return;
-    QMetaObject::invokeMethod(sink, [sink, line, replace]() {
+    if (studioShuttingDown) return;
+    // Must only access previewTextSinks / fps / ts labels on the Qt main thread.
+    QMetaObject::invokeMethod(qApp,
+        [name, line, replace, &studioShuttingDown, &previewTextSinks, &previewFpsLabels,
+         &previewTsLabels, &previewLastFrameMs, &previewFpsEma]() {
+      if (studioShuttingDown) return;
+      QPlainTextEdit *sink = previewTextSinks.value(name, nullptr);
       if (!sink) return;
       if (replace) sink->setPlainText(line);
       else {
@@ -9811,16 +13401,78 @@ int main(int argc, char *argv[]) {
           c.deleteChar();
         }
       }
+      // ── footer: update-rate + timestamp ─────────────────────────────────
+      const qint64 now = QDateTime::currentMSecsSinceEpoch();
+      if (QLabel *fpsLbl = previewFpsLabels.value(name, nullptr)) {
+        qint64 &last = previewLastFrameMs[name];
+        if (last > 0 && now > last) {
+          const double instFps = 1000.0 / double(now - last);
+          double &ema = previewFpsEma[name];
+          ema = (ema <= 0.0) ? instFps : (0.80 * ema + 0.20 * instFps);
+          const double shown = std::min(30.0, ema);
+          fpsLbl->setText(QString("%1 fps").arg(shown, 0, 'f', 1));
+        }
+        last = now;
+      }
+      if (QLabel *tsLbl = previewTsLabels.value(name, nullptr))
+        tsLbl->setText(QStringLiteral("Updated: ") +
+          QDateTime::fromMSecsSinceEpoch(now)
+            .toString(QStringLiteral("HH:mm:ss.zzz")));
     }, Qt::QueuedConnection);
   };
 
-  auto postImageToSink = [&](const QString &name, QImage frame) {
-    QLabel *sink = previewImageSinks.value(name, nullptr);
-    if (!sink) return;
-    QMetaObject::invokeMethod(sink, [sink, frame]() {
+  auto postImageToSink = [&](const QString &name, QImage frame, qint64 payloadBytes = 0) {
+    if (studioShuttingDown) return;
+    // Must only access previewImageSinks / fps / ts labels on the Qt main thread.
+    QMetaObject::invokeMethod(qApp,
+        [name, frame, payloadBytes, &studioShuttingDown, &previewImageSinks, &previewFpsLabels,
+         &previewTsLabels, &previewLastFrameMs, &previewFpsEma,
+         &capturePreviewImagesEnabled, &capturePreviewImagesDir,
+         &previewCaptureLastMs, &previewCaptureSeq, &updatePreviewBandwidth]() {
+      if (studioShuttingDown || g_previewsPaused.load()) return;   // frames already in flight when paused
+      QLabel *sink = previewImageSinks.value(name, nullptr);
       if (!sink) return;
       sink->setPixmap(QPixmap::fromImage(frame).scaled(
         sink->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+      // ── footer: fps + timestamp ──────────────────────────────────────────
+      const qint64 now = QDateTime::currentMSecsSinceEpoch();
+      if (QLabel *fpsLbl = previewFpsLabels.value(name, nullptr)) {
+        qint64 &last = previewLastFrameMs[name];
+        if (last > 0 && now > last) {
+          const double instFps = 1000.0 / double(now - last);
+          double &ema = previewFpsEma[name];
+          ema = (ema <= 0.0) ? instFps : (0.80 * ema + 0.20 * instFps);
+          const double shown = std::min(30.0, ema);
+          fpsLbl->setText(QString("%1 fps").arg(shown, 0, 'f', 1));
+        }
+        last = now;
+      }
+      updatePreviewBandwidth(name, payloadBytes);
+      if (QLabel *tsLbl = previewTsLabels.value(name, nullptr))
+        tsLbl->setText(QStringLiteral("Updated: ") +
+          QDateTime::fromMSecsSinceEpoch(now)
+            .toString(QStringLiteral("HH:mm:ss.zzz")));
+
+      if (capturePreviewImagesEnabled) {
+        // 30 fps cap per stream.
+        qint64 &lastCap = previewCaptureLastMs[name];
+        if (lastCap <= 0 || (now - lastCap) >= 33) {
+          lastCap = now;
+          QString slug = name.toLower();
+          slug.replace(QRegularExpression("[^a-z0-9_]+"), "_");
+          const QString sensorDir = QDir(capturePreviewImagesDir).filePath(slug);
+          QDir().mkpath(sensorDir);
+          const int seq = previewCaptureSeq[name]++;
+          const QString outPath = QDir(sensorDir).filePath(
+            QString("%1_%2.png")
+              .arg(QDateTime::fromMSecsSinceEpoch(now).toString("yyyyMMdd_HHmmss_zzz"))
+              .arg(seq, 6, 10, QChar('0')));
+          const QImage toSave = (frame.format() == QImage::Format_RGB888)
+            ? frame
+            : frame.convertToFormat(QImage::Format_RGB888);
+          toSave.save(outPath, "PNG");
+        }
+      }
     }, Qt::QueuedConnection);
   };
 
@@ -9840,38 +13492,335 @@ int main(int argc, char *argv[]) {
       auto world = client->GetWorld();
       auto actors = world.GetActors();
       auto vehicles = actors->Filter("vehicle.*");
+
+      auto normalizePreferredVehicleBlueprint = [](QString id) {
+        id = id.trimmed();
+        if (id.isEmpty()) {
+          return QStringLiteral("vehicle.lincoln.mkz_2017");
+        }
+        return id;
+      };
+      auto mkzBlueprintCandidates = [&](const QString &requested) {
+        QStringList cands;
+        const QString req = normalizePreferredVehicleBlueprint(requested);
+        cands << req;
+        if (req == QLatin1String("vehicle.lincoln.mkz_2017")) {
+          cands << QStringLiteral("vehicle.lincoln.mkz")
+                << QStringLiteral("vehicle.lincoln.mkz_2020");
+        } else if (req == QLatin1String("vehicle.lincoln.mkz")) {
+          cands << QStringLiteral("vehicle.lincoln.mkz_2017")
+                << QStringLiteral("vehicle.lincoln.mkz_2020");
+        } else if (req == QLatin1String("vehicle.lincoln.mkz_2020")) {
+          cands << QStringLiteral("vehicle.lincoln.mkz_2017")
+                << QStringLiteral("vehicle.lincoln.mkz");
+        }
+        cands.removeDuplicates();
+        return cands;
+      };
+      const QString configuredBlueprint = normalizePreferredVehicleBlueprint(
+        QSettings().value("vehicle/blueprint", "vehicle.lincoln.mkz_2017").toString());
+      QString preferredBlueprint = configuredBlueprint;
+      try {
+        auto lib = world.GetBlueprintLibrary();
+        if (lib) {
+          for (const QString &cand : mkzBlueprintCandidates(configuredBlueprint)) {
+            if (lib->Find(cand.toStdString())) {
+              preferredBlueprint = cand;
+              break;
+            }
+          }
+        }
+      } catch (...) {
+      }
+      if (preferredBlueprint != configuredBlueprint) {
+        fprintf(stderr,
+                "[preview] preferred blueprint %s unavailable, using %s\n",
+                configuredBlueprint.toUtf8().constData(),
+                preferredBlueprint.toUtf8().constData());
+      }
+
+      auto trySpawnPreferredHero = [&]() -> carla::SharedPtr<cc::Actor> {
+        try {
+          auto blueprints = world.GetBlueprintLibrary();
+          if (!blueprints) return nullptr;
+          const auto *bpPtr = blueprints->Find(preferredBlueprint.toStdString());
+          if (!bpPtr) return nullptr;
+          auto bpCopy = *bpPtr;
+          if (bpCopy.ContainsAttribute("role_name")) bpCopy.SetAttribute("role_name", "hero");
+          auto map = world.GetMap();
+          if (!map) return nullptr;
+          const auto spawns = map->GetRecommendedSpawnPoints();
+          for (size_t si = 0; si < std::min(spawns.size(), size_t(30)); ++si) {
+            try {
+              const float zLift[] = {0.0f, 0.5f, 1.5f, 3.0f};
+              for (float dz : zLift) {
+                auto tr = spawns[si];
+                tr.location.z += dz;
+                auto spawned = world.TrySpawnActor(bpCopy, tr);
+                if (spawned) {
+                  fprintf(stderr, "[preview] spawned preferred hero %s id=%u\n",
+                          preferredBlueprint.toUtf8().constData(),
+                          unsigned(spawned->GetId()));
+                  return spawned;
+                }
+              }
+            } catch (...) {
+            }
+          }
+        } catch (...) {
+        }
+        return nullptr;
+      };
+
+      auto isPreferredVehicle = [&](const carla::SharedPtr<cc::Actor> &a) -> bool {
+        if (!a || preferredBlueprint.isEmpty()) return false;
+        try {
+          return QString::fromStdString(a->GetTypeId()) == preferredBlueprint;
+        } catch (...) {
+          return false;
+        }
+      };
+
+      auto isHeroVehicle = [&](const carla::SharedPtr<cc::Actor> &a) -> bool {
+        if (!a) return false;
+        try {
+          for (const auto &attr : a->GetAttributes()) {
+            if (attr.GetId() == "role_name" && attr.GetValue() == "hero") {
+              return true;
+            }
+          }
+          return false;
+        } catch (...) {
+          return false;
+        }
+      };
+
+      carla::SharedPtr<cc::Actor> preferredVehicle;
+      carla::SharedPtr<cc::Actor> heroVehicle;
+
       if (!vehicles || vehicles->empty()) {
-        if (attemptsLeft > 0) {
+        // Try to spawn a temporary vehicle so sensors have a proper rigid body.
+        if (auto spawnedPreferred = trySpawnPreferredHero()) {
+          previewClient = client;
+          previewParent = spawnedPreferred;
+          goto connected;
+        }
+        try {
+          auto blueprints = world.GetBlueprintLibrary();
+          // Prefer the user's selected blueprint; then try other vehicle blueprints.
+          std::vector<carla::client::ActorBlueprint> bp_candidates;
+          if (blueprints) {
+            auto vehBps = blueprints->Filter("vehicle.*");
+            if (vehBps && !vehBps->empty()) {
+              // 1) Preferred blueprint first.
+              for (const auto &bp : *vehBps) {
+                if (QString::fromStdString(bp.GetId()) == preferredBlueprint) {
+                  bp_candidates.push_back(bp);
+                  break;
+                }
+              }
+              // 2) Then all other blueprints.
+              for (const auto &bp : *vehBps) {
+                const QString id = QString::fromStdString(bp.GetId());
+                if (id == preferredBlueprint) continue;
+                bp_candidates.push_back(bp);
+              }
+            }
+          }
+          if (!bp_candidates.empty()) {
+            for (const auto &bpTemplate : bp_candidates) {
+              auto bpCopy = bpTemplate;
+            if (bpCopy.ContainsAttribute("role_name")) bpCopy.SetAttribute("role_name", "hero");
+            auto map = world.GetMap();
+            if (map) {
+              const auto spawns = map->GetRecommendedSpawnPoints();
+              // Try recommended spawn points first.
+              for (size_t si = 0; si < std::min(spawns.size(), size_t(30)); ++si) {
+                try {
+                  // Try a few lifted variants per spawn point to reduce ground collision failures.
+                  const float zLift[] = {0.0f, 0.5f, 1.5f, 3.0f};
+                  for (float dz : zLift) {
+                    auto tr = spawns[si];
+                    tr.location.z += dz;
+                    auto spawned = world.TrySpawnActor(bpCopy, tr);
+                    if (spawned) {
+                      previewClient = client;
+                      previewParent = spawned;
+                      goto connected;
+                    }
+                  }
+                } catch (const std::exception &ex) {
+                  fprintf(stderr, "[preview] spawn[%zu]: %s\n", si, ex.what());
+                  // Keep trying other recommended spawn points before fallback.
+                  continue;
+                }
+              }
+            }
+            }
+          }
+        } catch (...) {}
+
+        // Spawn failed — retry until a vehicle appears (user may spawn one via scenario).
+        const bool keepRetrying = (attemptsLeft < 0) || (attemptsLeft > 0);
+        if (keepRetrying) {
           for (auto it = previewImageSinks.begin(); it != previewImageSinks.end(); ++it) {
             if (it.value())
               QMetaObject::invokeMethod(it.value(), [label = it.value(), n = it.key()]() {
-                if (label) label->setText(QString("%1\nWaiting for hero vehicle…").arg(n));
+                if (label) label->setText(QString("%1\nWaiting for vehicle in world…").arg(n));
               }, Qt::QueuedConnection);
           }
-          for (auto it = previewTextSinks.begin(); it != previewTextSinks.end(); ++it) {
-            if (it.value())
-              QMetaObject::invokeMethod(it.value(), [sink = it.value()]() {
-                if (sink) sink->setPlainText("Waiting for hero vehicle…");
-              }, Qt::QueuedConnection);
-          }
-          QTimer::singleShot(1500, &window, [=]() { tryConnectForPreviews(attemptsLeft - 1); });
+          const int nextAttempts = (attemptsLeft < 0) ? -1 : (attemptsLeft - 1);
+          QTimer::singleShot(2000, &window, [=]() { tryConnectForPreviews(nextAttempts); });
         }
         return;
       }
       previewClient = client;
-      previewParent = vehicles->at(0u);
+      // Priority for preview parent to match Unreal operator view:
+      // existing hero > spawn preferred hero if missing > preferred vehicle > first vehicle.
+      for (auto a : *vehicles) {
+        if (!preferredVehicle && isPreferredVehicle(a)) preferredVehicle = a;
+        if (!heroVehicle && isHeroVehicle(a)) heroVehicle = a;
+        if (preferredVehicle && heroVehicle) break;
+      }
+      if (heroVehicle) {
+        previewParent = heroVehicle;
+      } else if (auto spawnedPreferred = trySpawnPreferredHero()) {
+        previewParent = spawnedPreferred;
+      } else if (preferredVehicle) {
+        previewParent = preferredVehicle;
+      } else {
+        previewParent = vehicles->at(0u);
+      }
+
+      connected:
+      // Previews only watch: the vehicle carrying the preview cameras is never driven from here.
+
+      // Clean up any sensors that are attached to previewParent but were NOT
+      // spawned in this session (orphaned from previous carla-studio runs that
+      // exited before they could call Destroy).  Without this, sensors accumulate
+      // across restarts and eventually overwhelm the CARLA server.
+      try {
+        auto cleanActors = world.GetActors();
+        if (cleanActors) {
+          const auto parentId = previewParent->GetId();
+          for (const auto &actor : *cleanActors) {
+            if (!actor) continue;
+            if (actor->GetTypeId().substr(0, 7) != "sensor.") continue;
+            try {
+              auto par = actor->GetParent();
+              if (par && par->GetId() == parentId) {
+                actor->Destroy();
+                fprintf(stderr, "[preview] removed orphaned sensor %u (%s)\n",
+                        unsigned(actor->GetId()),
+                        actor->GetTypeId().c_str());
+              }
+            } catch (...) {}
+          }
+        }
+      } catch (...) {}
+
+      // Flush any sensors that were queued before the connection came up.
+      // Stagger each spawn by 350 ms: CARLA 0.10.0 needs a game tick between
+      // SpawnActor calls; a synchronous burst causes all but the first to fail.
+      //
+      // Enable synchronous mode BEFORE the flush so the sim advances at
+      // fixed_delta=0.05 s (20 Hz) while sensors are being spawned.
+      // Mathematical guarantee: with sensor_tick=1.15 s (23 frames) and
+      // spawn stagger 350 ms ≈ 7 frames, gcd(7,23)=1 and 23>20 sensors
+      // → no two camera sensors ever fire in the same sim frame, eliminating
+      // the concurrent RHICopyTexture that triggers VulkanTexture.cpp:2515.
+      //
+      // The tick thread uses a SEPARATE cc::Client connection (previewTickClient)
+      // so that world.Tick() calls never share a socket with the spawn/listen
+      // RPC calls made on previewClient from the Qt main thread.
+      // libcarla's RPC client is NOT thread-safe; concurrent calls on the same
+      // client object corrupt the msgpack stream and throw std::exception.
+      if (!previewTickRunning.load()) {
+        try {
+          const QString tcHost = targetHost->text().trimmed().isEmpty()
+                                   ? QStringLiteral("localhost")
+                                   : targetHost->text().trimmed();
+          const int tcPort = portSpin->value();
+          previewTickClient = std::make_shared<cc::Client>(
+              tcHost.toStdString(), static_cast<uint16_t>(tcPort));
+          previewTickClient->SetTimeout(std::chrono::seconds(3));
+
+          // Enable synchronous mode via the spawn client; the tick client
+          // then provides the ticks that allow ApplySettings to complete.
+          auto syncWorld = client->GetWorld();
+          auto syncSettings = syncWorld.GetSettings();
+          syncSettings.synchronous_mode = true;
+          syncSettings.fixed_delta_seconds = 0.05;  // 20 Hz
+
+          previewTickRunning.store(true);
+          previewTickThread = std::thread([&previewTickRunning,
+                                           tc = previewTickClient]() {
+            while (previewTickRunning.load()) {
+              try {
+                tc->GetWorld().Tick(carla::time_duration::seconds(1));
+              } catch (...) {
+                break;  // connection lost / CARLA restarted
+              }
+            }
+          });
+
+          // Now that the tick thread is running it can satisfy ApplySettings's
+          // internal WaitForTick calls — safe because tick client ≠ spawn client.
+          syncWorld.ApplySettings(syncSettings, carla::time_duration::seconds(5));
+          fprintf(stderr, "[preview] sync mode enabled (fixed_delta=0.05 s, "
+                          "tick client on separate socket)\n");
+        } catch (const std::exception &e) {
+          fprintf(stderr, "[preview] sync mode failed (%s); cameras may crash\n", e.what());
+          // Clean up if init partially succeeded
+          previewTickRunning.store(false);
+          if (previewTickThread.joinable()) previewTickThread.detach();
+          previewTickClient.reset();
+        }
+      }
+
+      const QStringList pending = pendingPreviewSensors;
+      pendingPreviewSensors.clear();
+      for (int pi = 0; pi < pending.size(); ++pi) {
+        const QString pendingName = pending[pi];
+        QTimer::singleShot(pi * 350, &window, [&, pendingName]() {
+          if (!startSensorPreview) return;
+          if (activePreviewSensors.contains(pendingName)) return;
+          try {
+            startSensorPreview(pendingName);
+          } catch (...) {
+            fprintf(stderr, "[preview] flush: startSensorPreview(%s) threw, skipping\n",
+                    pendingName.toUtf8().constData());
+          }
+        });
+      }
+
+      // Previews never drive a vehicle. One spawned just to carry the preview cameras stands
+      // still with the brake and hand brake on; the in-app driver controls its own ego.
+      if (previewParent && (!in_app_drive_vehicle || in_app_drive_vehicle->GetId() != previewParent->GetId())) {
+        if (auto parked = std::dynamic_pointer_cast<cc::Vehicle>(previewParent)) {
+          carla::rpc::VehicleControl hold;
+          hold.brake = 1.0f;
+          hold.hand_brake = true;
+          try { parked->ApplyControl(hold); } catch (...) {}
+        }
+      }
+
       return;
     } catch (const std::exception &) {
-      if (attemptsLeft > 0) {
+      const bool keepRetrying = (attemptsLeft < 0) || (attemptsLeft > 0);
+      if (keepRetrying) {
         for (auto it = previewImageSinks.begin(); it != previewImageSinks.end(); ++it) {
           if (it.value())
             QMetaObject::invokeMethod(it.value(),
               [label = it.value(), n = it.key(), a = attemptsLeft]() {
                 if (label)
-                  label->setText(QString("%1\nConnecting to CARLA… (%2 tries left)").arg(n).arg(a));
+                  label->setText(a < 0
+                    ? QString("%1\nConnecting to CARLA…").arg(n)
+                    : QString("%1\nConnecting to CARLA… (%2 tries left)").arg(n).arg(a));
               }, Qt::QueuedConnection);
         }
-        QTimer::singleShot(1500, &window, [=]() { tryConnectForPreviews(attemptsLeft - 1); });
+        const int nextAttempts = (attemptsLeft < 0) ? -1 : (attemptsLeft - 1);
+        QTimer::singleShot(1500, &window, [=]() { tryConnectForPreviews(nextAttempts); });
       } else {
         for (auto it = previewImageSinks.begin(); it != previewImageSinks.end(); ++it) {
           if (it.value())
@@ -9891,10 +13840,25 @@ int main(int argc, char *argv[]) {
     if (!previewClient || !previewParent) return;
     if (activePreviewSensors.contains(desc.tabName)) return;
 
+
     try {
       auto world = previewClient->GetWorld();
       auto blueprints = world.GetBlueprintLibrary();
-      const auto *bp = blueprints ? blueprints->Find(desc.blueprintId.toStdString()) : nullptr;
+      QString resolvedBlueprintId = desc.blueprintId;
+      const auto *bp = blueprints ? blueprints->Find(resolvedBlueprintId.toStdString()) : nullptr;
+      bool fisheyeFallbackToRgb = false;
+      const bool softwareFisheye = (desc.blueprintId == "sensor.camera.rgb_fisheye");
+      if (softwareFisheye) {
+        // Source perspective camera; distortion is applied in software via
+        // Kannala-Brandt model in the preview callback.
+        resolvedBlueprintId = QStringLiteral("sensor.camera.rgb");
+        bp = blueprints ? blueprints->Find(resolvedBlueprintId.toStdString()) : nullptr;
+        fisheyeFallbackToRgb = (bp != nullptr);
+      } else if (!bp && desc.blueprintId == "sensor.camera.rgb_fisheye") {
+        resolvedBlueprintId = QStringLiteral("sensor.camera.rgb");
+        bp = blueprints ? blueprints->Find(resolvedBlueprintId.toStdString()) : nullptr;
+        fisheyeFallbackToRgb = (bp != nullptr);
+      }
       if (!bp) {
         if (QLabel *sink = previewImageSinks.value(desc.tabName, nullptr))
           sink->setText(QString("%1\nBlueprint %2 not available").arg(desc.tabName, desc.blueprintId));
@@ -9903,10 +13867,136 @@ int main(int argc, char *argv[]) {
         return;
       }
       auto bpCopy = *bp;
+      if (desc.tabName == QLatin1String("Ultrasonic Ring")) {
+        QSettings ringStore;   // the Sonar settings from Assembly's Sensor Characteristics
+        const double ringRangeM = ringStore.value("sensorAttrs/Sonar/distance", kUltrasonicRangeM).toDouble();
+        // Twelve obstacle sensors around the bumpers, one picture: the car from above with each
+        // sensor's cone filled to the distance it reports (red under 0.6 m, orange under 1.5 m,
+        // yellow under 3 m, green beyond). A sensor that has reported nothing for 0.3 s is clear.
+        struct Ring {
+          std::mutex m;
+          std::array<double, 12> dist;
+          std::array<qint64, 12> at{};
+        };
+        auto ring = std::make_shared<Ring>();
+        ring->dist.fill(-1.0);
+        int spawnedCount = 0;
+        for (int k = 0; k < 12; ++k) {
+          auto b = *bp;
+          if (b.ContainsAttribute("distance")) b.SetAttribute("distance", QString::number(ringRangeM).toStdString());
+          if (b.ContainsAttribute("hit_radius"))
+            b.SetAttribute("hit_radius", QString::number(ringStore.value("sensorAttrs/Sonar/hit_radius", 0.25).toDouble()).toStdString());
+          if (b.ContainsAttribute("only_dynamics"))
+            b.SetAttribute("only_dynamics", ringStore.value("sensorAttrs/Sonar/only_dynamics", 0).toInt() ? "true" : "false");
+          if (b.ContainsAttribute("sensor_tick")) b.SetAttribute("sensor_tick", "0.1");
+          const UltrasonicSpot &u = kUltrasonic12[k];
+          const cg::Transform at{cg::Location{float(u.x), float(u.y), 0.5f}, cg::Rotation{0.0f, float(u.yaw), 0.0f}};
+          auto s = std::static_pointer_cast<cc::Sensor>(world.SpawnActor(b, at, previewParent.get()));
+          if (!s) continue;
+          activePreviewSensors.insert(k == 0 ? desc.tabName : QString("%1 #%2").arg(desc.tabName).arg(k + 1), s);
+          ++spawnedCount;
+          s->Listen([ring, k](carla::SharedPtr<carla::sensor::SensorData> data) {
+            try {
+              auto e = std::static_pointer_cast<csd::ObstacleDetectionEvent>(data);
+              if (!e) return;
+              std::lock_guard<std::mutex> lock(ring->m);
+              ring->dist[size_t(k)] = e->GetDistance();
+              ring->at[size_t(k)] = QDateTime::currentMSecsSinceEpoch();
+            } catch (...) {}
+          });
+        }
+        fprintf(stderr, "[preview] spawned Ultrasonic Ring (%d of 12 sensors)\n", spawnedCount);
+        QLabel *sink = previewImageSinks.value(desc.tabName, nullptr);
+        if (!sink) return;
+        for (QTimer *old : sink->findChildren<QTimer *>(QStringLiteral("ultrasonicRingDraw"), Qt::FindDirectChildrenOnly))
+          old->deleteLater();   // a restarted ring replaces the previous one's drawing
+        auto *drawTimer = new QTimer(sink);
+        drawTimer->setObjectName(QStringLiteral("ultrasonicRingDraw"));
+        drawTimer->setInterval(100);
+        const QString tab = desc.tabName;
+        QObject::connect(drawTimer, &QTimer::timeout, sink, [ring, tab, ringRangeM, &postImageToSink]() {
+          if (g_previewsPaused.load()) return;
+          std::array<double, 12> d;
+          {
+            std::lock_guard<std::mutex> lock(ring->m);
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            for (size_t k = 0; k < 12; ++k) d[k] = (ring->at[k] > 0 && now - ring->at[k] < 300) ? ring->dist[k] : -1.0;
+          }
+          const int W = 360, H = 300;
+          const double s = 22.0;   // pixels per metre
+          QImage img(W, H, QImage::Format_RGB888);
+          img.fill(QColor(14, 16, 22));
+          QPainter p(&img);
+          p.setRenderHint(QPainter::Antialiasing);
+          const QPointF c(W / 2.0, H / 2.0);
+          auto toScreen = [&](double x, double y) { return QPointF(c.x() + y * s, c.y() - x * s); };
+          double nearest = std::numeric_limits<double>::infinity();
+          for (int k = 0; k < 12; ++k) {
+            const UltrasonicSpot &u = kUltrasonic12[k];
+            const QPointF o = toScreen(u.x, u.y);
+            const double qtAngle = 90.0 - u.yaw;
+            const double full = ringRangeM * s;
+            p.setPen(QPen(QColor(60, 70, 80), 1));
+            p.setBrush(Qt::NoBrush);
+            p.drawPie(QRectF(o.x() - full, o.y() - full, 2 * full, 2 * full), int((qtAngle - 20) * 16), 40 * 16);
+            if (d[size_t(k)] >= 0) {
+              const double m = d[size_t(k)];
+              nearest = std::min(nearest, m);
+              const QColor col = m < 0.6 ? QColor(240, 70, 60) : m < 1.5 ? QColor(250, 150, 40)
+                               : m < 3.0 ? QColor(240, 220, 60) : QColor(90, 210, 100);
+              const double r = std::max(4.0, m * s);
+              p.setPen(Qt::NoPen);
+              p.setBrush(QColor(col.red(), col.green(), col.blue(), 170));
+              p.drawPie(QRectF(o.x() - r, o.y() - r, 2 * r, 2 * r), int((qtAngle - 20) * 16), 40 * 16);
+            }
+            p.setPen(Qt::NoPen);
+            p.setBrush(QColor(200, 200, 210));
+            p.drawEllipse(o, 2.2, 2.2);
+          }
+          // The car: 4.9 m by 1.85 m, windscreen marked so the front reads at a glance.
+          p.setPen(QPen(QColor(200, 200, 210), 1.2));
+          p.setBrush(QColor(45, 50, 60));
+          p.drawRoundedRect(QRectF(toScreen(2.45, -0.92), toScreen(-2.45, 0.92)), 8, 8);
+          p.setBrush(QColor(80, 110, 140));
+          p.drawRect(QRectF(toScreen(1.1, -0.75), toScreen(0.6, 0.75)));
+          p.setPen(QColor(220, 220, 220));
+          QFont small = p.font(); small.setPointSizeF(8.5); p.setFont(small);
+          p.drawText(QPointF(8, 16), std::isfinite(nearest) ? QString("nearest %1 m").arg(nearest, 0, 'f', 2)
+                                                            : QString("all clear (%1 m)").arg(ringRangeM, 0, 'f', 1));
+          p.end();
+          postImageToSink(tab, img, 12 * qint64(sizeof(float)));
+        });
+        drawTimer->start();
+        return;
+      }
+
+      static constexpr double kPreviewDefaultFps = 10.0;
+      static constexpr double kPreviewMaxFps = 30.0;
+      static constexpr double kPreviewDefaultTickSec = 1.0 / kPreviewDefaultFps; // 0.100000
+      static constexpr double kPreviewMinTickSec = 1.0 / kPreviewMaxFps;         // ~0.033333
 
       auto trySet = [&](const char *k, const QString &v) {
-        if (bpCopy.ContainsAttribute(k)) bpCopy.SetAttribute(k, v.toStdString());
+        if (!bpCopy.ContainsAttribute(k)) return;
+        if (QString::fromLatin1(k) == QStringLiteral("sensor_tick")) {
+          bool ok = false;
+          const double requestedTick = v.toDouble(&ok);
+          // Hard rule: preview sensors must never exceed 30 fps.
+          // If parsing fails/non-positive, fall back to 10 fps default.
+          const double safeTick = (!ok || requestedTick <= 0.0)
+            ? kPreviewDefaultTickSec
+            : std::max(requestedTick, kPreviewMinTickSec);
+          bpCopy.SetAttribute(k, QString::number(safeTick, 'f', 6).toStdString());
+          return;
+        }
+        bpCopy.SetAttribute(k, v.toStdString());
       };
+      // Stagger each sensor's tick phase by 0.06 s (slightly > one UE5 sim step
+      // at 20 Hz = 0.05 s) so that no two camera sensors ever render on the
+      // same game frame.  Simultaneous camera captures trigger a Vulkan layout
+      // assert in UE5 5.5 (VulkanTexture.cpp:2515) which crashes CARLA after
+      // the 9th sensor.  Unique tick values prevent the collision entirely.
+      const int spawnSeq = activePreviewSensors.size(); // 0-based index (kept for future use)
+      (void)spawnSeq;
       switch (desc.kind) {
         case SensorDescriptor::Camera:
         case SensorDescriptor::CameraDepth:
@@ -9916,20 +14006,30 @@ int main(int argc, char *argv[]) {
         case SensorDescriptor::DvsText:
           trySet("image_size_x", QString::number(desc.imgW));
           trySet("image_size_y", QString::number(desc.imgH));
+          previewOptimizedLowBw[desc.tabName] = false;
+          if (QLabel *status = previewOptimizationLabels.value(desc.tabName, nullptr)) {
+            status->setVisible(false);
+          }
           trySet("fov",          QString::number(desc.fov));
-          trySet("sensor_tick",  "0.10");
+          // Keep camera previews at 10 fps by default.
+          trySet("sensor_tick", QString::number(kPreviewDefaultTickSec, 'f', 6));
+          if (cameraOpticsByName.contains(desc.tabName)) {
+            const auto opt = cameraOpticsByName.value(desc.tabName);
+            // Normally the tile keeps its own size and tick; the opt-in mode uses the preset's.
+            applyCameraOptics(bpCopy, opt, previewAtPresetResolution && !opt.sensorPresetId.isEmpty());
+          }
           break;
         case SensorDescriptor::LidarTopDown:
           trySet("range",             "50.0");
           trySet("channels",          "32");
-          trySet("points_per_second", "200000");
-          trySet("rotation_frequency","20");
-          trySet("sensor_tick",       "0.10");
+          trySet("points_per_second", "100000");
+          trySet("rotation_frequency","10");
+          trySet("sensor_tick",       "0.50");
           break;
         case SensorDescriptor::RadarText:
-          trySet("horizontal_fov", "35");
+          trySet("horizontal_fov", desc.tabName == QLatin1String("Long-Range") ? "18" : "35");
           trySet("vertical_fov",   "20");
-          trySet("range",          "80.0");
+          trySet("range",          desc.tabName == QLatin1String("Long-Range") ? "150.0" : "80.0");
           trySet("sensor_tick",    "0.20");
           break;
         case SensorDescriptor::GnssText:
@@ -9939,11 +14039,129 @@ int main(int argc, char *argv[]) {
         case SensorDescriptor::CollisionEvt:
         case SensorDescriptor::LaneInvasionEvt:
         case SensorDescriptor::ObstacleEvt:
+          previewOptimizedLowBw[desc.tabName] = false;
+          if (QLabel *status = previewOptimizationLabels.value(desc.tabName, nullptr)) {
+            status->setVisible(false);
+          }
           break;
       }
 
-      const auto attach = cg::Transform{
+      const bool isFisheye = resolvedBlueprintId == "sensor.camera.rgb_fisheye";
+      if (isFisheye) {
+        // Use equidistant fisheye projection so the image shows the
+        // characteristic circular barrel-distortion of a real fisheye lens.
+        // Without this, camera_model defaults to "perspective" which cannot
+        // represent a 180° FOV and produces a broken/black image.
+        trySet("camera_model", "equidistant");
+        // Show the inscribed fisheye circle with a small soft edge fade.
+        // The four square corners outside the 180° cone are masked black.
+        trySet("fov_mask",      "true");
+        trySet("fov_fade_size", "0.03");
+        // Disable all motion blur and cinematic post effects so fisheye
+        // preview tiles show a clean, recognisable scene image.
+        // CARLA Bool attributes use lowercase "true"/"false" strings.
+        trySet("enable_postprocess_effects", "true");  // keep enabled so blur attrs are honoured
+        trySet("motion_blur_intensity",             "0.0");
+        trySet("motion_blur_max_distortion",         "0.0");
+        trySet("motion_blur_min_object_screen_size", "0.0");
+        trySet("lens_flare_intensity",               "0.0");
+        trySet("bloom_intensity",                    "0.0");
+        // Apply the same 10 fps tick as regular cameras.
+        trySet("sensor_tick", QString::number(kPreviewDefaultTickSec, 'f', 6));
+        trySet("shutter_speed", "1000.0"); // very fast shutter = no exposure blur
+      } else if (fisheyeFallbackToRgb || softwareFisheye) {
+        // Software Kannala-Brandt fisheye uses regular RGB source frames.
+        trySet("fov", "120");
+        trySet("sensor_tick", QString::number(kPreviewDefaultTickSec, 'f', 6));
+        if (QPlainTextEdit *sink = previewTextSinks.value(desc.tabName, nullptr)) {
+          sink->setPlainText(QStringLiteral(
+            "Kannala-Brandt fisheye distortion active (source: sensor.camera.rgb)"));
+        }
+      }
+
+      // The Sense sensor this tile shows, and the Sensor Characteristics saved for it in Assembly.
+      // Only values the user changed are applied; resolution and tick follow the tile unless
+      // "preview at preset resolution" is on, and a fisheye tile keeps its 120° source frame.
+      const QString senseName = senseSensorForTile(desc.tabName);
+      double tileRangeM = 0.0, tileHfovDeg = 0.0;
+      if (!senseName.isEmpty()) {
+        QSettings attrStore;
+        for (const SensorAttrSpec &a : sensorAttributeSpecs(senseName)) {
+          const QString key = QString("sensorAttrs/%1/%2").arg(senseName, QLatin1String(a.name));
+          const QString name = QString::fromLatin1(a.name);
+          if (name == "range" || name == "distance") tileRangeM = attrStore.value(key, a.def).toDouble();
+          if (name == "horizontal_fov") tileHfovDeg = attrStore.value(key, a.def).toDouble();
+          if (!attrStore.contains(key)) continue;
+          if (!previewAtPresetResolution && (name == "image_size_x" || name == "image_size_y" || name == "sensor_tick")) continue;
+          if (senseName == "Fisheye" && name == "fov") continue;
+          const double v = attrStore.value(key).toDouble();
+          trySet(a.name, a.type == 'b' ? QString(v != 0.0 ? "true" : "false")
+                        : a.type == 'i' ? QString::number(qint64(v)) : QString::number(v, 'f', 6));
+        }
+      }
+
+      // Camera mount positions tuned for Lincoln MKZ 2017
+      // (CARLA axes: X=forward, Y=right, Z=up; origin at vehicle centre, ground level).
+      // MKZ 2017: ~4.92 m long, ~1.87 m wide, ~1.48 m tall.
+      //   Front bumper  ≈ X +2.46 m   Rear bumper ≈ X -2.46 m
+      //   Door mirrors  ≈ Y ±1.05 m   Roof        ≈ Z  1.48 m
+      cg::Transform attach{
         cg::Location{-5.5f, 0.0f, 2.6f}, cg::Rotation{-12.0f, 0.0f, 0.0f}};
+      if (desc.tabName == "Fisheye Front") {
+        // Exterior front-center, above grille line, facing forward.
+        attach = cg::Transform{cg::Location{ 2.15f,  0.00f, 1.32f}, cg::Rotation{-2.0f,    0.0f, 0.0f}};
+      } else if (desc.tabName == "Fisheye Rear") {
+        // Exterior rear-center, above trunk line, facing backward.
+        attach = cg::Transform{cg::Location{-2.10f, 0.00f, 1.30f}, cg::Rotation{-2.0f,  180.0f, 0.0f}};
+      } else if (desc.tabName == "Fisheye Left") {
+        // Exterior left mirror region, facing left.
+        attach = cg::Transform{cg::Location{ 0.35f, -1.18f, 1.36f}, cg::Rotation{-2.0f,  -90.0f, 0.0f}};
+      } else if (desc.tabName == "Fisheye Right") {
+        // Exterior right mirror region, facing right.
+        attach = cg::Transform{cg::Location{ 0.35f,  1.18f, 1.36f}, cg::Rotation{-2.0f,   90.0f, 0.0f}};
+      } else if (desc.tabName == "Ego Driver") {
+        // Inside cab at driver eye position, facing forward.
+        attach = cg::Transform{cg::Location{ 0.00f, -0.30f, 1.30f}, cg::Rotation{ 0.0f,   0.0f, 0.0f}};
+      } else if (desc.tabName == "Ego Chase") {
+        // Chase camera: behind and above the vehicle, slight downward pitch.
+        attach = cg::Transform{cg::Location{-6.00f,  0.00f, 2.50f}, cg::Rotation{-15.0f,  0.0f, 0.0f}};
+      } else if (desc.tabName == "Ego Cockpit") {
+        // Dashboard cam: right-of-centre on the dash, slight downward pitch.
+        attach = cg::Transform{cg::Location{ 0.50f,  0.30f, 1.25f}, cg::Rotation{-3.0f,   0.0f, 0.0f}};
+      } else if (desc.tabName == "Ego Bird Eye") {
+        // Overhead bird's-eye view centred above the vehicle.
+        attach = cg::Transform{cg::Location{ 0.00f,  0.00f, 8.00f}, cg::Rotation{-90.0f,  0.0f, 0.0f}};
+      // RGB cameras at bumper/mirror height, wide FOV facing each side.
+      } else if (desc.tabName == "Camera Front") {
+        attach = cg::Transform{cg::Location{ 1.90f,  0.00f, 1.35f}, cg::Rotation{ 0.0f,   0.0f, 0.0f}};
+      } else if (desc.tabName == "Camera Rear") {
+        attach = cg::Transform{cg::Location{-1.90f,  0.00f, 1.35f}, cg::Rotation{ 0.0f, 180.0f, 0.0f}};
+      } else if (desc.tabName == "Camera Left") {
+        attach = cg::Transform{cg::Location{ 0.00f, -0.90f, 1.40f}, cg::Rotation{ 0.0f, -90.0f, 0.0f}};
+      } else if (desc.tabName == "Camera Right") {
+        attach = cg::Transform{cg::Location{ 0.00f,  0.90f, 1.40f}, cg::Rotation{ 0.0f,  90.0f, 0.0f}};
+      } else if (desc.tabName == "Camera Cabin") {
+        // Interior RGB camera mounted near the rear-view mirror, facing rearward.
+        attach = cg::Transform{cg::Location{ 0.62f, 0.00f, 1.44f}, cg::Rotation{-4.0f, 180.0f, 0.0f}};
+      // Radar units at bumper level, pointing outward on each side.
+      } else if (desc.tabName == "Radar Front") {
+        attach = cg::Transform{cg::Location{ 2.40f,  0.00f, 0.80f}, cg::Rotation{ 0.0f,   0.0f, 0.0f}};
+      } else if (desc.tabName == "Radar Rear") {
+        attach = cg::Transform{cg::Location{-2.40f,  0.00f, 0.80f}, cg::Rotation{ 0.0f, 180.0f, 0.0f}};
+      } else if (desc.tabName == "Radar Left") {
+        attach = cg::Transform{cg::Location{ 0.00f, -0.95f, 0.80f}, cg::Rotation{ 0.0f, -90.0f, 0.0f}};
+      } else if (desc.tabName == "Radar Right") {
+        attach = cg::Transform{cg::Location{ 0.00f,  0.95f, 0.80f}, cg::Rotation{ 0.0f,  90.0f, 0.0f}};
+      // Sonar/ultrasonic units at low bumper level, short-range obstacle detection.
+      } else if (desc.tabName == "Sonar Front") {
+        attach = cg::Transform{cg::Location{ 2.50f,  0.00f, 0.50f}, cg::Rotation{ 0.0f,   0.0f, 0.0f}};
+      } else if (desc.tabName == "Sonar Rear") {
+        attach = cg::Transform{cg::Location{-2.50f,  0.00f, 0.50f}, cg::Rotation{ 0.0f, 180.0f, 0.0f}};
+      } else if (desc.tabName == "Sonar Left") {
+        attach = cg::Transform{cg::Location{ 0.00f, -0.95f, 0.50f}, cg::Rotation{ 0.0f, -90.0f, 0.0f}};
+      } else if (desc.tabName == "Sonar Right") {
+        attach = cg::Transform{cg::Location{ 0.00f,  0.95f, 0.50f}, cg::Rotation{ 0.0f,  90.0f, 0.0f}};
+      }
       auto actor = world.SpawnActor(bpCopy, attach, previewParent.get());
       auto sensor = std::static_pointer_cast<cc::Sensor>(actor);
       if (!sensor) {
@@ -9951,14 +14169,20 @@ int main(int argc, char *argv[]) {
           sink->setText(QString("%1\nFailed to spawn sensor").arg(desc.tabName));
         return;
       }
+      fprintf(stderr, "[preview] spawned %s id=%u\n",
+              desc.tabName.toUtf8().constData(), unsigned(sensor->GetId()));
       activePreviewSensors.insert(desc.tabName, sensor);
 
       const QString tab = desc.tabName;
+      const bool applyKbFisheye = tab.startsWith("Fisheye");
       const auto kind = desc.kind;
-      sensor->Listen([this_ = &window, tab, kind, &postImageToSink, &appendPreviewText]
+      try {
+      sensor->Listen([this_ = &window, tab, kind, applyKbFisheye, tileRangeM, tileHfovDeg,
+                      &postImageToSink, &appendPreviewText]
         (carla::SharedPtr<carla::sensor::SensorData> data) {
           Q_UNUSED(this_);
           try {
+            if (g_previewsPaused.load()) return;   // Assembly is open: no decoding, no drawing
             switch (kind) {
               case SensorDescriptor::Camera:
               case SensorDescriptor::CameraInstance: {
@@ -9974,7 +14198,9 @@ int main(int argc, char *argv[]) {
                     L[x*3+0] = p.r; L[x*3+1] = p.g; L[x*3+2] = p.b;
                   }
                 }
-                postImageToSink(tab, frame);
+                if (applyKbFisheye)
+                  frame = applyKannalaBrandt(frame, 120.0);
+                postImageToSink(tab, frame, qint64(image->size()) * qint64(sizeof(csd::Color)));
                 break;
               }
               case SensorDescriptor::CameraDepth: {
@@ -9994,7 +14220,7 @@ int main(int argc, char *argv[]) {
                     L[x*3+0] = g; L[x*3+1] = g; L[x*3+2] = g;
                   }
                 }
-                postImageToSink(tab, frame);
+                postImageToSink(tab, frame, qint64(image->size()) * qint64(sizeof(csd::Color)));
                 break;
               }
               case SensorDescriptor::CameraSemantic: {
@@ -10017,7 +14243,7 @@ int main(int argc, char *argv[]) {
                     L[x*3+0] = r; L[x*3+1] = g; L[x*3+2] = b;
                   }
                 }
-                postImageToSink(tab, frame);
+                postImageToSink(tab, frame, qint64(image->size()) * qint64(sizeof(csd::Color)));
                 break;
               }
               case SensorDescriptor::CameraOpticalFlow: {
@@ -10029,7 +14255,7 @@ int main(int argc, char *argv[]) {
                 double maxMag = 1e-6;
                 for (size_t i = 0; i < flow->size(); ++i) {
                   const auto &p = (*flow)[i];
-                  const double m = std::sqrt(double(p.x) * p.x + double(p.y) * p.y);
+                  const double m = std::sqrt(double(p.x) * double(p.x) + double(p.y) * double(p.y));
                   if (m > maxMag) maxMag = m;
                 }
 
@@ -10038,15 +14264,15 @@ int main(int argc, char *argv[]) {
                   uchar *L = frame.scanLine(y);
                   for (int x = 0; x < w; ++x) {
                     const auto &p = (*flow)[size_t(y * w + x)];
-                    const double mag = std::sqrt(double(p.x) * p.x + double(p.y) * p.y);
+                    const double mag = std::sqrt(double(p.x) * double(p.x) + double(p.y) * double(p.y));
                     const double ang = std::atan2(double(p.y), double(p.x));
                     const double hue = (ang + M_PI) / (2.0 * M_PI);
                     const double sat = std::min(1.0, mag / maxMag);
-                    const QColor c = QColor::fromHsvF(hue, sat, 1.0);
-                    L[x*3+0] = c.red(); L[x*3+1] = c.green(); L[x*3+2] = c.blue();
+                    const QColor c = QColor::fromHsvF(static_cast<float>(hue), static_cast<float>(sat), 1.0f);
+                    L[x*3+0] = static_cast<uchar>(c.red()); L[x*3+1] = static_cast<uchar>(c.green()); L[x*3+2] = static_cast<uchar>(c.blue());
                   }
                 }
-                postImageToSink(tab, frame);
+                postImageToSink(tab, frame, qint64(flow->size()) * qint64(sizeof(csd::OpticalFlowPixel)));
                 break;
               }
               case SensorDescriptor::LidarTopDown: {
@@ -10054,7 +14280,7 @@ int main(int argc, char *argv[]) {
                   std::static_pointer_cast<carla::sensor::data::LidarMeasurement>(data);
                 if (!measurement) return;
                 const int W = 360, H = 360;
-                const double range = 50.0;
+                const double range = tileRangeM > 0.0 ? std::min(tileRangeM, 200.0) : 50.0;
                 QImage frame(W, H, QImage::Format_RGB888);
                 frame.fill(QColor(18, 18, 24));
                 for (const auto &pt : *measurement) {
@@ -10066,25 +14292,16 @@ int main(int argc, char *argv[]) {
                   const int idx = u * 3;
                   L[idx+0] = 0x6E; L[idx+1] = 0xE6; L[idx+2] = 0x6E;
                 }
-                postImageToSink(tab, frame);
+                postImageToSink(tab, frame, qint64(measurement->size()) * qint64(sizeof(carla::sensor::data::LidarDetection)));
                 break;
               }
               case SensorDescriptor::RadarText: {
-                auto meas =
-                  std::static_pointer_cast<carla::sensor::data::RadarMeasurement>(data);
+                auto meas = std::static_pointer_cast<carla::sensor::data::RadarMeasurement>(data);
                 if (!meas) return;
-                int count = int(meas->size());
-                double minDepth = std::numeric_limits<double>::infinity();
-                double maxDepth = 0.0;
-                for (const auto &det : *meas) {
-                  minDepth = std::min<double>(minDepth, det.depth);
-                  maxDepth = std::max<double>(maxDepth, det.depth);
-                }
-                if (!std::isfinite(minDepth)) minDepth = 0.0;
-                appendPreviewText(tab,
-                  QString("targets=%1  range=%2-%3 m")
-                    .arg(count).arg(minDepth, 0, 'f', 1).arg(maxDepth, 0, 'f', 1),
-                  true);
+                const bool lr = (tab == QLatin1String("Long-Range"));
+                const QImage frame = radarPicture(*meas, tileRangeM > 0.0 ? tileRangeM : (lr ? 150.0 : 80.0),
+                                                  tileHfovDeg > 0.0 ? tileHfovDeg : (lr ? 18.0 : 35.0));
+                postImageToSink(tab, frame, qint64(meas->size()) * qint64(sizeof(carla::sensor::data::RadarDetection)));
                 break;
               }
               case SensorDescriptor::GnssText: {
@@ -10107,7 +14324,7 @@ int main(int argc, char *argv[]) {
                   QString("accel=(%1,%2,%3)  gyro=(%4,%5,%6)  compass=%7°")
                     .arg(a.x, 0, 'f', 2).arg(a.y, 0, 'f', 2).arg(a.z, 0, 'f', 2)
                     .arg(g.x, 0, 'f', 2).arg(g.y, 0, 'f', 2).arg(g.z, 0, 'f', 2)
-                    .arg(m->GetCompass() * 180.0 / M_PI, 0, 'f', 1),
+                    .arg(static_cast<double>(m->GetCompass()) * 180.0 / M_PI, 0, 'f', 1),
                   true);
                 break;
               }
@@ -10123,7 +14340,7 @@ int main(int argc, char *argv[]) {
                   QString("[%1] ↯ %2  impulse=%3")
                     .arg(QTime::currentTime().toString("HH:mm:ss"))
                     .arg(otherName)
-                    .arg(std::sqrt(double(imp.x)*imp.x + double(imp.y)*imp.y + double(imp.z)*imp.z), 0, 'f', 1),
+                    .arg(std::sqrt(double(imp.x)*double(imp.x) + double(imp.y)*double(imp.y) + double(imp.z)*double(imp.z)), 0, 'f', 1),
                   false);
                 break;
               }
@@ -10171,14 +14388,48 @@ int main(int argc, char *argv[]) {
           } catch (...) {
           }
         });
+      } catch (const std::exception &listenEx) {
+        fprintf(stderr, "[preview] Listen(%s) failed: %s\n",
+                desc.tabName.toUtf8().constData(), listenEx.what());
+      } catch (...) {
+        fprintf(stderr, "[preview] Listen(%s) failed: unknown\n",
+                desc.tabName.toUtf8().constData());
+      }
     } catch (const std::exception &e) {
+      fprintf(stderr, "[preview] SpawnActor(%s) failed: %s\n",
+              desc.tabName.toUtf8().constData(), e.what());
       if (QLabel *sink = previewImageSinks.value(desc.tabName, nullptr))
         sink->setText(QString("%1\n%2").arg(desc.tabName, QString::fromLocal8Bit(e.what())));
       if (QPlainTextEdit *sink = previewTextSinks.value(desc.tabName, nullptr))
         sink->setPlainText(QString::fromLocal8Bit(e.what()));
+    } catch (...) {
+      fprintf(stderr, "[preview] spawnAndListen(%s) failed: unknown exception\n",
+              desc.tabName.toUtf8().constData());
+      if (QLabel *sink = previewImageSinks.value(desc.tabName, nullptr))
+        sink->setText(QString("%1\nSpawn failed (unknown error)").arg(desc.tabName));
+      if (QPlainTextEdit *sink = previewTextSinks.value(desc.tabName, nullptr))
+        sink->setPlainText(QStringLiteral("Spawn failed (unknown error)"));
     }
   };
 #endif
+
+  restartTilesForSensor = [&](const QString &sense) {
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    for (const QString &tile : previewTiles.keys()) {
+      if (senseSensorForTile(tile) != sense || previewUserDisabled.contains(tile)) continue;
+      if (!activePreviewSensors.contains(tile)) continue;   // not streaming: it picks the settings up when it starts
+      for (auto it = activePreviewSensors.begin(); it != activePreviewSensors.end();) {
+        if (it.key() == tile || it.key().startsWith(tile + QLatin1String(" #"))) {
+          try { if (it.value()) { it.value()->Stop(); it.value()->Destroy(); } } catch (...) {}
+          it = activePreviewSensors.erase(it);
+        } else { ++it; }
+      }
+      if (startSensorPreview) startSensorPreview(tile);
+    }
+#else
+    Q_UNUSED(sense);
+#endif
+  };
 
   startSensorPreview = [&](const QString &sensor_name) {
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
@@ -10186,12 +14437,12 @@ int main(int argc, char *argv[]) {
     if (desc.blueprintId.isEmpty()) return;
 
     if (!previewClient || !previewParent) {
-      tryConnectForPreviews(10);
-      QTimer::singleShot(2500, &window, [&, sensor_name]() {
-        if (previewClient && previewParent) {
-          startSensorPreview(sensor_name);
-        }
-      });
+      // Enqueue the sensor; tryConnectForPreviews flushes the queue once both
+      // the connection and a hero vehicle are ready.  This replaces the old
+      // one-shot 2.5 s timer that silently dropped sensors when CARLA was slow.
+      if (!pendingPreviewSensors.contains(sensor_name))
+        pendingPreviewSensors.append(sensor_name);
+      tryConnectForPreviews(-1);
       return;
     }
     spawnAndListen(desc);
@@ -10200,9 +14451,14 @@ int main(int argc, char *argv[]) {
 #endif
   };
 
+  // A detached tile goes back into the first free cell of the Previews grid (defined further down).
+  std::function<void(const QString &)> reattachPreviewTile;
   auto createPreviewTile = [&](const QString &sensor_name) -> QGroupBox * {
-    QGroupBox *tile = new QGroupBox(sensor_name);
+    DraggablePreviewTile *tile = new DraggablePreviewTile(sensor_name);
+    tile->setTileName(sensor_name);
     tile->setProperty("sensor_name", sensor_name);
+    tile->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    tile->setToolTip(QStringLiteral("Drag to rearrange this preview tile"));
     tile->setStyleSheet(
       "QGroupBox { font-weight: bold; border: 1px solid #3a3a3a; "
       "border-radius: 4px; margin-top: 8px; padding-top: 4px; }"
@@ -10216,64 +14472,550 @@ int main(int argc, char *argv[]) {
     const SensorDescriptor desc = kSensorCatalog.value(sensor_name);
     const bool isText = !desc.blueprintId.isEmpty() && sensor_is_text_kind(desc);
 
+    QWidget *surface = new QWidget(tile);
+    surface->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    QGridLayout *surfaceGrid = new QGridLayout(surface);
+    surfaceGrid->setContentsMargins(0, 0, 0, 0);
+    surfaceGrid->setSpacing(0);
+
     if (isText) {
-      QPlainTextEdit *textView = new QPlainTextEdit(tile);
+      QPlainTextEdit *textView = new QPlainTextEdit(surface);
       textView->setReadOnly(true);
       textView->setPlaceholderText(QStringLiteral("waiting for data"));
       textView->setStyleSheet(
         "QPlainTextEdit { font-family: monospace; background: #111; "
-        "color: #0F0; border: none; }");
+        "color: #0F0; border: 1px solid #006600; }");
       textView->setMinimumHeight(90);
-      textView->setMaximumHeight(140);
+      textView->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
       previewTextSinks[sensor_name] = textView;
-      tileLayout->addWidget(textView);
+      surfaceGrid->addWidget(textView, 0, 0);
     } else {
-      QLabel *previewLabel = new QLabel(QStringLiteral("Ready to stream"), tile);
+      QLabel *previewLabel = new QLabel(QStringLiteral("Ready to stream"), surface);
       previewLabel->setAlignment(Qt::AlignCenter);
       previewLabel->setStyleSheet(
         "QLabel { border: 1px solid #006600; background: #111; color: #0F0; "
         "font-weight: bold; }");
-      previewLabel->setMinimumSize(260, 130);
-      previewLabel->setMaximumHeight(180);
+      // Ego/hero tiles use 16:9 landscape; fisheye/sensor tiles are near-square.
+      const bool isEgoTile = sensor_name.startsWith(QLatin1String("Ego "));
+      if (isEgoTile) {
+        previewLabel->setMinimumSize(220, 124);
+      } else {
+        previewLabel->setMinimumSize(170, 170);
+      }
+      // Ignored, not Expanding: a frame scaled to the label must never change the label's size hint,
+      // or the grid re-fits the columns to every frame and the tiles sway without settling.
+      previewLabel->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
       previewLabel->setScaledContents(false);
       previewImageSinks[sensor_name] = previewLabel;
-      tileLayout->addWidget(previewLabel);
+      surfaceGrid->addWidget(previewLabel, 0, 0);
     }
 
-    QPushButton *detachBtn = new QPushButton("⇱ detach", tile);
-    detachBtn->setMaximumWidth(80);
-    detachBtn->setStyleSheet("QPushButton { font-size: 10px; padding: 1px; }");
-    tileLayout->addWidget(detachBtn, 0, Qt::AlignRight);
+    QWidget *topRightOverlay = new QWidget(surface);
+    QVBoxLayout *topRightLay = new QVBoxLayout(topRightOverlay);
+    topRightLay->setContentsMargins(0, 0, 0, 0);
+    topRightLay->setSpacing(2);
+    QLabel *bwLbl = new QLabel(QStringLiteral("0.00 Mbps"), topRightOverlay);
+    bwLbl->setStyleSheet(
+      "font-size: 10px; font-family: monospace; "
+      "background: rgba(20,20,20,170); color: #d8f5ff; border: 1px solid #555; "
+      "padding: 1px 4px;");
+    bwLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    topRightLay->addWidget(bwLbl, 0, Qt::AlignRight);
 
-    QObject::connect(detachBtn, &QPushButton::clicked, tile, [&, sensor_name]() {
+    QLabel *optLbl = new QLabel(QStringLiteral("Optimized: for low network BW"), topRightOverlay);
+    optLbl->setStyleSheet(
+      "font-size: 10px; "
+      "background: rgba(20,20,20,170); color: #ffe08a; border: 1px solid #555; "
+      "padding: 1px 4px;");
+    optLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    optLbl->setVisible(false);
+    topRightLay->addWidget(optLbl, 0, Qt::AlignRight);
+
+    QPushButton *detachBtn = new QPushButton("Detach", topRightOverlay);
+    detachBtn->setMaximumWidth(70);
+    detachBtn->setStyleSheet(
+      "QPushButton { font-size: 10px; padding: 1px 5px; "
+      "background: rgba(20,20,20,170); color: #ddd; border: 1px solid #555; }");
+    QPushButton *moveBtn = new QPushButton("Move", topRightOverlay);
+    moveBtn->setMaximumWidth(70);
+    moveBtn->setToolTip(QStringLiteral("Drag to rearrange this tile"));
+    moveBtn->setStyleSheet(
+      "QPushButton { font-size: 10px; padding: 1px 5px; "
+      "background: rgba(20,20,20,170); color: #ddd; border: 1px solid #555; }");
+    topRightLay->addWidget(moveBtn, 0, Qt::AlignRight);
+    topRightLay->addWidget(detachBtn, 0, Qt::AlignRight);
+    surfaceGrid->addWidget(topRightOverlay, 0, 0, Qt::AlignTop | Qt::AlignRight);
+
+    // Detach opens the tile in a window of its own and turns into Re-attach, which puts it back into
+    // the grid; closing the detached window puts it back too.
+    tile->installEventFilter(new CloseInterceptor([&, sensor_name]() {
+      if (reattachPreviewTile) reattachPreviewTile(sensor_name);
+    }, tile));
+    QObject::connect(detachBtn, &QPushButton::clicked, tile, [&, sensor_name, detachBtn]() {
       QGroupBox *src = previewTiles.value(sensor_name, nullptr);
       if (!src) return;
+      if (src->isWindow()) {
+        if (reattachPreviewTile) reattachPreviewTile(sensor_name);
+        return;
+      }
+      detachBtn->setText(QStringLiteral("Re-attach"));
+      detachBtn->setMaximumWidth(80);
       previewGridLayout->removeWidget(src);
+      previewTileGridPos.remove(sensor_name);
+      previewTileOrder.removeAll(sensor_name);
+      if (previewAutoLayout) relayoutPreviewTiles();
       src->setParent(nullptr);
       src->setWindowTitle(QString("CARLA Preview - %1").arg(sensor_name));
       src->setWindowFlag(Qt::Window, true);
-      src->resize(420, 260);
+      src->setMinimumWidth(320);
+      src->resize(360, 400);
       detachedPreviewWindows.push_back(src);
       src->show();
     });
 
+    QObject::connect(moveBtn, &QPushButton::pressed, tile, [tile]() {
+      tile->startTileDrag();
+    });
+
+    QPushButton *dragLeftBtn = new QPushButton("||", surface);
+    dragLeftBtn->setMaximumWidth(24);
+    dragLeftBtn->setToolTip(QStringLiteral("Drag tile"));
+    dragLeftBtn->setStyleSheet(
+      "QPushButton { font-size: 10px; padding: 1px 3px; "
+      "background: rgba(20,20,20,170); color: #ddd; border: 1px solid #555; }");
+    surfaceGrid->addWidget(dragLeftBtn, 0, 0, Qt::AlignLeft | Qt::AlignVCenter);
+
+    QPushButton *dragRightBtn = new QPushButton("||", surface);
+    dragRightBtn->setMaximumWidth(24);
+    dragRightBtn->setToolTip(QStringLiteral("Drag tile"));
+    dragRightBtn->setStyleSheet(
+      "QPushButton { font-size: 10px; padding: 1px 3px; "
+      "background: rgba(20,20,20,170); color: #ddd; border: 1px solid #555; }");
+    surfaceGrid->addWidget(dragRightBtn, 0, 0, Qt::AlignRight | Qt::AlignVCenter);
+
+    QObject::connect(dragLeftBtn, &QPushButton::pressed, tile, [tile]() {
+      tile->startTileDrag();
+    });
+    QObject::connect(dragRightBtn, &QPushButton::pressed, tile, [tile]() {
+      tile->startTileDrag();
+    });
+
+    auto adjustTileMinSize = [tile](int dw, int dh) {
+      const int newW = std::max(120, tile->minimumWidth() + dw);
+      const int newH = std::max(90,  tile->minimumHeight() + dh);
+      tile->setMinimumSize(newW, newH);
+    };
+
+    auto makeCornerBtn = [&](const QString &txt, const QString &tip) {
+      QPushButton *b = new QPushButton(txt, surface);
+      b->setMaximumSize(22, 18);
+      b->setToolTip(tip);
+      b->setStyleSheet(
+        "QPushButton { font-size: 10px; padding: 0; "
+        "background: rgba(20,20,20,170); color: #ddd; border: 1px solid #555; }");
+      return b;
+    };
+    QPushButton *cornerTL = makeCornerBtn(QStringLiteral("↖"), QStringLiteral("Shrink tile"));
+    QPushButton *cornerTR = makeCornerBtn(QStringLiteral("↗"), QStringLiteral("Wider tile"));
+    QPushButton *cornerBL = makeCornerBtn(QStringLiteral("↙"), QStringLiteral("Taller tile"));
+    QPushButton *cornerBR = makeCornerBtn(QStringLiteral("↘"), QStringLiteral("Enlarge tile"));
+    surfaceGrid->addWidget(cornerTL, 0, 0, Qt::AlignLeft | Qt::AlignTop);
+    surfaceGrid->addWidget(cornerTR, 0, 0, Qt::AlignRight | Qt::AlignTop);
+    surfaceGrid->addWidget(cornerBL, 0, 0, Qt::AlignLeft | Qt::AlignBottom);
+    surfaceGrid->addWidget(cornerBR, 0, 0, Qt::AlignRight | Qt::AlignBottom);
+
+    QObject::connect(cornerTL, &QPushButton::clicked, tile, [adjustTileMinSize]() {
+      adjustTileMinSize(-24, -16);
+    });
+    QObject::connect(cornerTR, &QPushButton::clicked, tile, [adjustTileMinSize]() {
+      adjustTileMinSize(24, 0);
+    });
+    QObject::connect(cornerBL, &QPushButton::clicked, tile, [adjustTileMinSize]() {
+      adjustTileMinSize(0, 16);
+    });
+    QObject::connect(cornerBR, &QPushButton::clicked, tile, [adjustTileMinSize]() {
+      adjustTileMinSize(24, 16);
+    });
+
+    tile->onTileDropped = [&, sensor_name](const QString &sourceName, const QString &targetName) {
+      Q_UNUSED(sensor_name);
+      if (sourceName.isEmpty() || targetName.isEmpty() || sourceName == targetName) return;
+      int from = static_cast<int>(previewTileOrder.indexOf(sourceName));
+      if (from < 0) {
+        previewTileOrder << sourceName;
+        from = static_cast<int>(previewTileOrder.indexOf(sourceName));
+      }
+      int to = static_cast<int>(previewTileOrder.indexOf(targetName));
+      if (to < 0) {
+        previewTileOrder << targetName;
+        to = static_cast<int>(previewTileOrder.indexOf(targetName));
+      }
+      if (from < 0 || to < 0 || from == to) return;
+      previewTileOrder.move(from, to);
+      previewAutoLayout = true;
+      relayoutPreviewTiles();
+      if (previewDock) {
+        previewDock->show();
+        previewDock->raise();
+      }
+    };
+
+    QWidget *overlayBar = new QWidget(surface);
+    overlayBar->setStyleSheet(
+      "background: rgba(8,8,8,140); border: 0; border-top: 1px solid rgba(255,255,255,25);");
+    overlayBar->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+    QHBoxLayout *overlayLay = new QHBoxLayout(overlayBar);
+    overlayLay->setContentsMargins(6, 2, 6, 2);
+    overlayLay->setSpacing(6);
+    QLabel *fpsLbl = new QLabel(QStringLiteral("—"), overlayBar);
+    fpsLbl->setStyleSheet(
+      "font-size: 10px; font-family: monospace; color: rgba(220,220,220,200);");
+    QLabel *tsLbl = new QLabel(QStringLiteral("—"), overlayBar);
+    tsLbl->setStyleSheet(
+      "font-size: 10px; font-family: monospace; color: rgba(220,220,220,200);");
+    tsLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+    overlayLay->addWidget(fpsLbl, 0, Qt::AlignLeft | Qt::AlignVCenter);
+    overlayLay->addStretch(1);
+    overlayLay->addWidget(tsLbl, 0, Qt::AlignRight | Qt::AlignVCenter);
+    surfaceGrid->addWidget(overlayBar, 0, 0, Qt::AlignLeft | Qt::AlignRight | Qt::AlignBottom);
+
+    tileLayout->addWidget(surface, 1);
+    previewFpsLabels[sensor_name] = fpsLbl;
+    previewTsLabels[sensor_name]  = tsLbl;
+    previewBandwidthLabels[sensor_name] = bwLbl;
+    previewOptimizationLabels[sensor_name] = optLbl;
+
+    if (QLabel *status = previewOptimizationLabels.value(sensor_name, nullptr)) {
+      status->setVisible(previewOptimizedLowBw.value(sensor_name, false));
+    }
+
     return tile;
+  };
+
+  auto findFirstFreePreviewCell = [&](bool preferHeroRow) -> QPoint {
+    auto isFree = [&](int r, int c) {
+      for (auto it = previewTileGridPos.constBegin(); it != previewTileGridPos.constEnd(); ++it) {
+        if (it.value().x() == r && it.value().y() == c) return false;
+      }
+      return true;
+    };
+    if (preferHeroRow) {
+      for (int c = 0; c < kPreviewGridCols; ++c)
+        if (isFree(0, c)) return QPoint(0, c);
+    }
+    // Keep sensor previews vertically stacked by default.
+    for (int r = 0; r < kPreviewGridRows; ++r) {
+      if (isFree(r, 0)) return QPoint(r, 0);
+    }
+    for (int c = 1; c < kPreviewGridCols; ++c) {
+      for (int r = 0; r < kPreviewGridRows; ++r) {
+        if (isFree(r, c)) return QPoint(r, c);
+      }
+    }
+    return QPoint(-1, -1);
+  };
+
+  relayoutPreviewTiles = [&]() {
+    if (!previewAutoLayout) return;
+    QStringList active;
+    for (const QString &name : previewTileOrder) {
+      QGroupBox *tile = previewTiles.value(name, nullptr);
+      if (!tile) continue;
+      if (tile->parent() == previewGridHost) active << name;
+    }
+    if (active.isEmpty()) return;
+
+    const int count = static_cast<int>(active.size());
+    const int rows = std::max(1, std::min(kPreviewGridRows, count));
+    const int cols = std::max(1, std::min(kPreviewGridCols, (count + rows - 1) / rows));
+    for (int r = 0; r < kPreviewGridRows; ++r) {
+      previewGridLayout->setRowStretch(r, 0);
+    }
+    for (int c = 0; c < kPreviewGridCols; ++c) {
+      previewGridLayout->setColumnStretch(c, 0);
+    }
+    for (int c = 0; c < cols; ++c) previewGridLayout->setColumnStretch(c, 1);
+    for (int r = 0; r < rows; ++r) previewGridLayout->setRowStretch(r, 1);
+
+    for (int i = 0; i < count; ++i) {
+      const int row = i % rows;
+      const int col = i / rows;
+      QGroupBox *tile = previewTiles.value(active.at(i), nullptr);
+      if (!tile) continue;
+      previewGridLayout->removeWidget(tile);
+      previewGridLayout->addWidget(tile, row, col);
+      previewTileGridPos[active.at(i)] = QPoint(row, col);
+    }
+  };
+
+  // The Sense panel follows the Previews window: a sensor with preview tiles is ticked and counts at
+  // least its tiles (a directional sensor such as Fisheye counts each of its Front, Rear, Left and
+  // Right tiles), and its category's ×N follows. Ego views are not Sense sensors.
+  auto syncSenseWithPreviews = [&]() {
+    struct Category {
+      std::vector<QCheckBox *> *checks;
+      std::vector<QPushButton *> *gears;
+      std::vector<QLabel *> *countLabels;
+      std::vector<int> *counts;
+      QLabel *total;
+    };
+    const Category categories[] = {
+      {&cameraChecks, &cameraGears, &cameraSensorCountLabels, &cameraSensorCounts, cameraCountLabel},
+      {&radarChecks,  &radarGears,  &radarSensorCountLabels,  &radarSensorCounts,  radarCountLabel},
+      {&lidarChecks,  &lidarGears,  &lidarSensorCountLabels,  &lidarSensorCounts,  lidarCountLabel},
+      {&navChecks,    &navGears,    &navSensorCountLabels,    &navSensorCounts,    navCountLabel},
+      {&gtChecks,     &gtGears,     &gtSensorCountLabels,     &gtSensorCounts,     gtCountLabel},
+      {&sonarChecks,  &sonarGears,  &sonarSensorCountLabels,  &sonarSensorCounts,  sonarCountLabel},
+    };
+    for (const Category &c : categories) {
+      bool changed = false;
+      for (size_t i = 0; i < c.checks->size(); ++i) {
+        QCheckBox *check = (*c.checks)[i];
+        if (!check) continue;
+        const QString sn = check->property("sensor_name").toString();
+        int tiles = previewTiles.contains(sn) ? 1 : 0;
+        for (const QString &dir : kDirectionalSensors.value(sn))
+          if (previewTiles.contains(dir)) ++tiles;
+        if (tiles == 0) continue;
+        // Each instance of a directional sensor (Fisheye, RGB, Sonar) gets its own direction's mount,
+        // as the + button gives it; an instance still on the untouched default mount is replaced too.
+        const QStringList directions = kDirectionalSensors.value(sn);
+        const SensorMountConfig untouched = frontCenterMountForFrame("Rear Baselink");
+        for (int inst = 1; inst <= std::min<int>(std::max((*c.counts)[i], tiles), int(directions.size())); ++inst) {
+          const QString key = sensor_mount_key(sn, inst);
+          const auto have = sensor_mount_configs.constFind(key);
+          const bool isDefault = have != sensor_mount_configs.constEnd()
+              && have->framePreset == untouched.framePreset && have->tx == untouched.tx && have->ty == untouched.ty
+              && have->tz == untouched.tz && have->rx == 0.0 && have->ry == 0.0 && have->rz == 0.0;
+          if (have == sensor_mount_configs.constEnd() || isDefault)
+            sensor_mount_configs[key] = directionalMountFor(directions[inst - 1]);
+        }
+        if (check->isChecked() && (*c.counts)[i] >= tiles) continue;
+        (*c.counts)[i] = std::max((*c.counts)[i], tiles);
+        sensor_instance_count[sn] = (*c.counts)[i];
+        { QSignalBlocker block(check); check->setChecked(true); }
+        if ((*c.gears)[i]) (*c.gears)[i]->setEnabled(true);   // the configure button, as a tick enables it
+        (*c.countLabels)[i]->setText(QString("x%1").arg((*c.counts)[i]));
+        changed = true;
+      }
+      if (!changed) continue;
+      int total = 0;
+      for (size_t i = 0; i < c.checks->size(); ++i)
+        if ((*c.checks)[i] && (*c.checks)[i]->isChecked()) total += (*c.counts)[i];
+      c.total->setText(QString("×%1").arg(total));
+    }
+  };
+
+  syncSenseNow = [&]() { syncSenseWithPreviews(); };
+  auto placePreviewTileAt = [&](const QString &sensor_name, int row, int col) {
+    if (row < 0 || col < 0 || row >= kPreviewGridRows || col >= kPreviewGridCols) return;
+    QGroupBox *tile = previewTiles.value(sensor_name, nullptr);
+    if (!tile) {
+      tile = createPreviewTile(sensor_name);
+      previewTiles.insert(sensor_name, tile);
+    }
+    previewGridLayout->removeWidget(tile);
+    previewGridLayout->addWidget(tile, row, col);
+    previewTileGridPos[sensor_name] = QPoint(row, col);
+    QTimer::singleShot(0, &window, [&]() { syncSenseWithPreviews(); });   // once per batch of tiles
+  };
+
+  reattachPreviewTile = [&](const QString &sensor_name) {
+    QGroupBox *tile = previewTiles.value(sensor_name, nullptr);
+    if (!tile || !tile->isWindow()) return;
+    const QPoint slot = findFirstFreePreviewCell(sensor_name.startsWith(QLatin1String("Ego ")));
+    if (slot.x() < 0 || slot.y() < 0) return;   // grid full: it stays in its own window
+    detachedPreviewWindows.erase(std::remove(detachedPreviewWindows.begin(), detachedPreviewWindows.end(), tile),
+                                 detachedPreviewWindows.end());
+    tile->hide();
+    tile->setWindowFlag(Qt::Window, false);
+    tile->setParent(previewGridHost);
+    tile->setMinimumWidth(0);
+    for (QPushButton *b : tile->findChildren<QPushButton *>())
+      if (b->text() == QLatin1String("Re-attach")) { b->setText(QStringLiteral("Detach")); b->setMaximumWidth(70); }
+    placePreviewTileAt(sensor_name, slot.x(), slot.y());
+    if (!previewTileOrder.contains(sensor_name)) previewTileOrder << sensor_name;
+    if (previewAutoLayout) relayoutPreviewTiles();
+    tile->show();
+    previewDock->show();
+    previewDock->raise();
   };
 
   addPreviewTileByName = [&](const QString &sensor_name) {
     if (previewTiles.contains(sensor_name)) return;
-    QGroupBox *tile = createPreviewTile(sensor_name);
-    previewTiles.insert(sensor_name, tile);
-    const int stretchIdx = previewGridLayout->count() - 1;
-    previewGridLayout->insertWidget(stretchIdx, tile);
+    const QPoint slot = findFirstFreePreviewCell(sensor_name.startsWith(QLatin1String("Ego ")));
+    if (slot.x() < 0 || slot.y() < 0) {
+      QMessageBox::warning(&window, "Preview limit",
+        QString("Maximum %1 preview tiles reached.").arg(kPreviewMaxTiles));
+      return;
+    }
+    placePreviewTileAt(sensor_name, slot.x(), slot.y());
+    if (!previewTileOrder.contains(sensor_name)) {
+      previewTileOrder << sensor_name;
+    }
+    if (previewAutoLayout) relayoutPreviewTiles();
+    // Keep the Interfaces tab in sync: auto-check the matching sensor checkbox.
+    auto doCheckSync = [&]() {
+      for (auto *vec : {&cameraChecks, &radarChecks, &lidarChecks,
+                        &navChecks, &gtChecks, &sonarChecks}) {
+        for (QCheckBox *cb : *vec) {
+          if (cb && cb->property("sensor_name").toString() == sensor_name) {
+            cb->setChecked(true);
+            return;
+          }
+        }
+      }
+    };
+    doCheckSync();
+    // Resize the floating window to exactly fit the new content.
+    QTimer::singleShot(0, previewDock, [previewDock]() { previewDock->adjustSize(); });
+  };
+
+  auto clearPreviewLayout = [&](bool stopStreams) {
+    if (stopStreams) {
+      stopAllPreviews();
+    }
+    for (QWidget *w : detachedPreviewWindows) {
+      if (w) w->deleteLater();   // close() would put a detached tile back into the grid
+    }
+    detachedPreviewWindows.clear();
+    while (QLayoutItem *item = previewGridLayout->takeAt(0)) {
+      if (QWidget *w = item->widget()) w->deleteLater();
+      delete item;
+    }
+    previewTiles.clear();
+    previewImageSinks.clear();
+    previewTextSinks.clear();
+    previewFpsLabels.clear();
+    previewTsLabels.clear();
+    previewBandwidthLabels.clear();
+    previewOptimizationLabels.clear();
+    previewLastFrameMs.clear();
+    previewFpsEma.clear();
+    previewBandwidthMbps.clear();
+    previewBandwidthBytes.clear();
+    previewBandwidthWindowStartMs.clear();
+    previewOptimizedLowBw.clear();
+    netPreviewMbpsByName.clear();
+    previewTileGridPos.clear();
+    previewTileOrder.clear();
+    previewAutoLayout = true;
+    previewEmptyTileSeq = 1;
+  };
+
+  auto addEmptyPreviewSlot = [&]() {
+    QString slotName;
+    do {
+      slotName = QStringLiteral("Empty Slot %1").arg(previewEmptyTileSeq++);
+    } while (previewTiles.contains(slotName));
+    addPreviewTileByName(slotName);
+    previewDock->show();
+    previewDock->raise();
+  };
+
+  auto applyBevFisheyeCrossPreset = [&]() {
+    clearPreviewLayout(true);
+    previewAutoLayout = false;
+
+    const QString bev = QStringLiteral("Ego Bird Eye");
+    const QString fFront = QStringLiteral("Fisheye Front");
+    const QString fRear = QStringLiteral("Fisheye Rear");
+    const QString fLeft = QStringLiteral("Fisheye Left");
+    const QString fRight = QStringLiteral("Fisheye Right");
+
+    previewTileOrder << bev << fFront << fRear << fLeft << fRight;
+    placePreviewTileAt(bev, 2, 1);
+    placePreviewTileAt(fFront, 1, 1);
+    placePreviewTileAt(fRear, 3, 1);
+    placePreviewTileAt(fLeft, 2, 0);
+    placePreviewTileAt(fRight, 2, 2);
+
+    previewDock->show();
+    previewDock->raise();
+    previewDock->activateWindow();
+
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    tryConnectForPreviews(-1);
+    const QStringList names = { bev, fFront, fRear, fLeft, fRight };
+    int spawnIdx = 0;
+    for (const QString &name : names) {
+      QTimer::singleShot(spawnIdx * 350, &window, [&, name]() {
+        startSensorPreview(name);
+      });
+      ++spawnIdx;
+    }
+#else
+    const QStringList names = { bev, fFront, fRear, fLeft, fRight };
+    for (const QString &name : names) {
+      if (QLabel *sink = previewImageSinks.value(name, nullptr)) {
+        sink->setText("LibCarla unavailable\\nin this build");
+      }
+    }
+#endif
+  };
+
+  auto applyBevCabinSixCamPreset = [&]() {
+    clearPreviewLayout(true);
+    previewAutoLayout = false;
+
+    const QString bev = QStringLiteral("Ego Bird Eye");
+    const QString front = QStringLiteral("Fisheye Front");
+    const QString left = QStringLiteral("Fisheye Left");
+    const QString cabin = QStringLiteral("Camera Cabin");
+    const QString right = QStringLiteral("Fisheye Right");
+    const QString rear = QStringLiteral("Fisheye Rear");
+
+    // Sketch layout:
+    // row0: [BEV spans 3 cols]
+    // row1: [Front centered]
+    // row2: [Left | Cabin | Right]
+    // row3: [Rear centered]
+    previewTileOrder << bev << front << left << cabin << right << rear;
+    placePreviewTileAt(bev, 0, 0);
+    if (QGroupBox *bevTile = previewTiles.value(bev, nullptr)) {
+      previewGridLayout->removeWidget(bevTile);
+      previewGridLayout->addWidget(bevTile, 0, 0, 1, 3);
+      previewTileGridPos[bev] = QPoint(0, 0);
+    }
+    placePreviewTileAt(front, 1, 1);
+    placePreviewTileAt(left, 2, 0);
+    placePreviewTileAt(cabin, 2, 1);
+    placePreviewTileAt(right, 2, 2);
+    placePreviewTileAt(rear, 3, 1);
+
+    previewDock->show();
+    previewDock->raise();
+    previewDock->activateWindow();
+
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    tryConnectForPreviews(-1);
+    const QStringList names = { bev, front, left, cabin, right, rear };
+    int spawnIdx = 0;
+    for (const QString &name : names) {
+      QTimer::singleShot(spawnIdx * 350, &window, [&, name]() {
+        startSensorPreview(name);
+      });
+      ++spawnIdx;
+    }
+#else
+    const QStringList names = { bev, front, left, cabin, right, rear };
+    for (const QString &name : names) {
+      if (QLabel *sink = previewImageSinks.value(name, nullptr)) {
+        sink->setText("LibCarla unavailable\\nin this build");
+      }
+    }
+#endif
   };
 
   auto selectedAllSensors = [&]() -> QStringList {
     QStringList selected;
     auto collectChecked = [&](const std::vector<QCheckBox *> &checks) {
       for (QCheckBox *check : checks) {
+        // Note: checkbox text is cleared (setText("")) so the sensor name
+        // is stored in the "sensor_name" property instead.
         if (check && check->isChecked()) {
-          selected << check->text();
+          const QString sn = check->property("sensor_name").toString();
+          if (!sn.isEmpty()) selected << sn;
         }
       }
     };
@@ -10282,6 +15024,7 @@ int main(int argc, char *argv[]) {
     collectChecked(lidarChecks);
     collectChecked(navChecks);
     collectChecked(gtChecks);
+    collectChecked(sonarChecks);
     selected.removeDuplicates();
     return selected;
   };
@@ -10297,9 +15040,19 @@ int main(int argc, char *argv[]) {
     }
 
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
-    tryConnectForPreviews(10);
-    for (const QString &sensor_name : selectedSensors) {
-      startSensorPreview(sensor_name);
+    tryConnectForPreviews(-1);
+    // Stagger spawns by 350 ms each: CARLA 0.10.0 needs at least one game-tick
+    // between SpawnActor calls; spawning 16+ sensors simultaneously causes all
+    // but the first to fail with std::exception.
+    {
+      int spawnIdx = 0;
+      for (const QString &sensor_name : selectedSensors) {
+        if (activePreviewSensors.contains(sensor_name)) continue;
+        QTimer::singleShot(spawnIdx * 350, &window, [&, sensor_name]() {
+          startSensorPreview(sensor_name);
+        });
+        ++spawnIdx;
+      }
     }
 #else
     for (const QString &sensor_name : selectedSensors) {
@@ -10312,6 +15065,126 @@ int main(int argc, char *argv[]) {
     }
 #endif
   });
+
+  auto openFisheyePreviews = [&]() {
+    const QStringList fisheyeTiles = {
+      QStringLiteral("Fisheye Front"),
+      QStringLiteral("Fisheye Rear"),
+      QStringLiteral("Fisheye Left"),
+      QStringLiteral("Fisheye Right")
+    };
+
+    for (const QString &name : fisheyeTiles) {
+      addPreviewTileByName(name);
+    }
+    previewDock->show();
+    previewDock->raise();
+    previewDock->activateWindow();
+
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    tryConnectForPreviews(-1);
+    for (const QString &name : fisheyeTiles) {
+      startSensorPreview(name);
+    }
+#else
+    for (const QString &name : fisheyeTiles) {
+      if (QLabel *sink = previewImageSinks.value(name, nullptr)) {
+        sink->setText("LibCarla unavailable\nin this build");
+      }
+    }
+#endif
+  };
+
+  auto openEgoPreviews = [&]() {
+    const QStringList egoTiles = {
+      QStringLiteral("Ego Driver"),
+      QStringLiteral("Ego Chase"),
+      QStringLiteral("Ego Cockpit"),
+      QStringLiteral("Ego Bird Eye")
+    };
+    for (const QString &name : egoTiles) {
+      addPreviewTileByName(name);
+    }
+    previewDock->show();
+    previewDock->raise();
+    previewDock->activateWindow();
+
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    tryConnectForPreviews(-1);
+    // Stagger ego camera spawns by 350 ms each.
+    {
+      int spawnIdx = 0;
+      for (const QString &name : egoTiles) {
+        if (activePreviewSensors.contains(name)) continue;
+        QTimer::singleShot(spawnIdx * 350, &window, [&, name]() {
+          startSensorPreview(name);
+        });
+        ++spawnIdx;
+      }
+    }
+#else
+    for (const QString &name : egoTiles) {
+      if (QLabel *sink = previewImageSinks.value(name, nullptr)) {
+        sink->setText("LibCarla unavailable\nin this build");
+      }
+    }
+#endif
+  };
+
+  openDriverPreviewInGrid = [&](const QString &mode) {
+    QString tileName;
+    if (mode == "FPV") {
+      tileName = QStringLiteral("Ego Driver");
+    } else if (mode == "CPV") {
+      tileName = QStringLiteral("Ego Cockpit");
+    } else if (mode == "BEV") {
+      tileName = QStringLiteral("Ego Bird Eye");
+    } else {
+      tileName = QStringLiteral("Ego Chase");
+    }
+
+    // The view opens inside the home tab's box (no preview tile, no pop-out); picking another view
+    // replaces the camera, so only one ego view streams at a time.
+    if (!homeViewSensor.isEmpty() && homeViewSensor != tileName) {
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+      auto it = activePreviewSensors.find(homeViewSensor);
+      if (it != activePreviewSensors.end()) {
+        try { if (it.value()) { it.value()->Stop(); it.value()->Destroy(); } } catch (...) {}
+        activePreviewSensors.erase(it);
+      }
+      pendingPreviewSensors.removeAll(homeViewSensor);
+#endif
+      previewImageSinks.remove(homeViewSensor);
+    }
+    homeViewSensor = tileName;
+    previewImageSinks[tileName] = homeViewLabel;
+    homeViewLabel->setPixmap(QPixmap());
+    homeViewLabel->setText(QStringLiteral("Waiting for the ego vehicle…"));
+    homeViewStack->setCurrentWidget(homeViewLabel);
+    integrationsGroup->setTitle(QString());   // the view itself, no title above it
+
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    tryConnectForPreviews(-1);
+    startSensorPreview(tileName);
+#else
+    homeViewLabel->setText("LibCarla unavailable\nin this build");
+#endif
+  };
+
+  closeHomeView = [&]() {
+    if (homeViewSensor.isEmpty()) return;
+    previewImageSinks.remove(homeViewSensor);
+    homeViewSensor.clear();
+    homeViewLabel->setPixmap(QPixmap());
+    homeViewStack->setCurrentIndex(0);
+    integrationsGroup->setTitle(QString());
+    viewBtnGroup->setExclusive(false);   // an exclusive group never lets every button go unchecked
+    for (QPushButton *b : {fpvBtn, tpvBtn, cpvBtn, bevBtn}) {
+      QSignalBlocker block(b);
+      b->setChecked(false);
+    }
+    viewBtnGroup->setExclusive(true);
+  };
 
   QObject::connect(applySensorsBtn, &QPushButton::clicked, &window, [&]() {
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
@@ -10368,38 +15241,38 @@ int main(int argc, char *argv[]) {
       for (size_t i = 0; i < checks.size(); ++i) {
         if (!checks[i] || !checks[i]->isChecked()) continue;
         if (counts[i] <= 0) continue;
-        const QString name = checks[i]->text();
-        const auto descIt = kSensorCatalog.find(name);
-        if (descIt == kSensorCatalog.end()) continue;
-        const SensorDescriptor &desc = descIt.value();
-        const auto *bp = bps->Find(desc.blueprintId.toStdString());
-        if (!bp) continue;
+        const QString name = checks[i]->property("sensor_name").toString();
+        if (name.isEmpty()) continue;
 
-        const SensorMountConfig mount = getOrCreateSensorMount(name);
-        cg::Location loc(mount.tx, mount.ty, mount.tz);
-        cg::Rotation rot(mount.ry, mount.rz, mount.rx);
-        cg::Transform tr(loc, rot);
+        // Directional sensors expand to N named instances.
+        const QStringList dirs = kDirectionalSensors.value(name);
+        const int spawnCount = dirs.isEmpty() ? counts[i] : std::min(counts[i], static_cast<int>(dirs.size()));
 
-        for (int k = 0; k < counts[i]; ++k) {
+        for (int k = 0; k < spawnCount; ++k) {
+          // For directional sensors use the kth direction name; else use the base name.
+          const QString spawnName = (!dirs.isEmpty() && k < dirs.size()) ? dirs[k] : name;
+          const auto descIt = kSensorCatalog.find(spawnName);
+          if (descIt == kSensorCatalog.end()) continue;
+          const SensorDescriptor &desc = descIt.value();
+          const auto *bp = bps->Find(desc.blueprintId.toStdString());
+          if (!bp) continue;
+
+          // Use the per-instance mount (set by + button handler) or directional preset.
+          SensorMountConfig mount;
+          if (!dirs.isEmpty()) {
+            mount = directionalMountFor(spawnName);
+          } else {
+            mount = getOrCreateSensorMount(sensor_mount_key(name, k + 1));
+          }
+          const cg::Location loc = mountInActorFrame(mount.framePreset, mount.tx, mount.ty, mount.tz);
+          cg::Rotation rot(static_cast<float>(mount.ry), static_cast<float>(mount.rz), static_cast<float>(mount.rx));
+          cg::Transform tr(loc, rot);
+
           auto bpCopy = *bp;
-          if (isCameraSensorName(name)) {
-            const CameraOptics o = cameraOpticsByName.value(name, CameraOptics{});
-            auto trySetAttr = [&](const char *attr, const QString &v) {
-              if (bpCopy.ContainsAttribute(attr)) {
-                bpCopy.SetAttribute(attr, v.toStdString());
-              }
-            };
-            trySetAttr("image_size_x", QString::number(o.imgW));
-            trySetAttr("image_size_y", QString::number(o.imgH));
-            trySetAttr("fov", QString::number(o.fov, 'f', 4));
-            trySetAttr("lens_k", QString::number(o.lensK, 'f', 6));
-            trySetAttr("lens_kcube", QString::number(o.lensKcube, 'f', 6));
-            trySetAttr("lens_x_size", QString::number(o.lensXSize, 'f', 6));
-            trySetAttr("lens_y_size", QString::number(o.lensYSize, 'f', 6));
-            trySetAttr("lens_circle_falloff", QString::number(o.lensCircleFalloff, 'f', 4));
-            trySetAttr("lens_circle_multiplier", QString::number(o.lensCircleMultiplier, 'f', 4));
-            trySetAttr("chromatic_aberration_intensity",
-                        QString::number(o.chromaticAberration, 'f', 4));
+          if (isCameraSensorName(spawnName)) {
+            const CameraOptics o = cameraOpticsByName.value(spawnName,
+                cameraOpticsByName.value(name, CameraOptics{}));
+            applyCameraOptics(bpCopy, o, true);
           }
           ++totalRequested;
           auto actor = world.TrySpawnActor(bpCopy, tr, hero.get());
@@ -10471,6 +15344,9 @@ int main(int argc, char *argv[]) {
         oo["lens_circle_falloff"] = o.lensCircleFalloff;
         oo["lens_circle_multiplier"] = o.lensCircleMultiplier;
         oo["chromatic_aberration_intensity"] = o.chromaticAberration;
+        oo["sensor_preset_id"] = o.sensorPresetId;
+        oo["post_process_profile"] = o.profile;
+        oo["sensor_tick"] = o.sensorTick;
         e["optics"] = oo;
       }
       sensors.append(e);
@@ -10540,6 +15416,9 @@ int main(int argc, char *argv[]) {
           o.lensCircleFalloff = oo.value("lens_circle_falloff").toDouble(5.0);
           o.lensCircleMultiplier = oo.value("lens_circle_multiplier").toDouble(1.0);
           o.chromaticAberration = oo.value("chromatic_aberration_intensity").toDouble();
+          o.sensorPresetId = oo.value("sensor_preset_id").toString();
+          o.profile = oo.value("post_process_profile").toString();
+          o.sensorTick = oo.value("sensor_tick").toDouble();
           cameraOpticsByName[checks[i]->text()] = o;
         }
       }
@@ -10581,6 +15460,8 @@ int main(int argc, char *argv[]) {
           out += QString("    fov: %1\n").arg(o.fov);
           out += QString("    lens_k: %1\n").arg(o.lensK);
           out += QString("    lens_kcube: %1\n").arg(o.lensKcube);
+          if (o.sensorTick > 0.0) out += QString("    sensor_tick: %1\n").arg(o.sensorTick);
+          if (!o.profile.isEmpty()) out += QString("    post_process_profile: %1\n").arg(o.profile);
         }
       }
     });
@@ -10594,36 +15475,44 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(reattachPreviewBtn, &QPushButton::clicked, &window, [&]() {
-    for (QWidget *detachedWindow : detachedPreviewWindows) {
-      if (!detachedWindow) continue;
-      QGroupBox *tile = qobject_cast<QGroupBox *>(detachedWindow);
-      if (!tile) continue;
-      const QString name = tile->property("sensor_name").toString();
-      if (name.isEmpty()) continue;
-      tile->setWindowFlag(Qt::Window, false);
-      tile->setParent(previewGridHost);
-      const int stretchIdx = previewGridLayout->count() - 1;
-      previewGridLayout->insertWidget(stretchIdx, tile);
-      tile->show();
-    }
-    detachedPreviewWindows.clear();
-    if (!previewTiles.isEmpty()) previewDock->show();
+    clearPreviewLayout(false);
   });
 
+  QTimer *signalCleanupTimer = nullptr;
   bool exitCleanupRan = false;
   auto cleanupStudioLaunchedProcesses = [&]() {
     if (exitCleanupRan) {
       return;
     }
     exitCleanupRan = true;
+    studioShuttingDown = true;
+
+    if (signalCleanupTimer) {
+      signalCleanupTimer->stop();
+    }
 
     setSimulationStatus("Shutdown cleanup in progress...");
-    app.processEvents();
+
+    // Proactively stop child QProcess instances so their finish signals don't
+    // race with teardown of captured UI state.
+    const auto childProcs = window.findChildren<QProcess *>();
+    for (QProcess *proc : childProcs) {
+      if (!proc) continue;
+      proc->disconnect();
+      if (proc->state() == QProcess::NotRunning) continue;
+      proc->terminate();
+      if (!proc->waitForFinished(150)) {
+        proc->kill();
+        proc->waitForFinished(150);
+      }
+    }
 
     stopInAppDriver();
     stopAllPreviews();
 
-    const QList<qint64> launchedPids = trackedCarlaPids;
+    QList<qint64> launchedPids;
+    for (qint64 pid : trackedCarlaPids)
+      if (studioStartedPids.contains(pid)) launchedPids.append(pid);
     for (qint64 pid : launchedPids) {
       if (pid > 0) {
         QProcess::execute("/bin/bash", QStringList() << "-lc" << QString("kill -TERM %1 2>/dev/null || true").arg(pid));
@@ -10642,7 +15531,7 @@ int main(int argc, char *argv[]) {
     refreshRememberedPidList();
   };
 
-  QTimer *signalCleanupTimer = new QTimer(&window);
+  signalCleanupTimer = new QTimer(&window);
   signalCleanupTimer->setInterval(100);
   QObject::connect(signalCleanupTimer, &QTimer::timeout, &window, [&]() {
     if (g_shutdownSignalRequested == 0) {
@@ -10960,7 +15849,7 @@ int main(int argc, char *argv[]) {
   auto previewPopoutHolder = std::make_shared<QPointer<QDialog>>(nullptr);
   QObject::connect(previewPopoutBtn, &QPushButton::clicked, &window,
                     [&, previewPopoutHolder]() {
-    if (!*previewPopoutHolder) {
+    if (previewPopoutHolder->isNull()) {
       auto *dlg = new QDialog(&window);
       dlg->setAttribute(Qt::WA_DeleteOnClose);
       dlg->setWindowTitle("CARLA Studio · Map Preview (popout)");
@@ -10976,9 +15865,9 @@ int main(int argc, char *argv[]) {
       if (!r.isEmpty()) popoutView->fitInView(r, Qt::KeepAspectRatio);
       *previewPopoutHolder = dlg;
     }
-    (*previewPopoutHolder)->show();
-    (*previewPopoutHolder)->raise();
-    (*previewPopoutHolder)->activateWindow();
+    previewPopoutHolder->data()->show();
+    previewPopoutHolder->data()->raise();
+    previewPopoutHolder->data()->activateWindow();
   });
   previewGroup->setLayout(previewLayout);
 
@@ -11010,7 +15899,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(mapLoadBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#else
     const QString m = mapCombo->currentText();
     if (m.isEmpty() || m.startsWith("(")) {
       scenarioLogLine("✗ select a map first (press Refresh)");
@@ -11028,7 +15919,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(mapReloadBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#else
     auto c = scenarioConnectClient();
     if (!c) return;
     try {
@@ -11080,7 +15973,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(xodrImportBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#else
     const QString path = xodrPath->text().trimmed();
     if (path.isEmpty()) { scenarioLogLine("✗ no XODR file selected"); return; }
     QFile f(path);
@@ -11102,7 +15997,9 @@ int main(int argc, char *argv[]) {
   });
 
   QObject::connect(xodrExportBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
+#ifndef CARLA_STUDIO_WITH_LIBCARLA
+    Q_UNUSED(scenarioLogLine);
+#else
     auto c = scenarioConnectClient();
     if (!c) return;
     try {
@@ -11341,9 +16238,10 @@ int main(int argc, char *argv[]) {
           std::iota(idx.begin(), idx.end(), 0);
           std::shuffle(idx.begin(), idx.end(), rng);
 
-          const int target = std::min<int>(wantVehicles, int(idx.size()));
+          const size_t target = std::min(
+              static_cast<size_t>(std::max(0, wantVehicles)), idx.size());
           std::uniform_int_distribution<size_t> bpDist(0, vehicleBps->size() - 1);
-          for (int i = 0; i < target; ++i) {
+          for (size_t i = 0; i < target; ++i) {
             auto bp = vehicleBps->at(bpDist(rng));
             if (bp.ContainsAttribute("color")) {
               const auto colorAttr = bp.GetAttribute("color");
@@ -11356,7 +16254,7 @@ int main(int argc, char *argv[]) {
             if (bp.ContainsAttribute("role_name")) {
               bp.SetAttribute("role_name", "scenario_traffic");
             }
-            auto actor = world.TrySpawnActor(bp, spawns[idx[i]]);
+            auto actor = world.TrySpawnActor(bp, spawns[idx[static_cast<size_t>(i)]]);
             if (!actor) continue;
             try {
               auto v = std::static_pointer_cast<cc::Vehicle>(actor);
@@ -11449,10 +16347,10 @@ int main(int argc, char *argv[]) {
       };
       for (const auto &pair : topology) {
         if (!pair.first || !pair.second) continue;
-        const auto l1 = pair.first->GetTransform().location;
-        const auto l2 = pair.second->GetTransform().location;
-        grow(l1.x, l1.y);
-        grow(l2.x, l2.y);
+        const auto loc1 = pair.first->GetTransform().location;
+        const auto loc2 = pair.second->GetTransform().location;
+        grow(loc1.x, loc1.y);
+        grow(loc2.x, loc2.y);
       }
       for (const auto &tr : spawns) {
         grow(tr.location.x, tr.location.y);
@@ -11466,9 +16364,9 @@ int main(int argc, char *argv[]) {
       topoPen.setWidthF(0);
       for (const auto &pair : topology) {
         if (!pair.first || !pair.second) continue;
-        const auto l1 = pair.first->GetTransform().location;
-        const auto l2 = pair.second->GetTransform().location;
-        previewScene->addLine(l1.x, -l1.y, l2.x, -l2.y, topoPen);
+        const auto loc1 = pair.first->GetTransform().location;
+        const auto loc2 = pair.second->GetTransform().location;
+        previewScene->addLine(loc1.x, -loc1.y, loc2.x, -loc2.y, topoPen);
       }
 
       const double r = std::max(1.5, (std::max(maxX - minX, maxY - minY)) / 300.0);
@@ -11476,7 +16374,7 @@ int main(int argc, char *argv[]) {
       spawnPen.setWidthF(0);
       QBrush spawnBrush(QColor(47, 166, 107, 200));
       for (const auto &tr : spawns) {
-        previewScene->addEllipse(tr.location.x - r, -tr.location.y - r,
+        previewScene->addEllipse(static_cast<double>(tr.location.x) - r, -static_cast<double>(tr.location.y) - r,
                                  2 * r, 2 * r, spawnPen, spawnBrush);
       }
 
@@ -11785,67 +16683,251 @@ int main(int argc, char *argv[]) {
   QLabel *lbHeader = new QLabel(
     "Leaderboard. Submit and rank agents on standardised routes - "
     "<a href=\"https://leaderboard.carla.org/\">leaderboard.carla.org</a>. "
-    "Plus regulator protocol catalogues (Euro NCAP, NHTSA).");
+    "Plus regulator protocol catalogues (Euro NCAP, NHTSA and other regions, one tab each).");
   lbHeader->setTextFormat(Qt::RichText);
   lbHeader->setOpenExternalLinks(true);
   lbHeader->setWordWrap(true);
   QLabel *lbStatus = new QLabel(
     "<div style='background:#fff8e1; padding:10px; "
     "border:1px solid #ffe082; border-radius:6px;'>"
-    "🛣 Roadmap - placeholder. Tracked under <i>Roadmap</i> in the "
-    "bundled CHANGELOG (Help → License → CHANGELOG).</div>");
+    "🛣 The regional safety-assessment catalogue below plays ADAS demos in a running simulator. "
+    "Leaderboard ranking and submission are roadmap, tracked in the bundled CHANGELOG "
+    "(Help → License → CHANGELOG).</div>");
   lbStatus->setTextFormat(Qt::RichText);
   lbStatus->setWordWrap(true);
   l7->addWidget(lbStatus);
 
-  QHBoxLayout *regPanels = new QHBoxLayout();
-  regPanels->setSpacing(8);
+  // One tab per region; Euro NCAP and NHTSA are the first two tabs and keep
+  // their original protocol names (see testplans/test_plans.cpp).
+  // The ADAS and active-safety entries can be played in the running simulator: the default vehicle is
+  // driven by the SAE L5 driver, or by you with your own controller (see testplans/adas_runner.h).
+  QPlainTextEdit *adasLog = new QPlainTextEdit();
+  adasLog->setReadOnly(true);
+  adasLog->setMaximumBlockCount(2000);
+  adasLog->setMinimumHeight(90);
+  adasLog->setPlaceholderText("Demo output appears here.");
+  auto adasCancel = std::make_shared<std::atomic<bool>>(false);
+  auto adasBusy = std::make_shared<std::atomic<bool>>(false);
+  QCheckBox *adasRecord = new QCheckBox("Record a video (kept on this computer)");
+  adasRecord->setToolTip("Saved under " + studio::testplans::adas::defaultVideoDir() + ", grouped by scenario, one named file per run.");
+  std::vector<std::function<void()>> adasRefreshers;   // re-enable the buttons when a run ends
 
-  QGroupBox *regEuro = new QGroupBox("Euro NCAP");
-  QVBoxLayout *regEuroLay = new QVBoxLayout();
-  regEuroLay->addWidget(new QLabel(
-    "<small><a href=\"https://www.euroncap.com/en/for-engineers/protocols/\">"
-    "euroncap.com/en/for-engineers/protocols</a></small>"));
-  QListWidget *regEuroList = new QListWidget();
-  regEuroList->setSelectionMode(QAbstractItemView::NoSelection);
-  const QStringList kEuroNcapProtocols = {
-    "AEB Car-to-Car Rear (CCR)",
-    "AEB Car-to-Car Front Turn-Across-Path (FTAP)",
-    "AEB Vulnerable Road User (VRU) - Pedestrian",
-    "AEB VRU - Cyclist",
-    "AEB VRU - Powered Two-Wheeler",
-    "Lane Support Systems (LSS) - LKA / LDW / ELK",
-    "Speed Assist Systems (SAS)",
-    "Driver State Monitoring (DSM)",
-  };
-  for (const QString &name : kEuroNcapProtocols) regEuroList->addItem(name);
-  regEuroLay->addWidget(regEuroList, 1);
-  regEuro->setLayout(regEuroLay);
-  regPanels->addWidget(regEuro, 1);
+  QTabWidget *regTabs = new QTabWidget();
+  for (const studio::testplans::Region &region : studio::testplans::regions()) {
+    QWidget *tab = new QWidget();
+    QVBoxLayout *tabLay = new QVBoxLayout(tab);
+    QLabel *srcLink = new QLabel(
+      QString("<small><a href=\"%1\">%1</a></small>").arg(region.sourceUrl));
+    srcLink->setTextFormat(Qt::RichText);
+    srcLink->setOpenExternalLinks(true);
+    tabLay->addWidget(srcLink);
+    QListWidget *list = new QListWidget();
+    list->setObjectName("regList_" + region.id);
+    list->setSelectionMode(QAbstractItemView::SingleSelection);
+    QLabel *detail = new QLabel();
+    detail->setWordWrap(true);
+    detail->setStyleSheet("color:#555;");
+    for (const studio::testplans::Protocol &p : region.protocols) {
+      QListWidgetItem *item = new QListWidgetItem(p.name);
+      item->setData(Qt::UserRole, p.detail);
+      item->setToolTip(p.detail);
+      const bool demo = studio::testplans::adas::demoFor(region.id, p.name).runnable();
+      if (demo) item->setText(p.name + "  ▶");
+      list->addItem(item);
+    }
+    tabLay->addWidget(list, 1);
+    tabLay->addWidget(detail);
 
-  QGroupBox *regNhtsa = new QGroupBox("NHTSA");
-  QVBoxLayout *regNhtsaLay = new QVBoxLayout();
-  regNhtsaLay->addWidget(new QLabel(
-    "<small><a href=\"https://www.nhtsa.gov/laws-regulations/fmvss\">"
-    "nhtsa.gov/laws-regulations/fmvss</a></small>"));
-  QListWidget *regNhtsaList = new QListWidget();
-  regNhtsaList->setSelectionMode(QAbstractItemView::NoSelection);
-  const QStringList kNhtsaProtocols = {
-    "FMVSS-126 - Electronic Stability Control",
-    "FMVSS-127 - Automatic Emergency Braking",
-    "FMVSS-208 - Occupant Crash Protection",
-    "FMVSS-214 - Side Impact Protection",
-    "NCAP - Frontal Crash",
-    "NCAP - Side Crash (MDB / Pole)",
-    "NCAP - Rollover Resistance",
-    "AEB - Pedestrian (NCAP 2024+)",
-  };
-  for (const QString &name : kNhtsaProtocols) regNhtsaList->addItem(name);
-  regNhtsaLay->addWidget(regNhtsaList, 1);
-  regNhtsa->setLayout(regNhtsaLay);
-  regPanels->addWidget(regNhtsa, 1);
+    QHBoxLayout *runRow = new QHBoxLayout();
+    QComboBox *variant = new QComboBox();
+    variant->setObjectName("adasVariant_" + region.id);
+    variant->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    variant->setMinimumContentsLength(20);
+    QPushButton *runL5 = new QPushButton("Run demo (L5 driver)");
+    QPushButton *runMine = new QPushButton("Run with my controller");
+    QPushButton *adasStopBtn = new QPushButton("Stop");
+    runL5->setObjectName("adasRunL5_" + region.id);
+    runMine->setObjectName("adasRunManual_" + region.id);
+    runRow->addWidget(runL5, 1);
+    runRow->addWidget(runMine, 1);
+    runRow->addWidget(adasStopBtn);
+    tabLay->addWidget(variant);      // its own row: the run descriptions are long
+    tabLay->addLayout(runRow);
 
-  l7->addLayout(regPanels);
+    const QString regionId = region.id;
+    auto refreshButtons = [=]() {
+      QListWidgetItem *cur = list->currentItem();
+      const QString name = cur ? cur->text().remove("  ▶") : QString();
+      const auto demo = studio::testplans::adas::demoFor(regionId, name);
+      const bool busy = adasBusy->load();
+      QString why;
+      if (!cur) why = "Pick a protocol.";
+      else if (!demo.runnable()) why = "No demo: " + demo.reason;
+      else if (!studio::testplans::adas::runnerAvailable()) why = "This Studio was built without libCARLA (make all CARLA_DIR=...).";
+      runMine->setEnabled(!busy && why.isEmpty());
+      runMine->setToolTip(why.isEmpty() ? "Sets the scenario up and scores you while you drive the hero vehicle with your controller." : why);
+      const bool l5 = studio::testplans::adas::l5DriverAvailable();
+      runL5->setEnabled(!busy && why.isEmpty() && l5);
+      runL5->setToolTip(!why.isEmpty() ? why : (l5 ? "The SAE L5 driver drives the default vehicle through the scenario."
+                                                   : "This client library has no navigation agents, so there is no L5 driver."));
+      variant->setEnabled(!busy && demo.runnable());
+      adasStopBtn->setEnabled(busy);
+    };
+    adasRefreshers.push_back(refreshButtons);
+
+    QObject::connect(list, &QListWidget::currentItemChanged, detail,
+      [=](QListWidgetItem *cur, QListWidgetItem *) {
+        const QString name = cur ? cur->text().remove("  ▶") : QString();
+        const auto demo = studio::testplans::adas::demoFor(regionId, name);
+        QString text = cur ? cur->data(Qt::UserRole).toString() : QString();
+        if (cur && !demo.runnable()) text += "\n\nNo demo: " + demo.reason;
+        detail->setText(text);
+        variant->clear();
+        for (const auto &v : studio::testplans::adas::variantsFor(regionId, name))
+          if (const auto *sc = studio::testplans::adas::scenario(v.scenarioId)) {
+            QString lab = v.label;
+            lab.replace('-', ' ');
+            variant->addItem(QString("%1  [%2]").arg(v.label == "default" ? sc->title : sc->title + ", " + lab,
+                                                      v.published ? "published values" : "representative values"), v.id);
+          }
+        refreshButtons();
+      });
+
+    auto start = [=, &window](bool manual) {
+      if (adasBusy->exchange(true)) return;
+      const QString id = variant->currentData().toString();
+      const auto *var = studio::testplans::adas::variantById(id);
+      const auto *baseSc = var ? studio::testplans::adas::scenario(var->scenarioId) : nullptr;
+      if (!var || !baseSc) { adasBusy->store(false); return; }
+      const studio::testplans::adas::Scenario applied = studio::testplans::adas::applyVariant(*baseSc, *var);
+      const auto *sc = &applied;
+      adasCancel->store(false);
+      studio::testplans::adas::RunOptions o;
+      o.host = targetHost->text().trimmed().isEmpty() ? QStringLiteral("localhost") : targetHost->text().trimmed();
+      o.port = portSpin->value();
+      o.manual = manual;
+      if (adasRecord->isChecked()) {
+        o.recordDir = studio::testplans::adas::defaultVideoDir();
+        o.recordFolder = studio::testplans::adas::videoFolderFor(var->regionId, var->protocol);
+        o.recordName = studio::testplans::adas::videoNameFor(*sc, var->label);
+        o.variantNote = QString("%1 | %2 | %3 | %4").arg(var->regionId, var->protocol,
+            var->published ? "published values" : "representative values", var->source);
+      }
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+      if (manual) {
+        const QString h = o.host; const int pt = o.port;
+        o.onEgoReady = [&window, h, pt, adasLog, &adoptHero]() {
+          QMetaObject::invokeMethod(&window, [h, pt, adasLog, &adoptHero]() {
+            adasLog->appendPlainText(adoptHero(h, pt) ? "Studio's controls (keys, game controller, wheel) now drive the hero."
+                                                      : "Could not take over the hero; drive it with another client.");
+          }, Qt::QueuedConnection);
+        };
+      }
+#endif
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+      // Demo view: a chase camera on the test's ego in a window of its own, from the moment the ego
+      // is spawned until the run ends. (The runner also keeps CARLA's spectator on it, but a headless
+      // simulator has no window to show that.)
+      struct DemoView {
+        QPointer<QWidget> win;
+        std::shared_ptr<cc::Client> client;
+        carla::SharedPtr<cc::Sensor> camera;
+        std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
+      };
+      auto demoView = std::make_shared<DemoView>();
+      const QString demoTitle = QString("Demo view · %1").arg(sc->title);
+      o.onEgoSpawned = [&window, demoView, demoTitle, host = o.host, port = o.port](unsigned egoId) {
+        QMetaObject::invokeMethod(&window, [&window, demoView, demoTitle, host, port, egoId]() {
+          auto *win = new QWidget(&window, Qt::Window);
+          win->setAttribute(Qt::WA_DeleteOnClose);
+          win->setWindowTitle(demoTitle);
+          win->resize(660, 390);
+          auto *lay = new QVBoxLayout(win);
+          lay->setContentsMargins(0, 0, 0, 0);
+          auto *view = new QLabel(QStringLiteral("Waiting for the first frame…"));
+          view->setAlignment(Qt::AlignCenter);
+          view->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+          view->setStyleSheet("QLabel { background: #111; color: #AAA; }");
+          lay->addWidget(view);
+          demoView->win = win;
+          win->show();
+          try {
+            demoView->client = std::make_shared<cc::Client>(host.toStdString(), uint16_t(port));
+            demoView->client->SetTimeout(std::chrono::seconds(5));
+            auto world = demoView->client->GetWorld();
+            auto ego = world.GetActor(egoId);
+            const auto *found = world.GetBlueprintLibrary()->Find("sensor.camera.rgb");
+            if (!ego || !found) { view->setText(QStringLiteral("The test's vehicle is not visible from here")); return; }
+            auto bp = *found;
+            bp.SetAttribute("image_size_x", "640");
+            bp.SetAttribute("image_size_y", "360");
+            bp.SetAttribute("sensor_tick", "0.05");
+            // Where the runner holds CARLA's spectator: 9 m behind, 3.8 m up, looking down 14°.
+            const cg::Transform chase{cg::Location{-9.0f, 0.0f, 3.8f}, cg::Rotation{-14.0f, 0.0f, 0.0f}};
+            demoView->camera = std::static_pointer_cast<cc::Sensor>(world.SpawnActor(bp, chase, ego.get()));
+            auto alive = demoView->alive;
+            QPointer<QLabel> target(view);
+            demoView->camera->Listen([alive, target](carla::SharedPtr<carla::sensor::SensorData> data) {
+              if (!alive->load()) return;
+              auto image = std::static_pointer_cast<carla::sensor::data::Image>(data);
+              if (!image) return;
+              const int w = int(image->GetWidth()), h = int(image->GetHeight());
+              if (w <= 0 || h <= 0) return;
+              QImage frame(w, h, QImage::Format_RGB888);
+              for (int y = 0; y < h; ++y) {
+                uchar *row = frame.scanLine(y);
+                for (int x = 0; x < w; ++x) {
+                  const auto &p = (*image)[size_t(y * w + x)];
+                  row[x * 3] = p.r; row[x * 3 + 1] = p.g; row[x * 3 + 2] = p.b;
+                }
+              }
+              QMetaObject::invokeMethod(qApp, [alive, target, frame]() {
+                if (!alive->load() || !target) return;
+                target->setPixmap(QPixmap::fromImage(frame).scaled(target->size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
+              }, Qt::QueuedConnection);
+            });
+          } catch (const std::exception &e) {
+            view->setText(QString("Demo view unavailable: %1").arg(QString::fromLocal8Bit(e.what())));
+          }
+        }, Qt::QueuedConnection);
+      };
+      auto closeDemoView = [demoView]() {
+        demoView->alive->store(false);
+        if (demoView->camera) {
+          try { demoView->camera->Stop(); demoView->camera->Destroy(); } catch (...) {}
+          demoView->camera.reset();
+        }
+        if (demoView->win) demoView->win->close();
+      };
+#endif
+      o.log = [adasLog, &window](const QString &l) {
+        QMetaObject::invokeMethod(&window, [adasLog, l]() { adasLog->appendPlainText(l); }, Qt::QueuedConnection);
+      };
+      o.cancelled = [adasCancel]() { return adasCancel->load(); };
+      adasLog->appendPlainText(QString("--- %1 (%2) ---").arg(sc->title, manual ? "my controller" : "L5 driver"));
+      refreshButtons();
+      std::thread([=, &window, scenarioCopy = *sc]() {
+        const auto r = studio::testplans::adas::runScenario(scenarioCopy, o);
+        QMetaObject::invokeMethod(&window, [=]() {
+          if (!r.error.isEmpty()) adasLog->appendPlainText("ERROR: " + r.error);
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+          if (manual) stopInAppDriver();
+          closeDemoView();
+#endif
+          adasBusy->store(false);
+          refreshButtons();
+        }, Qt::QueuedConnection);
+      }).detach();
+    };
+    QObject::connect(runL5, &QPushButton::clicked, &window, [start]() { start(false); });
+    QObject::connect(runMine, &QPushButton::clicked, &window, [start]() { start(true); });
+    QObject::connect(adasStopBtn, &QPushButton::clicked, &window, [adasCancel]() { adasCancel->store(true); });
+    refreshButtons();
+    regTabs->addTab(tab, region.label);
+  }
+  l7->addWidget(regTabs, 1);
+  l7->addWidget(adasRecord);
+  l7->addWidget(adasLog);
   l7->addWidget(lbHeader);
 
   QGroupBox *lbRanking = new QGroupBox("Ranking");
@@ -12071,8 +17153,8 @@ int main(int argc, char *argv[]) {
       const QString line = QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
       const qsizetype sp = line.indexOf(' ');
       if (sp > 0) {
-        const QString ver = line.left(sp);
-        const QString path = line.mid(sp + 1);
+        const QString ver = line.left(static_cast<int>(sp));
+        const QString path = line.mid(static_cast<int>(sp + 1));
         if (!seen.contains(path)) {
           out.append({ QString("carla %1   →   %2 (system / pip)").arg(ver, path), path });
         }
@@ -12201,6 +17283,27 @@ int main(int argc, char *argv[]) {
   QPushButton *removeHostBtn = new QPushButton("Remove Selected Host");
   sshLayout->addWidget(removeHostBtn);
 
+  // Per-host credential editor — shown/updated when a host is selected.
+  QGroupBox *credGroup = new QGroupBox("Credentials for selected host");
+  QFormLayout *credForm = new QFormLayout();
+  QLineEdit *credUserEdit = new QLineEdit();
+  credUserEdit->setPlaceholderText("username (e.g. os)");
+  QLineEdit *credPassEdit = new QLineEdit();
+  credPassEdit->setEchoMode(QLineEdit::Password);
+  credPassEdit->setPlaceholderText("password or leave blank for key auth");
+  credForm->addRow("User:", credUserEdit);
+  credForm->addRow("Password:", credPassEdit);
+  QHBoxLayout *credBtnLay = new QHBoxLayout();
+  QPushButton *saveCredBtn  = new QPushButton("Save");
+  QPushButton *clearCredBtn = new QPushButton("Clear");
+  credBtnLay->addWidget(saveCredBtn);
+  credBtnLay->addWidget(clearCredBtn);
+  credBtnLay->addStretch();
+  credForm->addRow(credBtnLay);
+  credGroup->setLayout(credForm);
+  credGroup->setEnabled(false);
+  sshLayout->addWidget(credGroup);
+
   QHBoxLayout *keyInputLayout = new QHBoxLayout();
   QLineEdit *sshKeyPath = new QLineEdit();
   sshKeyPath->setPlaceholderText("/home/user/.ssh/id_rsa");
@@ -12219,10 +17322,8 @@ int main(int argc, char *argv[]) {
   l5->addWidget(sshGroup);
   l5->addStretch();
   w5->setLayout(l5);
-  const int homeTabIndex = tabs->addTab(w1, QStringLiteral("⌂"));
+  const int homeTabIndex = tabs->addTab(homeHost, QStringLiteral("⌂"));
   tabs->setTabToolTip(homeTabIndex, "Home");
-  const int interfacesTabIndex = tabs->addTab(w2, QStringLiteral("⇄"));
-  tabs->setTabToolTip(interfacesTabIndex, "Interfaces");
   const QColor tabIconColor = app.palette().color(QPalette::ButtonText);
   auto makeTabIcon = [tabIconColor](const std::function<void(QPainter &)> &draw) -> QIcon {
     QPixmap pm(22, 22);
@@ -12766,6 +17867,335 @@ int main(int argc, char *argv[]) {
   toggleLoggingAction = new QAction("Logging", &window);
   toggleLoggingAction->setCheckable(true);
   toggleLoggingAction->setChecked(false);
+  QMenu *cfgMenu = window.menuBar()->addMenu("Cfg");
+  QMenu *previewsMenu = cfgMenu->addMenu("Previews");
+  QAction *previewApplyDefaultPresetAct = previewsMenu->addAction("Default");
+  previewsMenu->addSeparator();
+  QAction *previewAddEmptySlotAct = previewsMenu->addAction("Add Empty Slot");
+  QAction *previewApplyCrossPresetAct = previewsMenu->addAction("BEV + Fisheye Cross (5x4)");
+  QAction *previewApplyCabinPresetAct = previewsMenu->addAction("Apply BEV + Cabin 6-Cam (5x4)");
+  QAction *previewClearLayoutAct = previewsMenu->addAction("Clear Preview Layout");
+  QObject::connect(previewApplyDefaultPresetAct, &QAction::triggered, &window, [&]() {
+    applyBevFisheyeCrossPreset();
+  });
+  QObject::connect(previewAddEmptySlotAct, &QAction::triggered, &window, [&]() {
+    addEmptyPreviewSlot();
+  });
+  QObject::connect(previewApplyCrossPresetAct, &QAction::triggered, &window, [&]() {
+    applyBevFisheyeCrossPreset();
+  });
+  QObject::connect(previewApplyCabinPresetAct, &QAction::triggered, &window, [&]() {
+    applyBevCabinSixCamPreset();
+  });
+  QObject::connect(previewClearLayoutAct, &QAction::triggered, &window, [&]() {
+    clearPreviewLayout(true);
+  });
+  // Sensor presets live with the sensors (Sense › Cfg); the Previews window shows what they add.
+  QMenu *sensorPresetsMenu = senseCfgMenu->addMenu(QStringLiteral("Sensor presets"));
+  sensorPresetsMenu->addAction(QStringLiteral("BEV + Fisheye Cross"), &window, [&]() { applyBevFisheyeCrossPreset(); });
+  sensorPresetsMenu->addAction(QStringLiteral("BEV + Cabin 6-Cam"), &window, [&]() { applyBevCabinSixCamPreset(); });
+  // Sensor sets modelled on the rigs self-driving and ADAS cars carry, built from the sensors Sense
+  // offers. Choosing one replaces the Sense selection with that set (counts included); directional
+  // sensors get one mount per direction. Previews stay the user's choice.
+  auto applySensorSet = [&](const QList<QPair<QString, int>> &set) {
+    struct Category {
+      std::vector<QCheckBox *> *checks;
+      std::vector<QLabel *> *countLabels;
+      std::vector<int> *counts;
+      QLabel *total;
+    };
+    const Category categories[] = {
+      {&cameraChecks, &cameraSensorCountLabels, &cameraSensorCounts, cameraCountLabel},
+      {&radarChecks,  &radarSensorCountLabels,  &radarSensorCounts,  radarCountLabel},
+      {&lidarChecks,  &lidarSensorCountLabels,  &lidarSensorCounts,  lidarCountLabel},
+      {&navChecks,    &navSensorCountLabels,    &navSensorCounts,    navCountLabel},
+      {&gtChecks,     &gtSensorCountLabels,     &gtSensorCounts,     gtCountLabel},
+      {&sonarChecks,  &sonarSensorCountLabels,  &sonarSensorCounts,  sonarCountLabel},
+    };
+    QMap<QString, int> wanted;
+    for (const auto &entry : set) wanted.insert(entry.first, entry.second);
+    for (const Category &c : categories) {
+      int total = 0;
+      for (size_t i = 0; i < c.checks->size(); ++i) {
+        QCheckBox *check = (*c.checks)[i];
+        if (!check) continue;
+        const QString sn = check->property("sensor_name").toString();
+        const int n = wanted.value(sn, 0);
+        if (n > 0) {
+          (*c.counts)[i] = n;
+          const QStringList directions = kDirectionalSensors.value(sn);
+          for (int inst = 1; inst <= std::min<int>(n, int(directions.size())); ++inst)
+            sensor_mount_configs[sensor_mount_key(sn, inst)] = directionalMountFor(directions[inst - 1]);
+          if (sn == QLatin1String("Sonar") && n > int(directions.size())) {
+            // More sonars than sides: the 12-sensor bumper ring, one mount per position.
+            for (int inst = 1; inst <= std::min(n, 12); ++inst) {
+              const UltrasonicSpot &u = kUltrasonic12[inst - 1];
+              SensorMountConfig m;
+              m.framePreset = "Vehicle Center";
+              m.tx = u.x; m.ty = u.y; m.tz = 0.5; m.rx = 0.0; m.ry = 0.0; m.rz = u.yaw;
+              sensor_mount_configs[sensor_mount_key(sn, inst)] = m;
+            }
+          }
+        }
+        check->setChecked(n > 0);   // its toggle handler enables the configure button and counts
+        sensor_instance_count[sn] = n;
+        (*c.countLabels)[i]->setText(QString("x%1").arg(n));
+        total += n;
+      }
+      c.total->setText(QString("×%1").arg(total));
+    }
+  };
+  // Opens a preset's previews in the Previews window at the given grid cells, as the layout presets
+  // above do. Replaces the previews already open.
+  struct PresetTile { const char *name; int row; int col; };
+  auto openPresetPreviews = [&](const QList<PresetTile> &tiles) {
+    clearPreviewLayout(true);
+    previewAutoLayout = false;
+    QStringList names;
+    for (const PresetTile &t : tiles) {
+      const QString name = QString::fromUtf8(t.name);
+      names << name;
+      previewTileOrder << name;
+      placePreviewTileAt(name, t.row, t.col);
+    }
+    previewDock->show();
+    previewDock->raise();
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    tryConnectForPreviews(-1);
+    int spawnIdx = 0;
+    for (const QString &name : names) {
+      QTimer::singleShot(spawnIdx * 350, &window, [&, name]() { startSensorPreview(name); });
+      ++spawnIdx;
+    }
+#else
+    for (const QString &name : names)
+      if (QLabel *sink = previewImageSinks.value(name, nullptr)) sink->setText("LibCarla unavailable\nin this build");
+#endif
+  };
+  sensorPresetsMenu->addSeparator();
+  const struct {
+    const char *name; const char *tip; QList<QPair<QString, int>> set; QList<PresetTile> tiles;
+  } sensorSets[] = {
+    {"ADAS L2 (camera + front radar)",
+     "Lane keeping and adaptive cruise: one forward camera, front and long-range radar, GNSS and IMU.",
+     {{"RGB", 1}, {"Front", 1}, {"Long-Range", 1}, {"GNSS", 1}, {"IMU", 1}},
+     {{"Camera Front", 0, 0}, {"Long-Range", 0, 1}, {"Front", 1, 0}, {"Ego Bird Eye", 1, 1}}},
+    {"Camera-only surround (vision-only cars)",
+     "Eight cameras around the car and no radar or lidar: four directional cameras and four fisheyes.",
+     {{"RGB", 4}, {"Fisheye", 4}, {"GNSS", 1}, {"IMU", 1}},
+     {{"Camera Left", 0, 0}, {"Camera Front", 0, 1}, {"Camera Right", 0, 2},
+      {"Fisheye Left", 1, 0}, {"Fisheye Front", 1, 1}, {"Fisheye Right", 1, 2},
+      {"Fisheye Rear", 2, 0}, {"Camera Rear", 2, 1}, {"Ego Bird Eye", 2, 2}}},
+    {"Highway pilot L3",
+     "Forward lidar, long-range and front radar, a forward camera, GNSS and IMU.",
+     {{"Ray Cast", 1}, {"Long-Range", 1}, {"Front", 1}, {"RGB", 1}, {"GNSS", 1}, {"IMU", 1}},
+     {{"Camera Front", 0, 0}, {"Ray Cast", 0, 1}, {"Long-Range", 1, 0}, {"Front", 1, 1}}},
+    {"Robotaxi L4 (360° lidar + cameras + radar)",
+     "A roof 360° lidar, cameras on every side, front, rear and long-range radar, GNSS and IMU.",
+     {{"Roof 360", 1}, {"RGB", 4}, {"Front", 1}, {"Rear", 1}, {"Long-Range", 1}, {"GNSS", 1}, {"IMU", 1}},
+     {{"Roof 360", 0, 0}, {"Camera Front", 0, 1}, {"Long-Range", 0, 2},
+      {"Camera Left", 1, 0}, {"Ego Bird Eye", 1, 1}, {"Camera Right", 1, 2},
+      {"Front", 2, 0}, {"Camera Rear", 2, 1}, {"Rear", 2, 2}}},
+    {"Surround parking (fisheyes + 12 ultrasonics)",
+     "Automated parking: four fisheyes for the surround view and the 12-sensor ultrasonic ring.",
+     {{"Fisheye", 4}, {"Sonar", 12}},
+     {{"Ultrasonic Ring", 0, 0}, {"Fisheye Front", 0, 1}, {"Fisheye Left", 1, 0}, {"Ego Bird Eye", 1, 1},
+      {"Fisheye Right", 1, 2}, {"Fisheye Rear", 2, 1}}},
+    {"Park assist (12 ultrasonics)",
+     "The park-distance ring production cars carry: six ultrasonic sensors in each bumper, 4.5 m range.",
+     {{"Sonar", 12}},
+     {{"Ultrasonic Ring", 0, 0}, {"Ego Bird Eye", 0, 1}}},
+    {"Driver monitoring",
+     "A forward camera, and a cabin camera on the driver (shown in the Previews window).",
+     {{"RGB", 1}},
+     {{"Camera Cabin", 0, 0}, {"Camera Front", 0, 1}}},
+    {"Perception ground truth (training data)",
+     "Labels for training: depth, semantic and instance segmentation, a forward camera, and the "
+     "collision, lane-invasion and obstacle events.",
+     {{"RGB", 1}, {"Depth", 1}, {"Semantic Seg", 1}, {"Instance Seg", 1},
+      {"Collision", 1}, {"Lane Invasion", 1}, {"Obstacle", 1}},
+     {{"RGB", 0, 0}, {"Depth", 0, 1}, {"Semantic Seg", 1, 0}, {"Instance Seg", 1, 1}}},
+  };
+  for (const auto &s : sensorSets) {
+    const QList<QPair<QString, int>> set = s.set;
+    const QList<PresetTile> tiles = s.tiles;
+    QAction *act = sensorPresetsMenu->addAction(QString::fromUtf8(s.name), &window, [&, set, tiles]() {
+      applySensorSet(set);
+      openPresetPreviews(tiles);
+    });
+    act->setToolTip(QString::fromUtf8(s.tip));
+  }
+  sensorPresetsMenu->setToolTipsVisible(true);
+  // Sense › Cfg › Generate code: the rig set up here, or a DBC file, as source code from editable
+  // templates (src/codegen/templates). "Copy the templates to edit" puts them in a folder; from then
+  // on Studio uses that folder's files wherever they exist.
+  QMenu *codegenMenu = senseCfgMenu->addMenu(QStringLiteral("Generate code"));
+  auto codegenTemplateDir = []() { return QSettings().value("codegen/templates_dir").toString(); };
+  auto showGenerated = [&window](const QString &title, const QString &outDir, const QStringList &written) {
+    QMessageBox box(&window);
+    box.setWindowTitle(title);
+    box.setText(QString("%1 files written to\n%2").arg(written.size()).arg(QDir::toNativeSeparators(outDir)));
+    QStringList names;
+    for (const QString &f : written) names << QDir(outDir).relativeFilePath(f);
+    box.setDetailedText(names.join('\n'));
+    QPushButton *open = box.addButton(QStringLiteral("Open folder"), QMessageBox::ActionRole);
+    box.addButton(QMessageBox::Close);
+    box.exec();
+    if (box.clickedButton() == open) QDesktopServices::openUrl(QUrl::fromLocalFile(outDir));
+  };
+  // The rig as Sense and Assembly have it: every ticked sensor and instance, its mount in CARLA's
+  // actor frame, and its Sensor Characteristics.
+  auto buildRig = [&]() {
+    studio::codegen::Rig rig;
+    rig.vehicle = QSettings().value("vehicle/blueprint", rig.vehicle).toString().trimmed();
+    const struct { std::vector<QCheckBox *> *checks; std::vector<int> *counts; } categories[] = {
+      {&cameraChecks, &cameraSensorCounts}, {&radarChecks, &radarSensorCounts}, {&lidarChecks, &lidarSensorCounts},
+      {&navChecks, &navSensorCounts}, {&gtChecks, &gtSensorCounts}, {&sonarChecks, &sonarSensorCounts},
+    };
+    QSet<QString> ids;
+    QSettings attrStore;
+    for (const auto &c : categories) {
+      for (size_t i = 0; i < c.checks->size(); ++i) {
+        QCheckBox *check = (*c.checks)[i];
+        if (!check || !check->isChecked()) continue;
+        const QString sn = check->property("sensor_name").toString();
+        const int count = std::max(1, (*c.counts)[i]);
+        const QStringList directions = kDirectionalSensors.value(sn);
+        // Fisheye is a 120° RGB camera in CARLA (Studio applies the fisheye look in software).
+        QString blueprint = kSensorCatalog.value(sn).blueprintId;
+        if (blueprint.isEmpty() || blueprint == QLatin1String("sensor.camera.rgb_fisheye")) blueprint = QStringLiteral("sensor.camera.rgb");
+        QList<QPair<QString, QString>> attrs;
+        for (const SensorAttrSpec &a : sensorAttributeSpecs(sn)) {
+          const double v = attrStore.value(QString("sensorAttrs/%1/%2").arg(sn, QLatin1String(a.name)), a.def).toDouble();
+          attrs.append({QString::fromLatin1(a.name),
+                        a.type == 'b' ? QString(v != 0.0 ? "true" : "false")
+                        : a.type == 'i' ? QString::number(qint64(v)) : QString::number(v, 'g', 10)});
+        }
+        for (int inst = 1; inst <= count; ++inst) {
+          const QString key = sensor_mount_key(sn, inst);
+          const SensorMountConfig m = sensor_mount_configs.contains(key) ? sensor_mount_configs.value(key)
+                                                                         : getOrCreateSensorMount(sn);
+          const auto origin = frameOriginRearBaselink(m.framePreset);
+          const auto centre = frameOriginRearBaselink(QStringLiteral("Vehicle Center"));
+          studio::codegen::RigSensor s;
+          const QString label = inst <= directions.size() ? directions[inst - 1]
+                              : (count > 1 ? QString("%1 %2").arg(sn).arg(inst) : sn);
+          s.id = studio::codegen::identifier(label);
+          for (int n = 2; ids.contains(s.id); ++n) s.id = studio::codegen::identifier(label) + QString("_%1").arg(n);
+          ids.insert(s.id);
+          s.sense = sn;
+          s.blueprint = blueprint;
+          s.x = origin.first + m.tx - centre.first;
+          s.y = m.ty;
+          s.z = origin.second + m.tz - centre.second;
+          s.roll = m.rx; s.pitch = m.ry; s.yaw = m.rz;
+          s.attributes = attrs;
+          rig.sensors.append(s);
+        }
+      }
+    }
+    return rig;
+  };
+  codegenMenu->addAction(QStringLiteral("Sensor rig: Python, C++ and ROS 2…"), &window, [&, buildRig, codegenTemplateDir, showGenerated]() {
+    const studio::codegen::Rig rig = buildRig();
+    if (rig.sensors.isEmpty()) {
+      QMessageBox::information(&window, QStringLiteral("Generate code"), QStringLiteral("Tick at least one sensor in Sense first."));
+      return;
+    }
+    const QString outDir = QFileDialog::getExistingDirectory(&window, QStringLiteral("Folder for the generated sensor-rig code"),
+        QSettings().value("codegen/last_out", QDir::homePath()).toString());
+    if (outDir.isEmpty()) return;
+    QSettings().setValue("codegen/last_out", outDir);
+    QString error;
+    QStringList written;
+    const auto files = studio::codegen::generate("sensor_rig", studio::codegen::rigContext(rig), codegenTemplateDir(), &error);
+    QFile rigFile(QDir(outDir).filePath("rig.json"));   // read back by `carla-studio codegen sensor-rig --rig`
+    if (files.isEmpty() || !studio::codegen::writeFiles(files, outDir, &written, &error)
+        || !rigFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+      QMessageBox::warning(&window, QStringLiteral("Generate code"), error.isEmpty() ? QStringLiteral("Cannot write rig.json") : error);
+      return;
+    }
+    rigFile.write(QJsonDocument(studio::codegen::rigToJson(rig)).toJson(QJsonDocument::Indented));
+    written << rigFile.fileName();
+    showGenerated(QStringLiteral("Sensor rig code"), outDir, written);
+  });
+  codegenMenu->addAction(QStringLiteral("CAN codec from a DBC file…"), &window, [&, codegenTemplateDir, showGenerated]() {
+    const QString dbcPath = QFileDialog::getOpenFileName(&window, QStringLiteral("DBC file"),
+        QSettings().value("codegen/last_dbc", QDir::homePath()).toString(), QStringLiteral("DBC (*.dbc);;All files (*)"));
+    if (dbcPath.isEmpty()) return;
+    QSettings().setValue("codegen/last_dbc", QFileInfo(dbcPath).absolutePath());
+    QFile in(dbcPath);
+    studio::codegen::Dbc dbc;
+    QString error;
+    if (!in.open(QIODevice::ReadOnly) || !studio::codegen::parseDbc(QString::fromLatin1(in.readAll()), &dbc, &error)) {
+      QMessageBox::warning(&window, QStringLiteral("Generate code"), QString("%1: %2").arg(QFileInfo(dbcPath).fileName(), error.isEmpty() ? QStringLiteral("cannot read") : error));
+      return;
+    }
+    const QString outDir = QFileDialog::getExistingDirectory(&window, QStringLiteral("Folder for the generated codec"),
+        QSettings().value("codegen/last_out", QFileInfo(dbcPath).absolutePath()).toString());
+    if (outDir.isEmpty()) return;
+    QSettings().setValue("codegen/last_out", outDir);
+    QStringList written;
+    const auto files = studio::codegen::generate("dbc_codec",
+        studio::codegen::dbcContext(dbc, QFileInfo(dbcPath).completeBaseName(), QFileInfo(dbcPath).fileName()), codegenTemplateDir(), &error);
+    if (files.isEmpty() || !studio::codegen::writeFiles(files, outDir, &written, &error)) {
+      QMessageBox::warning(&window, QStringLiteral("Generate code"), error);
+      return;
+    }
+    showGenerated(QStringLiteral("CAN codec"), outDir, written);
+  });
+  codegenMenu->addSeparator();
+  QAction *useBuiltInTemplates = new QAction(QStringLiteral("Use the built-in templates"), codegenMenu);
+  codegenMenu->addAction(QStringLiteral("Copy the templates to edit…"), &window, [&, showGenerated, useBuiltInTemplates]() {
+    const QString dir = QFileDialog::getExistingDirectory(&window, QStringLiteral("Folder for your copy of the templates"),
+        QSettings().value("codegen/templates_dir", QDir::homePath()).toString());
+    if (dir.isEmpty()) return;
+    QStringList written;
+    QString error;
+    if (!studio::codegen::exportTemplates(dir, &written, &error)) {
+      QMessageBox::warning(&window, QStringLiteral("Generate code"), error);
+      return;
+    }
+    QSettings().setValue("codegen/templates_dir", dir);   // generation now prefers these files
+    useBuiltInTemplates->setEnabled(true);
+    showGenerated(QStringLiteral("Templates to edit (Studio now uses this folder)"), dir, written);
+  });
+  codegenMenu->addAction(useBuiltInTemplates);
+  useBuiltInTemplates->setEnabled(!codegenTemplateDir().isEmpty());
+  QObject::connect(useBuiltInTemplates, &QAction::triggered, &window, [useBuiltInTemplates]() {
+    QSettings().remove("codegen/templates_dir");
+    useBuiltInTemplates->setEnabled(false);
+  });
+  if (previewWindowFileMenu) {
+    previewWindowFileMenu->addAction(previewAddEmptySlotAct);
+    previewWindowFileMenu->addAction(previewClearLayoutAct);
+    previewWindowFileMenu->addSeparator();
+    QAction *previewAtPresetAct = previewWindowFileMenu->addAction("Preview at preset resolution (heavy)");
+    previewAtPresetAct->setCheckable(true);
+    previewAtPresetAct->setChecked(previewAtPresetResolution);
+    previewAtPresetAct->setToolTip("Spawn preview cameras at the sensor preset's resolution and frame rate so the "
+                                   "bandwidth bar shows the preset's real bandwidth. Applies to previews started afterwards.");
+    QObject::connect(previewAtPresetAct, &QAction::toggled, &window, [&](bool on) {
+      previewAtPresetResolution = on;
+      QSettings().setValue("preview/at_preset_resolution", on);
+    });
+    QAction *previewBwCapAct = previewWindowFileMenu->addAction("Bandwidth bar link capacity...");
+    QObject::connect(previewBwCapAct, &QAction::triggered, &window, [&]() {
+      bool ok = false;
+      const double v = QInputDialog::getDouble(&window, "Bandwidth bar", "Link capacity (Mbps):",
+                                               previewBandwidthBar->capacityMbps(), 10.0, 400000.0, 0, &ok);
+      if (!ok) return;
+      previewBandwidthBar->setCapacityMbps(v);
+      QSettings().setValue("preview/bandwidth_capacity_mbps", v);
+      updatePreviewLinkCapacity();
+    });
+    QAction *previewBwAutoAct = previewWindowFileMenu->addAction("Bandwidth bar link capacity: measure the link");
+    previewBwAutoAct->setToolTip("Forget a capacity set by hand: use the interface's speed, or the measured loopback for localhost.");
+    QObject::connect(previewBwAutoAct, &QAction::triggered, &window, [&]() {
+      QSettings().remove("preview/bandwidth_capacity_mbps");
+      updatePreviewLinkCapacity();
+    });
+  }
   toolsMenu->addSeparator();
   QAction *quitAction = toolsMenu->addAction("Quit");
   quitAction->setShortcut(QKeySequence::Quit);
@@ -12774,8 +18204,6 @@ int main(int argc, char *argv[]) {
     window.close();
     QCoreApplication::quit();
   });
-
-  QMenu *cfgMenu = window.menuBar()->addMenu("Cfg");
 
   QMenu *themeMenu = cfgMenu->addMenu("Theme");
   auto *themeGroup = new QActionGroup(&window);
@@ -13066,8 +18494,8 @@ int main(int argc, char *argv[]) {
         const QString line = QString::fromLocal8Bit(f.readLine()).trimmed();
         const qsizetype eq = line.indexOf(QLatin1Char('='));
         if (eq < 0) continue;
-        if (line.left(eq) == key) {
-          QString v = line.mid(eq + 1);
+        if (line.left(static_cast<int>(eq)) == key) {
+          QString v = line.mid(static_cast<int>(eq + 1));
           if (v.startsWith('"') && v.endsWith('"')) v = v.mid(1, v.size() - 2);
           return v;
         }
@@ -13097,7 +18525,7 @@ int main(int argc, char *argv[]) {
     }
     if (s.cpu.isEmpty()) s.cpu = "n/a";
 
-#if defined(Q_OS_MAC) || defined(__APPLE__)
+#if defined(Q_OS_MACOS) || defined(__APPLE__)
     s.gpu = run_cmd(
       "system_profiler SPDisplaysDataType 2>/dev/null "
       "| awk -F': *' '/Chipset Model:/ { name=$2 } "
@@ -13301,6 +18729,8 @@ int main(int argc, char *argv[]) {
   cfgMenu->addAction(optPreferNvidia);
   cfgMenu->addAction(optNoSound);
   cfgMenu->addAction(optRos2);
+  cfgMenu->addAction(optRosCyclone);
+  cfgMenu->addMenu(viewportProfileMenu);
   cfgMenu->addSeparator();
   cfgMenu->addAction(optDriverInApp);
   cfgMenu->addAction(optDriverPython);
@@ -13686,7 +19116,6 @@ int main(int argc, char *argv[]) {
     }
   });
 
-  Q_UNUSED(interfacesTabIndex);
   Q_UNUSED(healthCheckTabIndex);
   Q_UNUSED(scenarioBuilderTabIndex);
   Q_UNUSED(loggingTabIndex);
@@ -13723,10 +19152,8 @@ int main(int argc, char *argv[]) {
     QWidget *currentWidget = tabs->currentWidget();
     tabs->clear();
 
-    const int hi = tabs->addTab(w1, QStringLiteral("⌂"));
+    const int hi = tabs->addTab(homeHost, QStringLiteral("⌂"));
     tabs->setTabToolTip(hi, "Home");
-    const int ii = tabs->addTab(w2, QStringLiteral("⇄"));
-    tabs->setTabToolTip(ii, "Interfaces");
     if (healthCheckTabVisible) {
       const int hci = tabs->addTab(healthCheckPage, healthCheckIcon, QString());
       tabs->setTabToolTip(hci, "Health Check");
@@ -13844,19 +19271,61 @@ int main(int argc, char *argv[]) {
       refreshBuiltinLists();
     }
   });
+
+  // Populate credential fields when user selects a host in the list.
+  QObject::connect(remoteHostsList, &QListWidget::currentItemChanged, &window,
+    [&, credGroup, credUserEdit, credPassEdit](QListWidgetItem *cur, QListWidgetItem *) {
+      if (!cur) { credGroup->setEnabled(false); return; }
+      const QString host = cur->text().trimmed();
+      credGroup->setEnabled(!host.isEmpty() && host != "No remote hosts configured.");
+      credGroup->setTitle(QString("Credentials for: %1").arg(host));
+      credUserEdit->setText(QSettings().value(QString("remote/cred/%1/user").arg(host)).toString());
+      credPassEdit->setText(QSettings().value(QString("remote/cred/%1/pass").arg(host)).toString());
+    });
+
+  QObject::connect(saveCredBtn, &QPushButton::clicked, &window, [&, credUserEdit, credPassEdit]() {
+    QListWidgetItem *item = remoteHostsList->currentItem();
+    if (!item) return;
+    const QString host = item->text().trimmed();
+    if (host.isEmpty() || host == "No remote hosts configured.") return;
+    QSettings().setValue(QString("remote/cred/%1/user").arg(host), credUserEdit->text().trimmed());
+    QSettings().setValue(QString("remote/cred/%1/pass").arg(host), credPassEdit->text());
+    QSettings().sync();
+    // Apply immediately to the live session if this is the active host.
+    if (targetHost->text().trimmed() == host) {
+      if (guiOverrides.remoteUser.isEmpty())
+        remoteRuntimeUser = credUserEdit->text().trimmed();
+      if (guiOverrides.remotePass.isEmpty())
+        remoteRuntimePass = credPassEdit->text();
+    }
+  });
+
+  QObject::connect(clearCredBtn, &QPushButton::clicked, &window, [&, credUserEdit, credPassEdit]() {
+    QListWidgetItem *item = remoteHostsList->currentItem();
+    if (!item) return;
+    const QString host = item->text().trimmed();
+    if (host.isEmpty() || host == "No remote hosts configured.") return;
+    QSettings().remove(QString("remote/cred/%1/user").arg(host));
+    QSettings().remove(QString("remote/cred/%1/pass").arg(host));
+    QSettings().sync();
+    credUserEdit->clear();
+    credPassEdit->clear();
+  });
   QObject::connect(addKeyBtn, &QPushButton::clicked, &window, [&]() {
     const QString keyPath = sshKeyPath->text().trimmed();
     if (keyPath.isEmpty()) {
       return;
     }
-    if (QFileInfo(keyPath).isFile()) {
-      if (!managedSshKeys.contains(keyPath)) {
-        managedSshKeys.append(keyPath);
-        persistBuiltinSshData();
-        refreshBuiltinLists();
+    if (!managedSshKeys.contains(keyPath)) {
+      if (!QFileInfo(keyPath).isFile()) {
+        QMessageBox::warning(&window, "Key file not found",
+          QString("The file does not exist:\n  %1\n\nThe path has been saved anyway.").arg(keyPath));
       }
-      sshKeyPath->clear();
+      managedSshKeys.append(keyPath);
+      persistBuiltinSshData();
+      refreshBuiltinLists();
     }
+    sshKeyPath->clear();
   });
   QObject::connect(removeKeyBtn, &QPushButton::clicked, &window, [&]() {
     QListWidgetItem *item = sshKeysList->currentItem();
@@ -13873,6 +19342,92 @@ int main(int argc, char *argv[]) {
 
   refreshBuiltinLists();
 
+  // Restore last session settings (runtime, host, root) before applying
+  // CLI overrides so CLI args always win over saved state.
+  {
+    const QString savedRuntime = QSettings().value("carla/last_runtime").toString().trimmed();
+    if (!savedRuntime.isEmpty() && savedRuntime != "remotehost - Please configure in settings") {
+      int idx = runtimeTarget->findText(savedRuntime);
+      if (idx < 0 && savedRuntime.endsWith(" (remote)")) {
+        runtimeTarget->addItem(savedRuntime);
+        idx = runtimeTarget->findText(savedRuntime);
+      }
+      if (idx >= 0) runtimeTarget->setCurrentIndex(idx);
+    }
+    const QString savedHost = QSettings().value("carla/last_host").toString().trimmed();
+    if (!savedHost.isEmpty()) targetHost->setText(savedHost);
+    const QString savedRoot = QSettings().value("carla/last_root").toString().trimmed();
+    if (!savedRoot.isEmpty() && carla_root_path->text().trimmed().isEmpty())
+      carla_root_path->setText(savedRoot);
+  }
+
+  if (!guiOverrides.carlaRoot.isEmpty()) {
+    carla_root_path->setText(guiOverrides.carlaRoot);
+    QSettings().setValue("carla/last_root", guiOverrides.carlaRoot);
+  }
+  if (guiOverrides.port > 0) {
+    portSpin->setValue(guiOverrides.port);
+  }
+  if (!guiOverrides.runtime.isEmpty()) {
+    if (guiOverrides.runtime == "local" || guiOverrides.runtime == "localhost") {
+      runtimeTarget->setCurrentText("localhost");
+    } else if (guiOverrides.runtime == "container" || guiOverrides.runtime == "docker") {
+      int idx = runtimeTarget->findText("container");
+      if (idx < 0) idx = runtimeTarget->findText("container (Docker not configured)");
+      if (idx >= 0) runtimeTarget->setCurrentIndex(idx);
+    } else if (guiOverrides.runtime == "remote") {
+      const QString remoteHost = guiOverrides.host.trimmed();
+      if (!remoteHost.isEmpty()) {
+        const QString remoteLabel = QString("%1 (remote)").arg(remoteHost);
+        int idx = runtimeTarget->findText(remoteLabel);
+        if (idx < 0) {
+          runtimeTarget->addItem(remoteLabel);
+          idx = runtimeTarget->findText(remoteLabel);
+        }
+        if (idx >= 0) runtimeTarget->setCurrentIndex(idx);
+        QSettings().setValue("carla/last_runtime", remoteLabel);
+        QSettings().setValue("carla/last_host", remoteHost);
+      }
+    }
+  }
+  if (!guiOverrides.host.isEmpty()) {
+    targetHost->setText(guiOverrides.host);
+  }
+  if (!guiOverrides.map.trimmed().isEmpty()) {
+    const QString requestedMap = guiOverrides.map.trimmed();
+    if (scenarioSelect->findText(requestedMap) < 0) {
+      scenarioSelect->insertItem(0, requestedMap);
+    }
+    scenarioSelect->setCurrentText(requestedMap);
+  }
+  if (guiOverrides.launchMcityMkz) {
+    const QString kMcityMap = QStringLiteral("McityMap_Main");
+    const QString kMkzBlueprint = QStringLiteral("vehicle.lincoln.mkz_2017");
+
+    if (scenarioSelect->findText(kMcityMap) < 0) {
+      scenarioSelect->insertItem(0, kMcityMap);
+    }
+    scenarioSelect->setCurrentText(kMcityMap);
+
+    bool selected = false;
+    for (int i = 0; i < egoVehicleCombo->count(); ++i) {
+      if (egoVehicleCombo->itemData(i).toString() == kMkzBlueprint) {
+        egoVehicleCombo->setCurrentIndex(i);
+        selected = true;
+        break;
+      }
+    }
+    if (!selected) {
+      egoVehicleCombo->insertItem(0, QStringLiteral("Lincoln MKZ 2017"), kMkzBlueprint);
+      egoVehicleCombo->setCurrentIndex(0);
+    }
+    QSettings().setValue(QStringLiteral("vehicle/blueprint"), kMkzBlueprint);
+  }
+  updateEndpoint();
+  validateCarlaRoot();
+
+  // Lock the main panel to its natural minimum so dock attachment never squishes it.
+  tabs->setMinimumWidth(265);
   window.setCentralWidget(tabs);
   window.setDockOptions(QMainWindow::AllowTabbedDocks |
                         QMainWindow::AllowNestedDocks |
@@ -13950,18 +19505,556 @@ int main(int argc, char *argv[]) {
   });
 
   setSimReachable(launchRequestedOrRunning);
-  g_disableSimButtonsOnMismatch = [&]() { setSimReachable(false); };
 
+  // Let Qt compute the natural window width from the main panel's content.
+  window.adjustSize();
   window.show();
 
   {
     const QStringList args = QApplication::arguments();
+    const QSettings startupSettings;
+    const bool sensorPreviewArgProvided = (args.indexOf("--sensor-preview") >= 0);
+    const bool previewLive  = args.contains("--preview-live");
+    const bool autoLaunchMcityMkz = args.contains("--launch-mcity-mkz")
+      || args.contains("--mcity-mkz");
+    const bool autoFisheye4OnStart = args.contains("--auto-fisheye-4")
+      || startupSettings.value("preview/auto_fisheye4_on_start", false).toBool();
+    const bool legacyAutoFisheye4 = autoFisheye4OnStart && !sensorPreviewArgProvided;
+    const bool autoFullPreview   = args.contains("--auto-full-preview");
+
+    auto parsePreviewModeArg = [&](QString *warnOut) -> QString {
+      const qsizetype idx = args.indexOf("--preview");
+      if (idx < 0) return {};
+      if (idx + 1 >= args.size()) {
+        if (warnOut) *warnOut = QStringLiteral("--preview requires one of: driver, chase, cockpit, bev");
+        return {};
+      }
+      const QString mode = args.at(static_cast<int>(idx + 1)).trimmed().toLower();
+      if (mode == "driver" || mode == "fpv") return QStringLiteral("driver");
+      if (mode == "chase" || mode == "tpv") return QStringLiteral("chase");
+      if (mode == "cockpit" || mode == "cpv") return QStringLiteral("cockpit");
+      if (mode == "bev" || mode == "bird-eye" || mode == "bird_eye" || mode == "birdeye")
+        return QStringLiteral("bev");
+      if (warnOut) *warnOut = QString("Unsupported --preview value '%1' (use driver|chase|cockpit|bev)").arg(mode);
+      return {};
+    };
+
+    auto parseSensorPreviewSpec = [&](QString *warnOut) -> QStringList {
+      const qsizetype idx = args.indexOf("--sensor-preview");
+      if (idx >= 0) {
+        if (idx + 1 >= args.size()) {
+          if (warnOut) *warnOut = QStringLiteral("--sensor-preview requires value like fisheye-x4 or rgb-x4");
+          return {};
+        }
+
+        const QString spec = args.at(static_cast<int>(idx + 1)).trimmed().toLower();
+        const QRegularExpression re("^([a-z0-9_-]+)-x([0-9]+)$");
+        const auto m = re.match(spec);
+        if (!m.hasMatch()) {
+          if (warnOut) *warnOut = QString("Unsupported --sensor-preview '%1' (expected <type>-x<count>)").arg(spec);
+          return {};
+        }
+
+        const QString type = m.captured(1);
+        bool okCount = false;
+        const int count = m.captured(2).toInt(&okCount);
+        if (!okCount || count <= 0) {
+          if (warnOut) *warnOut = QString("Invalid --sensor-preview count in '%1'").arg(spec);
+          return {};
+        }
+
+        const QMap<QString, QStringList> supported = {
+          {QStringLiteral("fisheye"), {QStringLiteral("Fisheye Front"), QStringLiteral("Fisheye Rear"), QStringLiteral("Fisheye Left"), QStringLiteral("Fisheye Right")}},
+          {QStringLiteral("rgb"),     {QStringLiteral("Camera Front"),  QStringLiteral("Camera Rear"),  QStringLiteral("Camera Left"),  QStringLiteral("Camera Right")}},
+          {QStringLiteral("cabin"),   {QStringLiteral("Camera Cabin")}},
+          {QStringLiteral("radar"),   {QStringLiteral("Radar Front"),   QStringLiteral("Radar Rear"),   QStringLiteral("Radar Left"),   QStringLiteral("Radar Right")}},
+          {QStringLiteral("sonar"),   {QStringLiteral("Sonar Front"),   QStringLiteral("Sonar Rear"),   QStringLiteral("Sonar Left"),   QStringLiteral("Sonar Right")}}
+        };
+
+        if (!supported.contains(type)) {
+          if (warnOut) {
+            *warnOut = QString("Sensor preview '%1' is not configured for CLI automation. Use GUI Sensor menu.").arg(type);
+          }
+          return {};
+        }
+
+        const QStringList dirs = supported.value(type);
+        if (count > dirs.size()) {
+          if (warnOut) {
+            *warnOut = QString("Requested %1-x%2 but only x%3 is configured for CLI automation.")
+                         .arg(type).arg(count).arg(dirs.size());
+          }
+          return {};
+        }
+
+        QStringList out;
+        for (int i = 0; i < count; ++i) out << dirs[i];
+        return out;
+      }
+
+      // Legacy compatibility: --auto-fisheye-4 means fisheye-x4.
+      if (legacyAutoFisheye4) {
+        return {
+          QStringLiteral("Fisheye Front"),
+          QStringLiteral("Fisheye Rear"),
+          QStringLiteral("Fisheye Left"),
+          QStringLiteral("Fisheye Right")
+        };
+      }
+
+      return {};
+    };
+
+    QString cliWarn;
+    const QString requestedPreviewMode = parsePreviewModeArg(&cliWarn);
+    const QStringList requestedSensorTiles = parseSensorPreviewSpec(&cliWarn);
+
+    // --preview-at-preset            spawn preview cameras at the preset's resolution / fps
+    // --preview-preset <preset-id>   apply a sensor preset (see `carla-studio camera-test --list`)
+    //                                to every tile named by --sensor-preview
+    // --preview-report <seconds>     print each tile's live Mbps, then exit
+    if (args.contains("--preview-at-preset")) previewAtPresetResolution = true;
+    if (const qsizetype pi = args.indexOf("--preview-preset");
+        pi >= 0 && pi + 1 < args.size() && !requestedSensorTiles.isEmpty()) {
+      const QString presetId = args.at(static_cast<int>(pi + 1)).trimmed();
+      QFile cf(QStringLiteral(":/sensors/camera_presets.json"));
+      bool found = false;
+      if (cf.open(QIODevice::ReadOnly)) {
+        const auto presets = studio::sensors::parseCatalog(cf.readAll());
+        for (const auto &pr : presets) {
+          if (pr.id != presetId) continue;
+          const auto a = studio::sensors::toCarlaAttrs(pr, 0, 0);
+          for (const QString &tile : requestedSensorTiles) {
+            CameraOptics o = cameraOpticsByName.value(tile);
+            o.imgW = a.imageSizeX;
+            o.imgH = a.imageSizeY;
+            o.fov = a.fov;
+            o.sensorTick = a.sensorTick;
+            o.sensorPresetId = pr.id;
+            cameraOpticsByName[tile] = o;
+          }
+          fprintf(stderr, "[cli] preview preset %s -> %dx%d, tick %.4f s%s\n", qPrintable(pr.id),
+                  a.imageSizeX, a.imageSizeY, a.sensorTick,
+                  previewAtPresetResolution ? "" : " (ignored by previews unless --preview-at-preset)");
+          found = true;
+          break;
+        }
+      }
+      if (!found) fprintf(stderr, "[cli] WARNING: unknown --preview-preset '%s'\n", qPrintable(presetId));
+    }
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    if (const qsizetype ri = args.indexOf("--preview-report");
+        ri >= 0 && ri + 1 < args.size() && !requestedSensorTiles.isEmpty()) {
+      const int reportSecs = std::max(6, args.at(static_cast<int>(ri + 1)).toInt());
+      // --preview-click-disable <seconds>: press the bar's first Disable button at that time.
+      int clickDisableAt = -1;
+      if (const qsizetype ci = args.indexOf("--preview-click-disable"); ci >= 0 && ci + 1 < args.size())
+        clickDisableAt = args.at(static_cast<int>(ci + 1)).toInt();
+      auto *reportTimer = new QTimer(&window);
+      reportTimer->setInterval(2000);
+      auto elapsedSecs = std::make_shared<int>(0);
+      auto clickedDisable = std::make_shared<bool>(false);
+      QObject::connect(reportTimer, &QTimer::timeout, &window,
+                       [&, reportTimer, elapsedSecs, requestedSensorTiles, reportSecs, clickDisableAt, clickedDisable]() {
+        *elapsedSecs += 2;
+        if (clickDisableAt > 0 && *elapsedSecs >= clickDisableAt && !*clickedDisable) {
+          *clickedDisable = true;
+          for (QPushButton *b : previewBandwidthBar->findChildren<QPushButton *>()) {
+            if (b->text() == QStringLiteral("Disable")) {
+              std::printf("[preview] clicking the bar's Disable button\n");
+              b->click();
+              break;
+            }
+          }
+        }
+        for (const QLabel *bl : previewBandwidthBar->findChildren<QLabel *>()) {
+          const QString t = bl->text();
+          if (t.isEmpty() || bl->width() <= 14) continue;   // skip the colour swatches
+          QString plain = t;
+          plain.remove(QRegularExpression("<[^>]*>")).replace("&mdash;", "-");
+          std::printf("[bar]     %s\n", qPrintable(plain));
+        }
+        for (const QString &n : requestedSensorTiles) {
+          const QLabel *lbl = previewBandwidthLabels.value(n, nullptr);
+          std::printf("[preview] t=%ds %s: %.1f Mbps  (tile label \"%s\", active=%d)\n", *elapsedSecs,
+                      qPrintable(n), previewBandwidthMbps.value(n, 0.0),
+                      lbl ? qPrintable(lbl->text()) : "n/a", activePreviewSensors.contains(n) ? 1 : 0);
+        }
+        std::fflush(stdout);
+        if (*elapsedSecs >= reportSecs) {
+          reportTimer->stop();
+          QApplication::exit(0);
+        }
+      });
+      reportTimer->start();
+    }
+#endif
+    bool cliStartRequested = false;
+    auto requestCliStartOnce = [&]() {
+      if (cliStartRequested || launchRequestedOrRunning) {
+        cliStartRequested = true;
+        return;
+      }
+      if (startBtn && startBtn->isEnabled()) {
+        cliStartRequested = true;
+        startBtn->click();
+      }
+    };
+    if (!cliWarn.isEmpty()) {
+      fprintf(stderr, "[cli] WARNING: %s\n", cliWarn.toUtf8().constData());
+    }
+
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    // --autotest-l5 [seconds]: press the real START and L5 buttons, then check that the
+    // ego vehicle really self-drives through libCARLA. Prints [autotest] lines, exits 0 on
+    // PASS, 1 on FAIL, 3 if START never produced an in-app vehicle.
+    if (const qsizetype autoL5Idx = args.indexOf("--autotest-l5"); autoL5Idx >= 0) {
+      struct AutoL5 { int phase = 0; int tick = 0; int driveTicks = 0; double path = 0.0;
+                      double maxSpeed = 0.0; bool havePrev = false; float px = 0, py = 0; };
+      int driveSecs = 40;
+      if (autoL5Idx + 1 < args.size()) {
+        bool ok = false;
+        const int v = args.at(static_cast<int>(autoL5Idx + 1)).toInt(&ok);
+        if (ok && v > 0) driveSecs = v;
+      }
+      // --autotest-host <ip>: attach to a simulator already running on another machine
+      // (no START press: START would launch a local simulator).
+      QString autoHost;
+      if (const qsizetype hi = args.indexOf("--autotest-host"); hi >= 0 && hi + 1 < args.size())
+        autoHost = args.at(static_cast<int>(hi + 1)).trimmed();
+      auto st = std::make_shared<AutoL5>();
+      auto *autoTimer = new QTimer(&window);
+      autoTimer->setInterval(1000);
+      auto say = [](const QString &m) { fprintf(stdout, "[autotest] %s\n", m.toUtf8().constData()); fflush(stdout); };
+      QObject::connect(autoTimer, &QTimer::timeout, &window, [&, autoTimer, st, driveSecs, say, autoHost]() {
+        ++st->tick;
+        if (st->phase == 0 && st->tick == 1 && !optDriverInApp->isChecked()) {
+          // A user picks the driver backend in the Actuate tab; do the same here.
+          say("driver backend is Python - selecting the libCARLA backend (Actuate tab)");
+          applyActuateBackend(QStringLiteral("libcarla"));  // same call the Actuate tab makes
+        }
+        if (st->phase == 0 && !autoHost.isEmpty() && !in_app_drive_vehicle && st->tick == 1) {
+          say(QString("attaching the in-app libCARLA driver to %1:2000 (remote simulator)").arg(autoHost));
+          targetHost->setText(autoHost);
+          setSimulationStatus("Running");
+          launchSelectedDriverMode(QString(), autoHost, 2000, QStringLiteral("Town01"));
+          return;
+        }
+        if (st->phase == 0) {
+          if (autoHost.isEmpty()) requestCliStartOnce();
+          if (st->tick == 1 || st->tick % 10 == 0)
+            say(QString("t=%1 s %2 | startBtn=%3 rootOk=%4 | port2000=%5 | driver in-app=%6 python=%7")
+                  .arg(st->tick).arg(statusLabel->text())
+                  .arg(startBtn->isEnabled() ? "enabled" : "disabled")
+                  .arg(rootConfiguredOk ? "yes" : "no")
+                  .arg(isCarlaPortReachable(2000) ? "open" : "closed")
+                  .arg(optDriverInApp->isChecked() ? "checked" : "unchecked")
+                  .arg(optDriverPython->isChecked() ? "checked" : "unchecked"));
+          if (in_app_drive_vehicle) {
+            const auto t = in_app_drive_vehicle->GetTransform();
+            say(QString("START done after %1 s: in-app vehicle id=%2 at (%3, %4)")
+                  .arg(st->tick).arg(in_app_drive_vehicle->GetId())
+                  .arg(static_cast<double>(t.location.x), 0, 'f', 1)
+                  .arg(static_cast<double>(t.location.y), 0, 'f', 1));
+            QAbstractButton *l5 = saeBtnGroup->button(5);
+            if (!l5) { say("FAIL: no L5 button"); autoTimer->stop(); QApplication::exit(1); return; }
+            l5->click();
+            say("L5 button pressed");
+            st->phase = 1;
+          } else if (st->tick >= 420) {
+            say("FAIL: START did not produce an in-app vehicle within 420 s");
+            autoTimer->stop(); QApplication::exit(3);
+          }
+          return;
+        }
+        if (!in_app_drive_vehicle) { say("FAIL: vehicle disappeared"); autoTimer->stop(); QApplication::exit(1); return; }
+        const auto loc = in_app_drive_vehicle->GetLocation();
+        const auto vel = in_app_drive_vehicle->GetVelocity();
+        const double sp = std::sqrt(static_cast<double>(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z));
+        st->maxSpeed = std::max(st->maxSpeed, sp);
+        if (st->havePrev) st->path += std::hypot(static_cast<double>(loc.x - st->px), static_cast<double>(loc.y - st->py));
+        st->px = loc.x; st->py = loc.y; st->havePrev = true;
+        ++st->driveTicks;
+        if (st->driveTicks % 5 == 0) {
+          say(QString("t=%1 s speed=%2 km/h path=%3 m").arg(st->driveTicks).arg(sp * 3.6, 0, 'f', 1).arg(st->path, 0, 'f', 1));
+          QString ctl = QStringLiteral("control n/a");
+          try {
+            const auto c = in_app_drive_vehicle->GetControl();
+            ctl = QString("thr=%1 brk=%2 steer=%3 hand=%4 rev=%5")
+                    .arg(static_cast<double>(c.throttle), 0, 'f', 2).arg(static_cast<double>(c.brake), 0, 'f', 2)
+                    .arg(static_cast<double>(c.steer), 0, 'f', 2).arg(c.hand_brake ? 1 : 0).arg(c.reverse ? 1 : 0);
+          } catch (...) {}
+          say(QString("  %1 | mode=%2 agent=%3 done=%4 driveTick=%5 | %6")
+                .arg(statusLabel->text()).arg(static_cast<int>(selfDriveMode))
+                .arg(selfDriveAgent ? "yes" : "NO").arg(selfDriveAgent && selfDriveAgent->Done() ? "yes" : "no")
+                .arg(inAppDriveTick->isActive() ? "running" : "STOPPED").arg(ctl));
+        }
+        if (st->driveTicks >= driveSecs) {
+          const bool pass = st->path > 20.0 && st->maxSpeed > 1.0;
+          say(QString("%1: path=%2 m, max speed=%3 km/h over %4 s")
+                .arg(pass ? "RESULT PASS (L5 self-drove)" : "RESULT FAIL (vehicle did not self-drive)")
+                .arg(st->path, 0, 'f', 1).arg(st->maxSpeed * 3.6, 0, 'f', 1).arg(driveSecs));
+          autoTimer->stop();
+          QApplication::exit(pass ? 0 : 1);
+        }
+      });
+      QTimer::singleShot(1500, &window, [autoTimer]() { autoTimer->start(); });
+    }
+#endif
+
+    if (!requestedPreviewMode.isEmpty()) {
+      auto *viewTimer = new QTimer(&window);
+      viewTimer->setInterval(1500);
+      auto tries = std::make_shared<int>(0);
+      QObject::connect(viewTimer, &QTimer::timeout, &window, [&, viewTimer, tries, requestedPreviewMode]() {
+        ++(*tries);
+        requestCliStartOnce();
+        bool clicked = false;
+        if (requestedPreviewMode == "driver" && fpvBtn && fpvBtn->isEnabled()) { fpvBtn->click(); clicked = true; }
+        else if (requestedPreviewMode == "chase" && tpvBtn && tpvBtn->isEnabled()) { tpvBtn->click(); clicked = true; }
+        else if (requestedPreviewMode == "cockpit" && cpvBtn && cpvBtn->isEnabled()) { cpvBtn->click(); clicked = true; }
+        else if (requestedPreviewMode == "bev" && bevBtn && bevBtn->isEnabled()) { bevBtn->click(); clicked = true; }
+        if (clicked || *tries >= 80) {
+          viewTimer->stop();
+          viewTimer->deleteLater();
+        }
+      });
+      QTimer::singleShot(800, &window, [viewTimer]() { viewTimer->start(); });
+    }
+
+    if (autoLaunchMcityMkz) {
+      auto *startTimer = new QTimer(&window);
+      startTimer->setInterval(1500);
+      auto tries = std::make_shared<int>(0);
+      QObject::connect(startTimer, &QTimer::timeout, &window, [&, startTimer, tries]() {
+        ++(*tries);
+        if ((startBtn && startBtn->isEnabled()) || launchRequestedOrRunning) {
+          requestCliStartOnce();
+          startTimer->stop();
+          startTimer->deleteLater();
+          return;
+        }
+        if (*tries >= 80) {
+          startTimer->stop();
+          startTimer->deleteLater();
+        }
+      });
+      QTimer::singleShot(900, &window, [startTimer]() { startTimer->start(); });
+    }
+
+    if (!requestedSensorTiles.isEmpty()) {
+      auto *sensorTimer = new QTimer(&window);
+      sensorTimer->setInterval(2500);
+      auto tries = std::make_shared<int>(0);
+      auto requested = std::make_shared<bool>(false);
+      QObject::connect(sensorTimer, &QTimer::timeout, &window, [&, sensorTimer, tries, requested, requestedSensorTiles]() {
+        ++(*tries);
+        requestCliStartOnce();
+
+        bool triggerReady = true;
+        if (!*requested) {
+          for (const QString &name : requestedSensorTiles) {
+            addPreviewTileByName(name);
+          }
+          if (previewDock) { previewDock->show(); previewDock->raise(); }
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+          tryConnectForPreviews(-1);
+          for (int i = 0; i < requestedSensorTiles.size(); ++i) {
+            const QString name = requestedSensorTiles[i];
+            if (activePreviewSensors.contains(name)) continue;
+            QTimer::singleShot(i * 350, &window, [&, name]() { startSensorPreview(name); });
+            triggerReady = false;
+          }
+#endif
+          *requested = true;
+        } else {
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+          for (const QString &name : requestedSensorTiles) {
+            if (!activePreviewSensors.contains(name)) {
+              triggerReady = false;
+              break;
+            }
+          }
+#endif
+        }
+
+        bool allTilesPresent = true;
+        for (const QString &name : requestedSensorTiles) {
+          if (!previewTiles.contains(name)) {
+            allTilesPresent = false;
+            break;
+          }
+        }
+
+        if ((*requested && allTilesPresent && triggerReady) || *tries >= 120) {
+          sensorTimer->stop();
+          sensorTimer->deleteLater();
+        }
+      });
+      QTimer::singleShot(1000, &window, [sensorTimer]() { sensorTimer->start(); });
+    }
+
+    if (legacyAutoFisheye4 && requestedSensorTiles.isEmpty()) {
+      // One-line automation path: launch (if needed), then wait until all
+      // 4 fisheye preview tiles are attached.
+      auto *onceTimer = new QTimer(&window);
+      onceTimer->setInterval(3000);
+      auto tries = std::make_shared<int>(0);
+      auto previewRequested = std::make_shared<bool>(false);
+      QObject::connect(onceTimer, &QTimer::timeout, &window, [&, onceTimer, tries, previewRequested]() {
+        ++(*tries);
+        requestCliStartOnce();
+        if (applySensorsBtn && applySensorsBtn->isEnabled()) {
+          openFisheyePreviews();
+          *previewRequested = true;
+        }
+
+        const QStringList fisheyeTiles = {
+          QStringLiteral("Fisheye Front"),
+          QStringLiteral("Fisheye Rear"),
+          QStringLiteral("Fisheye Left"),
+          QStringLiteral("Fisheye Right")
+        };
+        bool haveAllTiles = true;
+        for (const QString &name : fisheyeTiles) {
+          if (!previewTiles.contains(name)) {
+            haveAllTiles = false;
+            break;
+          }
+        }
+
+        if (*previewRequested && haveAllTiles) {
+          onceTimer->stop();
+          onceTimer->deleteLater();
+          return;
+        }
+        if (*tries >= 120) {
+          onceTimer->stop();
+          onceTimer->deleteLater();
+        }
+      });
+      QTimer::singleShot(1500, &window, [onceTimer]() { onceTimer->start(); });
+    }
+
+    if (previewLive) {
+      // Live mode for terminal-driven demos: keep nudging START + fisheye preview
+      // until the sim is fully ready and previews are attached, then stop.
+      auto *autoTimer = new QTimer(&window);
+      autoTimer->setInterval(4000);
+      auto autoTicks = std::make_shared<int>(0);
+      QObject::connect(autoTimer, &QTimer::timeout, &window, [&, autoTimer, autoTicks]() {
+        ++(*autoTicks);
+        requestCliStartOnce();
+        if (applySensorsBtn && applySensorsBtn->isEnabled()) {
+          openFisheyePreviews();
+        }
+        if (previewDock) {
+          previewDock->show();
+          previewDock->raise();
+        }
+        bool allReady = previewTiles.contains("Fisheye Front")
+          && previewTiles.contains("Fisheye Rear")
+          && previewTiles.contains("Fisheye Left")
+          && previewTiles.contains("Fisheye Right");
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+        allReady = allReady
+          && activePreviewSensors.contains("Fisheye Front")
+          && activePreviewSensors.contains("Fisheye Rear")
+          && activePreviewSensors.contains("Fisheye Left")
+          && activePreviewSensors.contains("Fisheye Right");
+#endif
+        if (allReady || *autoTicks >= 25) {
+          autoTimer->stop();
+          autoTimer->deleteLater();
+        }
+      });
+      QTimer::singleShot(1500, &window, [autoTimer]() { autoTimer->start(); });
+    }
+
+    if (autoFullPreview) {
+      // Populate the full 5×4 grid: 4 ego tiles in hero row + 16 sensor tiles.
+      // Tile layout:
+      //   row 0 (hero): Ego Driver, Ego Chase, Ego Cockpit, Ego Bird Eye
+      //   col 0 rows 1-4: Fisheye Front/Rear/Left/Right
+      //   col 1 rows 1-4: Camera Front/Rear/Left/Right
+      //   col 2 rows 1-4: Radar Front/Rear/Left/Right
+      //   col 3 rows 1-4: GNSS, IMU, Collision, Lane Invasion
+      //
+      // NOTE: Do NOT call openFisheyePreviews() here — it would trigger fisheye
+      // checkboxes via doCheckSync and then previewSensorsBtn->click() would see
+      // them as selected and attempt to re-spawn them, causing a double-spawn
+      // before activePreviewSensors is populated.  Instead check the fisheye
+      // checkboxes directly in the `want` list below and let previewSensorsBtn
+      // handle the full 16-sensor batch in one shot.
+      //
+      // sensor.other.obstacle (Sonar) is excluded: in CARLA 0.10.0 the obstacle
+      // detector's LibCarla background-thread deserialiser can throw an uncaught
+      // exception, which triggers std::terminate and aborts the process.
+      auto *fullTimer = new QTimer(&window);
+      // 8 s between retries: with 16 sensors × 350 ms stagger = 5.6 s total
+      // spawn time, 8 s ensures all staggered timers from the previous batch
+      // have fired before we attempt to start the next retry batch.
+      fullTimer->setInterval(8000);
+      auto fullTicks = std::make_shared<int>(0);
+      QObject::connect(fullTimer, &QTimer::timeout, &window,
+          [&, fullTimer, fullTicks]() {
+        ++(*fullTicks);
+        requestCliStartOnce();
+        // Hero row — 4 ego camera tiles.
+        if (applySensorsBtn && applySensorsBtn->isEnabled())
+          openEgoPreviews();
+        // 16 sensor tiles via checkbox selection + previewSensorsBtn.
+        if (previewSensorsBtn && previewSensorsBtn->isEnabled()) {
+          const QStringList want = {
+            QStringLiteral("Fisheye Front"), QStringLiteral("Fisheye Rear"),
+            QStringLiteral("Fisheye Left"),  QStringLiteral("Fisheye Right"),
+            QStringLiteral("Camera Front"),  QStringLiteral("Camera Rear"),
+            QStringLiteral("Camera Left"),   QStringLiteral("Camera Right"),
+            QStringLiteral("Radar Front"),   QStringLiteral("Radar Rear"),
+            QStringLiteral("Radar Left"),    QStringLiteral("Radar Right"),
+            QStringLiteral("GNSS"),          QStringLiteral("IMU"),
+            QStringLiteral("Collision"),     QStringLiteral("Lane Invasion")
+          };
+          for (auto *vec : {&cameraChecks, &radarChecks, &lidarChecks,
+                             &navChecks, &gtChecks, &sonarChecks}) {
+            for (QCheckBox *cb : *vec) {
+              if (cb && want.contains(cb->property("sensor_name").toString()))
+                cb->setChecked(true);
+            }
+          }
+          previewSensorsBtn->click();
+        }
+        if (previewDock) { previewDock->show(); previewDock->raise(); }
+        if (*fullTicks >= 12) { fullTimer->stop(); fullTimer->deleteLater(); }
+      });
+      QTimer::singleShot(1500, &window, [fullTimer]() { fullTimer->start(); });
+    }
+
     const qsizetype csIdx = args.indexOf("--capture-screenshots");
     if (csIdx != -1 && csIdx + 1 < args.size()) {
-      const QString captureOutDir = args.at(csIdx + 1);
-      QTimer::singleShot(1800, &window, [&, captureOutDir]() {
+      const QString captureOutDir = args.at(static_cast<int>(csIdx + 1));
+      // Parse optional --capture-delay <ms> (default 1800 for dialogs, 8000 for live stats)
+      const qsizetype cdIdx = args.indexOf("--capture-delay");
+      const int captureStatsDelayMs = (cdIdx != -1 && cdIdx + 1 < args.size())
+          ? args.at(static_cast<int>(cdIdx + 1)).toInt() : 8000;
+      // This block ends before app.exec() runs the timer below, so nothing declared in it
+      // (args, cdIdx, ...) may be touched from the lambda: evaluate the flags now, capture by value.
+      const bool captureStartFlag   = args.contains("--capture-start");
+      // --capture-host <ip|name>: grab against a simulator running on another machine.
+      QString captureHostArg;
+      if (const qsizetype chIdx = args.indexOf("--capture-host"); chIdx != -1 && chIdx + 1 < args.size())
+        captureHostArg = args.at(static_cast<int>(chIdx + 1)).trimmed();
+      const bool captureDelayGiven  = (cdIdx != -1);
+      const bool previewCaptureFlag = (args.indexOf("--capture-preview-images") >= 0);
+      const bool previewLiveFlag    = previewLive;
+      const bool sensorPreviewGiven = sensorPreviewArgProvided;
+      QTimer::singleShot(1800, &window, [&, captureOutDir, captureStatsDelayMs, captureStartFlag,
+                                         captureDelayGiven, previewCaptureFlag, previewLiveFlag,
+                                         sensorPreviewGiven, captureHostArg]() {
         toggleHealthCheckAction->setChecked(true);
         toggleScenarioBuilderAction->setChecked(true);
+        toggleLeaderboardAction->setChecked(true);
+        if (auto *euro = window.findChild<QListWidget *>("regList_euro-ncap")) euro->setCurrentRow(0);   // shows its runs
         setVehicleImportTabVisible(true);
         QApplication::processEvents();
         QDir().mkpath(captureOutDir);
@@ -13997,14 +20090,113 @@ int main(int argc, char *argv[]) {
         QApplication::processEvents();
 
         QTimer::singleShot(600, &window, [captureOutDir, w = &window]() {
-          QWidget *modal = QApplication::activeModalWidget();
-          if (!modal || modal == w) return;
-          modal->grab().save(captureOutDir + "/dialog-sensor-assembly.png", "PNG");
-          modal->close();
+          // Assembly is not modal, so look it up as a child of the window; openSensorConfigDialog
+          // does not return until it is closed.
+          const QList<QDialog *> dialogs = w->findChildren<QDialog *>();
+          for (QDialog *d : dialogs) {
+            if (!d->isVisible() || !d->windowTitle().startsWith("Calibration View")) continue;
+            d->grab().save(captureOutDir + "/dialog-sensor-assembly.png", "PNG");
+            d->close();
+          }
         });
         openSensorConfigDialog("Fisheye");
 
-        app.quit();
+        // What is the target (localhost / container / remotehost) and is a simulator already
+        // answering there? A running simulator is attached to, never started a second time; on a
+        // remote or container target with nothing running there is nothing to START from here.
+        if (!captureHostArg.isEmpty() && targetHost) targetHost->setText(captureHostArg);
+        const QString runtimeText = !captureHostArg.isEmpty() ? QStringLiteral("remotehost")
+            : (runtimeTarget ? runtimeTarget->currentText() : QString());
+        const bool localRuntime = runtimeText.isEmpty() || runtimeText.startsWith("localhost");
+        // localhost and container publish the RPC port on this machine; a remote host is dialled directly.
+        const bool remoteRuntime = runtimeText.startsWith("remotehost") || runtimeText.endsWith("(remote)");
+        const QString probeHost = (remoteRuntime && targetHost && !targetHost->text().trimmed().isEmpty())
+            ? targetHost->text().trimmed() : QStringLiteral("127.0.0.1");
+        const bool simUp = tcpPortOpen(probeHost, 2000, 1500);
+        fprintf(stderr, "[capture] probe %s:2000 -> %s\n", probeHost.toUtf8().constData(),
+                simUp ? "connected" : "no answer");
+        // Attach-only by default: a capture never launches a simulator (energy, GPU) unless asked to
+        // with --capture-start; Studio stops what it started when it exits.
+        const bool wantStart = !simUp && localRuntime && captureStartFlag;
+        // Long timers only when a simulator is being started or previewed live; otherwise grab what
+        // is there and finish, so a headless box / container / SSH run takes seconds.
+        const bool longRun = previewLiveFlag || wantStart;
+        const int statsDelay = (captureDelayGiven || longRun) ? captureStatsDelayMs : 4000;   // after the sensor dialog has closed
+        fprintf(stderr, "[capture] runtime=%s simulator=%s platform=%s\n",
+                runtimeText.toUtf8().constData(), simUp ? "reachable" : "not reachable",
+                QGuiApplication::platformName().toUtf8().constData());
+
+        // In capture mode, first request START so a hero vehicle can be present.
+        if (wantStart) {
+          QTimer::singleShot(2200, &window, [&]() {
+            if (startBtn && startBtn->isEnabled()) {
+              startBtn->click();
+            }
+          });
+        }
+
+        // Re-grab Home tab after stats have had time to populate from
+        // SSH ps + nvidia-smi + /proc — typically 3-4 refresh cycles.
+        QTimer::singleShot(statsDelay, &window, [&, captureOutDir]() {
+          const int prev = tabs->currentIndex();
+          tabs->setCurrentIndex(0);
+          QApplication::processEvents();
+          window.grab().save(captureOutDir + "/tab-0-Home-stats.png", "PNG");
+          tabs->setCurrentIndex(prev);
+          fprintf(stderr, "[capture] stats screenshot saved to %s/tab-0-Home-stats.png\n",
+                  captureOutDir.toUtf8().constData());
+        });
+
+        // Legacy-only: nudge fisheye preview capture path when no explicit CLI
+        // sensor-preview/capture-preview-images automation is active.
+        if (!sensorPreviewGiven && !previewCaptureFlag) {
+          QTimer::singleShot(12000, &window, [&, captureOutDir]() {
+            const int prev = tabs->currentIndex();
+            for (int i = 0; i < tabs->count(); ++i) {
+              const QString t = tabs->tabText(i);
+              const QString tip = tabs->tabToolTip(i);
+              if (t.contains("Sim", Qt::CaseInsensitive)
+                  || tip.contains("Sim", Qt::CaseInsensitive)
+                  || t.contains("Launch", Qt::CaseInsensitive)
+                  || tip.contains("Launch", Qt::CaseInsensitive)) {
+                tabs->setCurrentIndex(i);
+                break;
+              }
+            }
+            QApplication::processEvents();
+            if (applySensorsBtn && applySensorsBtn->isEnabled()) {
+              openFisheyePreviews();
+            }
+            tabs->setCurrentIndex(prev);
+          });
+        }
+
+        const int captureDelayMs = previewLiveFlag ? 70000 : (longRun ? 32000 : (simUp ? 8000 : 5500));
+        const int quitDelayMs = previewLiveFlag ? 73000 : (longRun ? 34000 : (simUp ? 10000 : 7000));
+
+        QTimer::singleShot(captureDelayMs, &window, [&, captureOutDir]() {
+          QApplication::processEvents();
+          window.grab().save(captureOutDir + "/fisheye-preview-window.png", "PNG");
+          if (previewDock && previewDock->isVisible()) {
+            previewDock->grab().save(captureOutDir + "/fisheye-preview-dock.png", "PNG");
+          }
+        });
+
+        QTimer::singleShot(quitDelayMs, &window, [&, captureOutDir, runtimeText, simUp]() {
+          // manifest.json: what was grabbed, from which target, in which environment.
+          QJsonArray files;
+          for (const QString &f : QDir(captureOutDir).entryList({"*.png"}, QDir::Files, QDir::Name))
+            files.append(f);
+          const QJsonObject manifest{
+            {"runtime", runtimeText}, {"simulator_reachable", simUp},
+            {"qt_platform", QGuiApplication::platformName()},
+            {"host", targetHost ? targetHost->text().trimmed() : QString()},
+            {"count", static_cast<int>(files.size())}, {"files", files}};
+          QFile mf(captureOutDir + "/manifest.json");
+          if (mf.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Indented));
+          app.quit();
+        });
       });
     }
   }

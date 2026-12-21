@@ -6,7 +6,7 @@ Versioning follows [Semantic Versioning](https://semver.org/):
 - **PATCH (0.0.Z)** - backward-compatible bug fixes or small tweaks.
 
 The single source of truth for the live version is the
-`CARLA_STUDIO_VERSION` value in `Apps/CarlaStudio/CMakeLists.txt`.
+`CARLA_STUDIO_VERSION` value in `src/CMakeLists.txt`.
 The GUI reads it via the `CARLA_STUDIO_VERSION_STRING` compile-time macro
 and renders it in the top-right corner of the menu bar; hovering over that
 label shows this changelog.
@@ -109,6 +109,140 @@ Workflow-numbered groups:
 
 ---
 
+## v1.4.0
+
+Vehicle import build support: full-stack build path, a hardened mesh pipeline and Blender calibration.
+Backward compatible, so a minor release.
+
+### Vehicle import and build
+- Full-stack build path: `CARLA_DIR` and `UNREAL_DIR` go through CMake to a build that includes the
+  Unreal Editor dependency next to the standalone Studio binary; both resolve to absolute paths.
+- Robust OBJ loader (degenerate faces, negative indices, missing UV / normals), smooth normals from
+  Blender exports preserved through the import pipeline, and per-asset mesh diagnostics (vertex and
+  face counts, malformed faces, AABB).
+- `blender_calibration`: drives a Blender subprocess to apply wheel positions, suspension geometry and
+  axle offsets exported from Studio back into the source `.blend`.
+- C++17 / C++20 clean-ups across the vehicle import module; the test runner strips
+  `--update-documentation` before QTest sees it.
+
+---
+
+## v1.5.0
+
+Sensor wiring, simulation control and process metrics hardening. Backward compatible, so a minor release.
+
+### Sensors, simulation control and metrics
+- Stricter build: `-Werror` with `-Wconversion -Wshadow -Wsign-conversion -Wdouble-promotion`; standalone
+  CARLA client wired through `CARLA_INSTALL_DIR`.
+- Sensor names are read correctly, and new sensors get a default name `sensor_<name>_<n>` unless you set one.
+- START no longer reports "Initializing" for orphan processes found at start-up.
+- `carla-studio start` and `stop` can target a remote host over SSH (`--host`, `--port`).
+- Process metrics: per-process CPU from `/proc` deltas, GPU SM % and VRAM tracked separately, plus network
+  statistics and a process monitor panel.
+- `actuate` gains `--backend` and `--vehicle-blueprint`; `--preview-live` for live sensor previews.
+
+---
+
+## v1.6.0
+
+macOS support, game controllers on macOS, Linux and Windows, a sensor preview bandwidth bar, a `camera-test`
+command and headless screenshot capture. Backward compatible, so a minor release.
+
+### Build from source: prerequisites handled for you
+- The Setup wizard's Build and Install Prerequisites buttons now run `carla-studio build` in a terminal.
+  It checks Xcode, Homebrew, Rosetta and the build tools, offers to install what is missing, offers to clone
+  and set up the Unreal Engine fork, builds, and sets `CARLA_ROOT` to the result. `--yes` answers every
+  question, `--prereqs-only` stops after the tool check.
+- Build monitor in the Setup wizard: a progress bar read off the build output (ninja's and Unreal's `[done/total]`
+  counters) with the time elapsed and a time-left estimate, and CPU, memory and GPU bars for the build itself (the
+  build process and what it started, not the whole machine), so no `htop` is needed.
+- The main window's local CPU, memory and GPU cards now show Studio and the processes it started, not the whole
+  machine, and work on macOS (they were empty there). macOS reads per-process CPU, memory and GPU time from the
+  system; Linux reads `/proc` and `nvidia-smi pmon`.
+- CARLA's Python API is built with `python -m build` and numpy. Studio creates a private Python environment for it
+  (`~/.cache/carla-studio/pyenv`, no password, nothing else touched) when the system Python lacks them, since Homebrew
+  and recent Linux distributions refuse `pip install` into theirs. `--prepare-python` does just that step.
+
+- Build settings in the wizard (Low, Balanced, Max and a free slider) and `--jobs N`.
+- "Sign in to GitHub" (browser flow through the GitHub CLI) and "Sign in to Hugging Face" (opens the token
+  page, paste box) in the wizard; tokens are kept in Studio's config.
+
+### Game controllers (macOS, Linux and Windows)
+- New `src/input/` module: platform-neutral controller state, mapping and
+  dead-zone code with one thin backend per OS. The Joystick Control panel and
+  the Actuate "Joystick N" assignment now work on all three platforms.
+- macOS: Apple `GameController.framework` (DualSense, DualShock 4, Xbox
+  One / Series, Switch Pro, MFi pads). Input is also delivered while the
+  window is not focused.
+- Linux: `evdev` (`/dev/input/event*`) with a built-in VID:PID table
+  (Sony DualSense / Edge / DualShock 4, Xbox 360 / One / Series, Logitech
+  F310 / F510 / F710 / Rumblepad, Nintendo Switch Pro, 8BitDo) and a
+  generic fallback that reads each axis's real range from the kernel
+  (triggers 0..255, 0..1023, ...). `/dev/input/js*` remains as a fallback
+  when evdev access is denied.
+- Windows: XInput, loaded at run time (Xbox 360 / One / Series and any pad in
+  XInput mode, up to four at once; DualSense / DualShock 4 through Steam Input
+  or DS4Windows). Type-checked, not yet run on a Windows machine.
+- Optional per-device mapping override:
+  `~/.config/carla-studio/gamepad_mappings.json`.
+- A connected controller or wheel also drives the car in the in-app driver: right trigger throttle, left trigger
+  brake, left stick steering, B hand brake. It takes over only while it is in use, so the keys still work.
+
+---
+
+### CARLA 1.0 on macOS and Linux (Unreal Engine 5.5 - 5.9)
+- Branches for "Build from Source" follow the organisation's CI per platform:
+  Linux / Windows offer `1.0` and `ue5-dev` (other branches can be typed); macOS
+  offers exactly one, `1.0`, and `carla-studio build --branch` rejects any other there.
+- Part of the macOS port is embedded in Studio for the time being, so end users can try CARLA on a Mac
+  quickly: `carla-studio build` applies Studio's own patches to the CARLA tree and to the Unreal Engine
+  5.8 tree (`src/patches/macos/`, embedded in the binary). Idempotent, refuses a tree it does not fit
+  without touching it; `--patch-only` applies and stops, `--no-patch` skips.
+- Self-drive degrades cleanly: if the CARLA client library Studio is built against has no navigation
+  agents (for example `ue5-dev-mac`), Studio still builds and runs, and only SAE Levels 1-5 are switched
+  off, each with a tooltip saying why. Everything else (start, attach, previews, `camera-test`) works.
+- macOS: `CARLA_ROOT` can be the simulator `.app` itself (GUI field,
+  `start --directory`, `healthcheck`); the folder that contains it still works.
+- Build: `carla-studio build --native` runs the CMake steps directly (always on
+  macOS, opt-in on Linux): `--python`, `--maps`, build-only, jobs sized to the
+  machine. Engine versions 5.5 and later are accepted, including 5.8 and 5.9.
+  A source build on macOS (Apple Silicon) and on Linux produces the package
+  Studio starts.
+- Start: finds the packaged macOS `.app`; on Linux with no display it adds
+  `-RenderOffScreen -nosound`; `--quality low` also passes CARLA's
+  `-quality-level=Low` (needed on 8 GB GPUs).
+- Stop / exit: Studio only stops simulators it started itself. A simulator that
+  was already running is left alone.
+- L5 self-drive over libCARLA works against a local simulator and against one
+  on another machine.
+
+### Sensor preview bandwidth bar
+- Bar at the top of the sensor preview dock: one segment per preview, its
+  Mbps and share of the link, and a one-click Disable / Enable per sensor.
+- Colours: below 70 % normal, 70-90 % yellow, above 90 % red and flashing.
+  Link capacity defaults to 1 Gbps (File menu of the preview window:
+  "Bandwidth bar link capacity...").
+- "Preview at preset resolution (heavy)" (same menu, off by default) previews at the
+  camera preset's full resolution instead of the reduced preview size.
+
+### `camera-test` CLI
+- `carla-studio camera-test` streams camera presets from a running simulator and
+  reports frames, size, image content (not blank) and the bandwidth counted on
+  the network interface that routes to `--host` (loopback for localhost), next
+  to the decoded payload size. Options: `--list`, `--preset`, `--vendor`,
+  `--modes`, `--seconds`, `--host`, `--port`, `--map`, `--json`, `--save-dir`.
+
+### Screenshot capture (`--capture-screenshots`)
+- Runs with no display (SSH, container, CI): on Linux Studio picks Qt's
+  offscreen platform itself, and the macOS app bundles it. The 3D vehicle view
+  shows a placeholder there instead of crashing.
+- Attach-only by default: it never launches a simulator (use `--capture-start`
+  to allow it) and finishes in about 15 s. `--capture-host <ip>` grabs against a
+  simulator on another machine. A `manifest.json` records the run target, host,
+  whether a simulator answered, the Qt platform and the files.
+- `make test` renders off-screen when there is no display, and its screenshot
+  step no longer times out on slow machines.
+
 ## Roadmap
 
 Tabs shipped in this release as deliberate skeletons - toggleable via
@@ -145,3 +279,31 @@ CARLA actors per the protocol, run, score, emit a report (PDF / JSON).
 - FMVSS-214 (Side Impact Protection)
 - NCAP Frontal / Side (MDB / Pole) / Rollover Resistance
 - AEB - Pedestrian (NCAP 2024+)
+
+#### Camera presets (CARLA 1.0)
+- Sensor config dialog: generic datasheet-derived sensor presets
+  (`src/sensors/camera_presets.json`: resolution, frame-rate modes, lens
+  field of view, shutter, dynamic range) and the nine CARLA 1.0
+  `post_process_profile` values. Lenses wider than 170 degrees route to
+  the fisheye camera.
+- New 1.0 sensors in the catalogue: RT Lens, HSS Lidar. ROS options gain
+  `-rmw=cyclonedds`.
+
+## v1.7.0
+
+ADAS and active-safety demos for the regional safety-assessment catalogue. Backward compatible, so a minor release.
+
+### ADAS and active-safety demos
+- Every entry of the Leaderboard tab's catalogue (Euro NCAP, NHTSA, IIHS, C-NCAP, JNCAP, ANCAP, KNCAP, Bharat NCAP,
+  ASEAN NCAP, Latin NCAP, UNECE) either plays in the running simulator or says why it cannot (crash and impactor
+  tests, driver monitoring, tyre pressure). Driving tests are played with the SAE L5 driver (libCARLA), or by you with
+  your own controller; stability, braking and pedal-misapplication tests apply their own scripted input. All are scored.
+- Each standard runs with its own values: 110 runs across the standards, 67 with values stated in the standard's text
+  and the rest marked representative, with the source. `docs/usage/ADAS_STANDARDS.md` lists them.
+- Videos: tick *Record a video* or pass `--record`. They are written to the Movies folder (never the repository), one
+  folder per standard and protocol, named for what they show, with a `.json` of the numbers and an `index.md`.
+- The Leaderboard page shows every region as a tab: Euro NCAP, NHTSA, IIHS, C-NCAP, JNCAP, ANCAP, KNCAP, Bharat NCAP,
+  ASEAN NCAP, Latin NCAP and UNECE, with the regulator's source link and the protocol names (`src/testplans/test_plans.cpp`).
+- Manual mode hands the hero vehicle to Studio's own controls (keys, or a game controller or wheel where supported).
+- New `carla-studio adas-demo` command: `--list`, `--table`, `--variants`, `--run <id>`, `--run-variant <id>`,
+  `--manual`, `--record`, `--index`.
