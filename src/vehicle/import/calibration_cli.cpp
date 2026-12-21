@@ -7,6 +7,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 
+#include "blender_calibration.h"
 #include "mesh_preview_renderer.h"
 #include "mesh_geometry.h"
 #include "vehicle_preview_window.h"
@@ -26,11 +27,13 @@ using namespace carla_studio::vehicle_import;
 static int dieUsage()
 {
   fprintf(stderr,
-          "usage: carla-studio-vehicle-preview <mesh-path> [<out-dir>] [--scale F] [--interactive]\n"
+          "usage: carla-studio-vehicle-preview <mesh-path> [<out-dir>] [--scale F] [--interactive] [--blender]\n"
           "       Renders top/side/front PNGs on a 1m calibration grid and\n"
           "       prints a JSON summary (orientation, class, dimensions).\n"
           "       --scale F      multiply detected scale_to_cm by F before rendering\n"
-          "       --interactive  open the Qt3D orbit-camera spin viewer; blocks until user closes\n");
+          "       --interactive  open the Qt3D orbit-camera spin viewer; blocks until user closes\n"
+          "       --blender      also render views with Blender into <out-dir>/blender, wheels marked\n"
+          "                      (--wheel-fl x,y,z ... in cm; CARLA_STUDIO_BLENDER picks the binary)\n");
   return 2;
 }
 
@@ -51,6 +54,7 @@ int main(int argc, char **argv)
 
   QVector3D wheelFL, wheelFR, wheelRL, wheelRR;
   bool gotWheels = false;
+  bool blender = false;
   auto parseV3 = [](const QString &s, QVector3D &out) {
     const QStringList p = s.split(',');
     if (p.size() < 3) return false;
@@ -63,6 +67,7 @@ int main(int argc, char **argv)
     const QString a = QString::fromLocal8Bit(argv[i]);
     if (a == "--scale" && i + 1 < argc) { scaleOverride = QString(argv[++i]).toFloat(); }
     else if (a == "--interactive") {}
+    else if (a == "--blender") { blender = true; }
     else if (a == "--wheel-fl" && i + 1 < argc) {
       gotWheels |= parseV3(QString::fromLocal8Bit(argv[++i]), wheelFL);
     }
@@ -164,5 +169,20 @@ int main(int argc, char **argv)
 
   QFile f(summaryPath);
   if (f.open(QIODevice::WriteOnly)) { f.write(json.toUtf8()); f.close(); }
+
+  if (blender) {
+    const QString blenderDir = QDir(out_dir).filePath("blender");
+    const BlenderCalibrationResult res = gotWheels
+        ? render_calibration_with_blender(mesh_path,
+              {wheelFL.x(), wheelFL.y(), wheelFL.z(), wheelFR.x(), wheelFR.y(), wheelFR.z(),
+               wheelRL.x(), wheelRL.y(), wheelRL.z(), wheelRR.x(), wheelRR.y(), wheelRR.z()},
+              blenderDir, sum.scale_to_cm)
+        : render_calibration_with_blender(mesh_path, blenderDir, sum.scale_to_cm);
+    if (!res.ok) {
+      fprintf(stderr, "blender render failed: %s\n", qPrintable(res.log));
+      return 6;
+    }
+    fprintf(stderr, "blender views written to %s\n", qPrintable(blenderDir));
+  }
   return 0;
 }

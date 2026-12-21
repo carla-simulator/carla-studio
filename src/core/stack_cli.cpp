@@ -48,6 +48,7 @@ static QString applyTokens(QString cmd,
 static QString findJson(const QString &carlaDir) {
     const QStringList candidates = {
         QCoreApplication::applicationDirPath() + "/cfg/terminal_launch_map.json",
+        QCoreApplication::applicationDirPath() + "/../Resources/cfg/terminal_launch_map.json",
         QDir::homePath() + "/.config/carla-studio/terminal_launch_map.json",
         carlaDir + "/terminal_launch_map.json",
     };
