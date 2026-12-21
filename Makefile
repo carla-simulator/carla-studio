@@ -24,7 +24,7 @@ _STUDIO := carla-studio-$(_PLATFORM)-$(_ARCH)$(_APP_EXT)
 _CLI    := carla-studio-test-suite-$(_PLATFORM)-$(_ARCH)$(_EXT)
 
 ifdef CARLA_DIR
-_CARLA_ABS   := $(abspath "$(CARLA_DIR)")
+_CARLA_ABS   := $(abspath $(CARLA_DIR))
 _CARLA       := -DCARLA_DIR="$(_CARLA_ABS)"
 _CARLA_BUILD := $(_CARLA_ABS)/Build
 _CARLA_LIB   := $(_CARLA_ABS)/Build/LibCarla/libcarla-client.a
