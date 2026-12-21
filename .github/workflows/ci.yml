@@ -1,8 +1,8 @@
 name: CI
 
 on:
+  # Every pull request, whatever its base branch: when it is opened and on each new commit.
   pull_request:
-    branches: [master]
   push:
     branches: [master]
   workflow_dispatch:
