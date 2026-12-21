@@ -28,7 +28,12 @@
 #include <QStringList>
 #include <QTextStream>
 #include <QThread>
+#ifdef Q_OS_WIN
+#include <io.h>
+#define isatty _isatty
+#else
 #include <unistd.h>
+#endif
 #include "integrations/auth/github_auth.h"
 #include "setup/carla_branches.h"
 #include "setup/patch_apply.h"
