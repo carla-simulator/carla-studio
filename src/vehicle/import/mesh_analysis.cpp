@@ -111,10 +111,11 @@ QString size_class_name(SizeClass s) {
 
 float detect_scale_to_cm_from_extent(float maxExt) {
   if (maxExt <= 0.f) return 1.0f;
-  if (maxExt >= 2.0f   && maxExt <= 8.0f)    return 100.0f;
-  if (maxExt >= 200.0f && maxExt <= 800.0f)   return 1.0f;
-  if (maxExt >= 2000.0f && maxExt <= 8000.0f) return 0.1f;
-  if (maxExt >= 0.3f   && maxExt < 2.0f)     return 100.0f;
+  // Metres, centimetres or millimetres, up to a 30 m bus or truck (20 m in centimetres: beyond
+  // that the number reads as millimetres).
+  if (maxExt >= 0.3f    && maxExt <= 30.0f)    return 100.0f;
+  if (maxExt >= 200.0f  && maxExt <  2000.0f)  return 1.0f;
+  if (maxExt >= 2000.0f && maxExt <= 30000.0f) return 0.1f;
   return 450.0f / maxExt;
 }
 
