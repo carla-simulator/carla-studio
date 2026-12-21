@@ -120,8 +120,9 @@ Backward compatible, so a minor release.
 - Robust OBJ loader (degenerate faces, negative indices, missing UV / normals), smooth normals from
   Blender exports preserved through the import pipeline, and per-asset mesh diagnostics (vertex and
   face counts, malformed faces, AABB).
-- `blender_calibration`: drives a Blender subprocess to apply wheel positions, suspension geometry and
-  axle offsets exported from Studio back into the source `.blend`.
+- `blender_calibration`: renders top, side, front and 3D views of a mesh in headless Blender, with the
+  wheel positions marked (`carla-studio-vehicle-preview <mesh.obj> --blender`). The source file is
+  not modified.
 - C++17 / C++20 clean-ups across the vehicle import module; the test runner strips
   `--update-documentation` before QTest sees it.
 
