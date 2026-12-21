@@ -603,15 +603,20 @@ if (TARGET carla-client)
   # from CARLA API usage so we don't mask unrelated bugs.
   foreach (_t carla-studio carla-studio-vehicle-import)
     if (TARGET ${_t})
-      target_compile_options (${_t} PRIVATE
-        -Wno-double-promotion
-        -Wno-conversion
-        -Wno-float-conversion
-        -Wno-sign-conversion
-        -Wno-shadow
-        -Wno-undef
-        -Wno-class-memaccess
-      )
+      if (MSVC)
+        # The same categories for MSVC, which rejects the -W spellings: narrowing and shadowing.
+        target_compile_options (${_t} PRIVATE /wd4244 /wd4267 /wd4305 /wd4456 /wd4457 /wd4458 /wd4459)
+      else ()
+        target_compile_options (${_t} PRIVATE
+          -Wno-double-promotion
+          -Wno-conversion
+          -Wno-float-conversion
+          -Wno-sign-conversion
+          -Wno-shadow
+          -Wno-undef
+          -Wno-class-memaccess
+        )
+      endif ()
     endif ()
   endforeach ()
 else ()
