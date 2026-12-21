@@ -99,7 +99,7 @@ endif ()
 # is the source of truth - bump in lockstep with the matching CHANGELOG.md
 # entry sitting next to this file.
 # -----------------------------------------------------------------------------
-set (CARLA_STUDIO_VERSION "1.7.0")
+set (CARLA_STUDIO_VERSION "1.9.0")
 
 if (NOT COMMAND carla_message)
   function (carla_message msg)

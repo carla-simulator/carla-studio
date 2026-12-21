@@ -308,3 +308,37 @@ ADAS and active-safety demos for the regional safety-assessment catalogue. Backw
 - Manual mode hands the hero vehicle to Studio's own controls (keys, or a game controller or wheel where supported).
 - New `carla-studio adas-demo` command: `--list`, `--table`, `--variants`, `--run <id>`, `--run-variant <id>`,
   `--manual`, `--record`, `--index`.
+
+---
+
+## v1.8.0
+
+Continuous integration and versioned releases. Backward compatible, so a minor release.
+
+### CI and releases
+- GitHub Actions builds and tests Studio on Linux (Ubuntu 22.04 and 24.04, with LibCarla), macOS (standalone)
+  and Windows (with LibCarla), for every pull request and every push to `master`.
+- LibCarla comes from the latest stable CARLA release, 1.0 or newer.
+- A `vX.Y.Z` tag that matches the project version builds and publishes a Linux, a macOS and a Windows package.
+- `docs/BUILD.md` describes the runners, the tagging and the package formats.
+
+---
+
+## v1.9.0
+
+Optimized start, the home view as a console, sensor presets with assembly preview, and code generation.
+Backward compatible, so a minor release.
+
+### Start, drive and home window
+- CARLA starts headless by default; the chase view opens in the home box with keyboard driving ready.
+- Sense and Actuate open as side wings; the process table and the NET card read the system natively on
+  macOS, Linux and Windows.
+
+### Sensors and previews
+- Sensor presets modelled on real rigs, a separate Previews window, and a bandwidth bar that measures the link.
+- Assembly shows what each sensor sees, with all of its CARLA settings, and no longer blocks Start and Stop.
+
+### Code generation and citation
+- `carla-studio codegen`: the sensor rig as a CARLA Python script, a C++ LibCarla program and a
+  carla_ros_bridge `objects.json`, and a DBC file as C99 pack / unpack functions, from editable templates.
+- `CITATION.cff` cites CARLA Studio.
