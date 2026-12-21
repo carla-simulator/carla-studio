@@ -342,3 +342,12 @@ Backward compatible, so a minor release.
 - `carla-studio codegen`: the sensor rig as a CARLA Python script, a C++ LibCarla program and a
   carla_ros_bridge `objects.json`, and a DBC file as C99 pack / unpack functions, from editable templates.
 - `CITATION.cff` cites CARLA Studio.
+
+---
+
+## v1.10.0
+
+Project roadmap. No change to the application.
+
+### Roadmap
+- `ROADMAP.md` lists where the project stands and the open work items, ordered by area.
