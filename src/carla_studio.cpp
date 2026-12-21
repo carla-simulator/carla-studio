@@ -3991,7 +3991,11 @@ int main(int argc, char *argv[]) {
           const qint64 jiff  = f[13].toLongLong() + f[14].toLongLong();
           const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
           if (selfCpuPrevWallMs > 0 && nowMs > selfCpuPrevWallMs) {
+#ifdef Q_OS_WIN
+            const double hz = 100.0;   // not reached: there is no /proc to read
+#else
             const double hz = static_cast<double>(sysconf(_SC_CLK_TCK));
+#endif
             selfCpuPctEarly = static_cast<double>(jiff - selfCpuPrevJiffies) / hz
                               / (static_cast<double>(nowMs - selfCpuPrevWallMs) / 1000.0) * 100.0;
             selfCpuPctEarly = std::max(0.0, selfCpuPctEarly);
