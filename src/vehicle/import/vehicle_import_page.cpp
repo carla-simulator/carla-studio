@@ -1461,14 +1461,14 @@ void VehicleImportPage::on_drop() {
               socket.abort();
               return up;
             };
-            connect(poll, &QTimer::timeout, this, [=, this]() {
+            connect(poll, &QTimer::timeout, this, [=]() {
               ++*attempts;
               const bool up = probePort2000();
               if (up) {
                 poll->stop(); poll->deleteLater();
                 if (logL) logL->appendPlainText(QString("[%1]  CARLA simulator is up after %2 s - retrying spawn.")
                                                   .arg(stamp()).arg(*attempts * 2));
-                Q_UNUSED(QtConcurrent::run([=, this]() {
+                Q_UNUSED(QtConcurrent::run([=]() {
                   SpawnResult sr2;
                   try { sr2 = spawn_in_running_carla(mk, md); }
                   catch (...) { sr2.detail = "second-pass spawn threw"; }
