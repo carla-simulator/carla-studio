@@ -125,6 +125,23 @@ Sensor wiring, simulation control and process metrics hardening. Backward compat
 
 ---
 
+## v1.4.0
+
+Vehicle import build support: full-stack build path, a hardened mesh pipeline and Blender calibration. Backward compatible, so a minor release.
+
+### Vehicle import and build
+- Full-stack build path: `CARLA_DIR` and `UNREAL_DIR` go through CMake to a build that includes the
+  Unreal Editor dependency next to the standalone Studio binary; both resolve to absolute paths.
+- Robust OBJ loader (degenerate faces, negative indices, missing UV / normals), smooth normals from
+  Blender exports preserved through the import pipeline, and per-asset mesh diagnostics (vertex and
+  face counts, malformed faces, AABB).
+- `blender_calibration`: drives a Blender subprocess to apply wheel positions, suspension geometry and
+  axle offsets exported from Studio back into the source `.blend`.
+- C++17 / C++20 clean-ups across the vehicle import module; the test runner strips
+  `--update-documentation` before QTest sees it.
+
+---
+
 ## Roadmap
 
 Tabs shipped in this release as deliberate skeletons - toggleable via

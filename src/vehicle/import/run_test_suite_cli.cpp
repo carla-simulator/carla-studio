@@ -10,8 +10,11 @@
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
+#include <QByteArray>
 #include <QTimer>
 #include <QtTest/QtTest>
+
+#include <vector>
 
 extern void runCliPipelineTests(int argc, char **argv, int &exit_code);
 extern void runGuiMatrixTests(int argc, char **argv, int &exit_code);
@@ -94,17 +97,19 @@ int main(int argc, char *argv[]) {
 
     const QStringList args = app.arguments();
     const bool updateDocs = args.contains("--update-documentation");
-
-    // Strip --update-documentation so QTest::qExec never sees it.
-    std::vector<std::string> filteredStorage;
-    std::vector<char *>      filteredArgv;
-    for (int i = 0; i < argc; ++i) {
-        if (QLatin1String(argv[i]) != QLatin1String("--update-documentation")) {
-            filteredStorage.push_back(argv[i]);
-            filteredArgv.push_back(filteredStorage.back().data());
+    std::vector<QByteArray> testArgStorage;
+    testArgStorage.reserve(static_cast<size_t>(args.size()));
+    for (const QString &arg : args) {
+        if (arg != "--update-documentation") {
+            testArgStorage.push_back(arg.toLocal8Bit());
         }
     }
-    int filteredArgc = static_cast<int>(filteredArgv.size());
+    std::vector<char *> testArgv;
+    testArgv.reserve(testArgStorage.size());
+    for (QByteArray &arg : testArgStorage) {
+        testArgv.push_back(arg.data());
+    }
+    const int testArgc = static_cast<int>(testArgv.size());
 
     const QString display = qEnvironmentVariable("DISPLAY", ":0");
     QTextStream(stdout) << "[test-suite] DISPLAY=" << display << "\n";
@@ -126,11 +131,11 @@ int main(int argc, char *argv[]) {
     int exit_code = 0;
 
     QTextStream(stdout) << "\n=== CLI pipeline tests ===\n";
-    runCliPipelineTests(filteredArgc, filteredArgv.data(), exit_code);
+    runCliPipelineTests(testArgc, testArgv.data(), exit_code);
 
     int gui_code = 0;
     QTextStream(stdout) << "\n=== GUI matrix tests ===\n";
-    runGuiMatrixTests(filteredArgc, filteredArgv.data(), gui_code);
+    runGuiMatrixTests(testArgc, testArgv.data(), gui_code);
     exit_code |= gui_code;
 
     if (updateDocs) {
@@ -138,7 +143,12 @@ int main(int argc, char *argv[]) {
             QTextStream(stdout) << "[test-suite] skipping --update-documentation (GUI tests did not pass)\n";
         } else {
             const QString screenshotsDir = repoRoot + "/docs/usage/tabs";
-            const bool captured = captureScreenshots(bin_dir + "/carla-studio",
+#ifdef CARLA_STUDIO_BINARY_PATH
+            const QString studioBin = QStringLiteral(CARLA_STUDIO_BINARY_PATH);
+#else
+            const QString studioBin = bin_dir + "/carla-studio";
+#endif
+            const bool captured = captureScreenshots(studioBin,
                                                      screenshotsDir, display);
             if (captured) {
                 patchUsageMd(repoRoot + "/docs/USAGE.md", screenshotsDir, repoRoot);
