@@ -12,6 +12,7 @@
 #include <QString>
 #include <QStringList>
 #include <QTextStream>
+#include <QSet>
 
 #if !defined(Q_OS_WIN)
 
