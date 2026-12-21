@@ -132,8 +132,11 @@
 #include <csignal>
 #include <cerrno>
 #include <cstring>
+#ifndef Q_OS_WIN
 #include <pthread.h>
 #include <execinfo.h>
+#endif
+#include <QElapsedTimer>
 #include <atomic>
 
 // ── SparklineWidget ──────────────────────────────────────────────────────────
@@ -1465,12 +1468,14 @@ int main(int argc, char *argv[]) {
       }
     }
 
+#ifndef Q_OS_WIN
     // Print backtrace to identify the call site.
     void *frames[64];
     int nframes = backtrace(frames, 64);
     std::fprintf(stderr, "[carla-studio] terminate: backtrace (%d frames):\n", nframes);
     backtrace_symbols_fd(frames, nframes, 2 /*stderr*/);
     std::fflush(stderr);
+#endif
 
     // If the uncaught exception is on a libcarla background thread (not the
     // Qt event-loop thread), exit just that thread so the UI keeps running.
@@ -1481,6 +1486,7 @@ int main(int argc, char *argv[]) {
         (int)onQtThread, exType.c_str(), exWhat.c_str());
     std::fflush(stderr);
 
+#ifndef Q_OS_WIN
     if (!onQtThread) {
       std::fprintf(stderr,
         "[carla-studio] WARNING: uncaught exception on libcarla background thread"
@@ -1503,6 +1509,9 @@ int main(int argc, char *argv[]) {
       pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, nullptr);
       while (true) ::pause(); // cancelled by killer thread above
     }
+#else
+    (void)onQtThread;   // no per-thread cancellation on Windows: the process exits
+#endif
 
     // On the Qt main thread we cannot recover — exit the whole process.
     std::fprintf(stderr,
@@ -11741,7 +11750,7 @@ int main(int argc, char *argv[]) {
       }
       if (QLabel *tsLbl = previewTsLabels.value(name, nullptr))
         tsLbl->setText(QStringLiteral("Updated: ") +
-          QDateTime::fromMSecsSinceEpoch(now, Qt::LocalTime)
+          QDateTime::fromMSecsSinceEpoch(now)
             .toString(QStringLiteral("HH:mm:ss.zzz")));
     }, Qt::QueuedConnection);
   };
@@ -11775,7 +11784,7 @@ int main(int argc, char *argv[]) {
       updatePreviewBandwidth(name, payloadBytes);
       if (QLabel *tsLbl = previewTsLabels.value(name, nullptr))
         tsLbl->setText(QStringLiteral("Updated: ") +
-          QDateTime::fromMSecsSinceEpoch(now, Qt::LocalTime)
+          QDateTime::fromMSecsSinceEpoch(now)
             .toString(QStringLiteral("HH:mm:ss.zzz")));
 
       if (capturePreviewImagesEnabled) {
@@ -13485,7 +13494,7 @@ int main(int argc, char *argv[]) {
 
         // Directional sensors expand to N named instances.
         const QStringList dirs = kDirectionalSensors.value(name);
-        const int spawnCount = dirs.isEmpty() ? counts[i] : std::min(counts[i], dirs.size());
+        const int spawnCount = dirs.isEmpty() ? counts[i] : std::min(counts[i], static_cast<int>(dirs.size()));
 
         for (int k = 0; k < spawnCount; ++k) {
           // For directional sensors use the kth direction name; else use the base name.
