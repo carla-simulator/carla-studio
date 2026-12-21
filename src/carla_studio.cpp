@@ -76,7 +76,9 @@
 #include <chrono>
 #include <thread>
 #include <QPalette>
+#include <QPointer>
 #include <QStyleFactory>
+#include <QStyleHints>
 #include <QImage>
 #include <QPixmap>
 #include <QMetaObject>
@@ -98,6 +100,7 @@
 #include <QDropEvent>
 #include <QClipboard>
 #include <QProcessEnvironment>
+#include <QTcpSocket>
 #include <QToolButton>
 #include <QStyledItemDelegate>
 #include <QButtonGroup>
@@ -307,6 +310,13 @@ private:
 #include <arpa/inet.h>
 #include <sys/select.h>
 #include <sys/ioctl.h>
+#include <unistd.h>
+#endif
+
+#if defined(__APPLE__)
+#include <ctime>
+#include <execinfo.h>
+#include <fcntl.h>
 #include <unistd.h>
 #endif
 
@@ -973,6 +983,7 @@ private:
   std::function<void(int, bool)> callback_;
 };
 
+#if defined(Q_OS_LINUX) || defined(__APPLE__)
 static void carla_studio_signal_trace(int sig) {
   void *frames[64];
   const int n = backtrace(frames, 64);
@@ -990,6 +1001,7 @@ static void carla_studio_signal_trace(int sig) {
   std::signal(sig, SIG_DFL);
   std::raise(sig);
 }
+#endif
 
 namespace {
 
@@ -1268,6 +1280,29 @@ bool dispatchSubcommand(int argc, char *argv[]) {
   else if (sub == "camera-test")             std::exit(carla_cli_camera_test_main(sub_argc, sub_argv.data()));
   else if (sub == "stack")                   std::exit(carla_cli_stack_main(sub_argc, sub_argv.data()));
   else if (sub == "run-test-suite") {
+#if defined(Q_OS_WIN)
+    const QString suitePath =
+        QFileInfo(QString::fromLocal8Bit(argv[0])).absolutePath()
+        + "/carla-studio-test-suite.exe";
+    QStringList testArgs;
+    for (int i = 1; i < sub_argc; ++i)
+      testArgs.push_back(QString::fromLocal8Bit(sub_argv[static_cast<size_t>(i)]));
+    QProcess testSuite;
+    testSuite.start(suitePath, testArgs);
+    if (!testSuite.waitForStarted()) {
+      QTextStream(stderr) << "carla-studio: failed to start test suite '"
+                          << suitePath << "': " << testSuite.errorString() << "\n";
+      std::_Exit(127);
+    }
+    if (!testSuite.waitForFinished(-1)) {
+      QTextStream(stderr) << "carla-studio: test suite failed: "
+                          << testSuite.errorString() << "\n";
+      std::_Exit(126);
+    }
+    std::exit(testSuite.exitStatus() == QProcess::NormalExit
+                  ? testSuite.exitCode()
+                  : 128);
+#else
     char selfPath[4096] = {0};
     const ssize_t n = ::readlink("/proc/self/exe", selfPath, sizeof(selfPath) - 1);
     std::string dir = (n > 0) ? (selfPath[n] = '\0', std::string(selfPath)) : std::string(".");
@@ -1278,6 +1313,7 @@ bool dispatchSubcommand(int argc, char *argv[]) {
     std::fprintf(stderr, "carla-studio: failed to exec test suite '%s': %s\n",
                  fullPath.c_str(), std::strerror(errno));
     std::_Exit(126);
+#endif
   }
   else if (sub == "help" || sub == "--help" || sub == "-h") {
     std::printf(
@@ -1454,9 +1490,11 @@ int main(int argc, char *argv[]) {
 
   const GuiLaunchOverrides guiOverrides = parseGuiLaunchOverrides(argc, argv);
 
+#if defined(Q_OS_LINUX) || defined(__APPLE__)
   for (int s : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) {
     std::signal(s, carla_studio_signal_trace);
   }
+#endif
 
   std::set_terminate([]() {
     // Guard against recursive terminate (e.g. from pthread_exit unwinding).
@@ -2654,7 +2692,7 @@ int main(int argc, char *argv[]) {
       bool ok = false;
       const qint64 pid = token.trimmed().toLongLong(&ok);
       if (ok && isStudioStartedTree(pid)) {
-        rememberPid(pid);
+        rememberStartedPid(pid);   // on Linux the simulator is a child of CarlaUnreal.sh
       }
     }
   };
@@ -4915,18 +4953,11 @@ int main(int argc, char *argv[]) {
                 << "\")\n";
 
       auto tcpOpen = [&hostStr, port]() -> bool {
-        int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (fd < 0) return false;
-        ::fcntl(fd, F_SETFL, O_NONBLOCK);
-        struct sockaddr_in sa{};
-        sa.sin_family = AF_INET;
-        sa.sin_port = htons(static_cast<uint16_t>(port));
-        ::inet_pton(AF_INET, hostStr.c_str(), &sa.sin_addr);
-        ::connect(fd, reinterpret_cast<sockaddr *>(&sa), sizeof(sa));
-        fd_set ws; FD_ZERO(&ws); FD_SET(fd, &ws);
-        struct timeval tv{0, 100'000};
-        const bool open = ::select(fd + 1, nullptr, &ws, nullptr, &tv) == 1;
-        ::close(fd);
+        QTcpSocket socket;
+        socket.connectToHost(QString::fromStdString(hostStr),
+                             static_cast<quint16>(port));
+        const bool open = socket.waitForConnected(100);
+        socket.abort();
         return open;
       };
 
@@ -14668,9 +14699,10 @@ int main(int argc, char *argv[]) {
           std::iota(idx.begin(), idx.end(), 0);
           std::shuffle(idx.begin(), idx.end(), rng);
 
-          const int target = std::min<int>(wantVehicles, int(idx.size()));
+          const size_t target = std::min(
+              static_cast<size_t>(std::max(0, wantVehicles)), idx.size());
           std::uniform_int_distribution<size_t> bpDist(0, vehicleBps->size() - 1);
-          for (int i = 0; i < target; ++i) {
+          for (size_t i = 0; i < target; ++i) {
             auto bp = vehicleBps->at(bpDist(rng));
             if (bp.ContainsAttribute("color")) {
               const auto colorAttr = bp.GetAttribute("color");
