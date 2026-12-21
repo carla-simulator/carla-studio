@@ -203,7 +203,7 @@ static QRgb bilinearRgb(const QImage &img, double u, double v) {
 
 // The fisheye look every preview of a fisheye sensor uses (tiles and Assembly's Quick preview):
 // a Kannala-Brandt remap of a rectilinear frame taken at sourceFovDeg.
-static QImage applyKannalaBrandt(const QImage &src, double sourceFovDeg) {
+[[maybe_unused]] static QImage applyKannalaBrandt(const QImage &src, double sourceFovDeg) {
   const int w = src.width();
   const int h = src.height();
   if (w <= 2 || h <= 2) return src;
@@ -427,7 +427,7 @@ static QList<SensorAttrSpec> sensorAttributeSpecs(const QString &sensor) {
 
 // The Sense sensor a preview tile belongs to (its Sensor Characteristics apply to the tile); empty for
 // the ego views, which are not sensors of the rig.
-static QString senseSensorForTile(const QString &tile) {
+[[maybe_unused]] static QString senseSensorForTile(const QString &tile) {
   if (tile.startsWith(QLatin1String("Camera ")) && tile != QLatin1String("Camera Cabin")) return QStringLiteral("RGB");
   if (tile.startsWith(QLatin1String("Fisheye"))) return QStringLiteral("Fisheye");
   if (tile.startsWith(QLatin1String("Sonar")) || tile == QLatin1String("Ultrasonic Ring")) return QStringLiteral("Sonar");
@@ -3406,7 +3406,7 @@ int main(int argc, char *argv[]) {
       bool ok = false;
       const qint64 pid = token.trimmed().toLongLong(&ok);
       if (ok && isStudioStartedTree(pid)) {
-        rememberPid(pid);
+        rememberStartedPid(pid);   // on Linux the simulator is a child of CarlaUnreal.sh
       }
     }
   };
@@ -4742,11 +4742,11 @@ int main(int argc, char *argv[]) {
         }
         netTitleLabel->setText(QStringLiteral("NET"));
         const qint64 now = QDateTime::currentMSecsSinceEpoch();
-        const qint64 rx = qint64(ls.rxBytes), tx = qint64(ls.txBytes);
-        if (netRxPrev >= 0 && now > netTimePrev && rx >= netRxPrev && tx >= netTxPrev) {
+        const qint64 rxNow = qint64(ls.rxBytes), txNow = qint64(ls.txBytes);
+        if (netRxPrev >= 0 && now > netTimePrev && rxNow >= netRxPrev && txNow >= netTxPrev) {
           const double dt = double(now - netTimePrev) / 1000.0;
-          const double rxMBs = double(rx - netRxPrev) / dt / 1e6;
-          const double txMBs = double(tx - netTxPrev) / dt / 1e6;
+          const double rxMBs = double(rxNow - netRxPrev) / dt / 1e6;
+          const double txMBs = double(txNow - netTxPrev) / dt / 1e6;
           // Bars against the link; loopback has none, so against 1 Gbps as the preview bar is.
           const double linkMBs = double(ls.speedMbps > 0 ? ls.speedMbps : 1000) / 8.0;
           const double rxPct = std::min(100.0, rxMBs / linkMBs * 100.0);
@@ -4763,16 +4763,16 @@ int main(int argc, char *argv[]) {
           cardBarColor(netRxBar, rxPct, "#00BCD4");
           cardBarColor(netTxBar, txPct, "#26C6DA");
           netSparkline->addSample(std::max(rxPct, txPct));
-          netTotalRxBytes += rx - netRxPrev;
-          netTotalTxBytes += tx - netTxPrev;
+          netTotalRxBytes += rxNow - netRxPrev;
+          netTotalTxBytes += txNow - netTxPrev;
           auto fmtTotal = [](qint64 b) -> QString {
             if (b < 1024LL * 1024 * 100) return QString("%1 MB").arg(b / (1024 * 1024));
             return QString("%1 GB").arg(double(b) / 1024.0 / 1024.0 / 1024.0, 0, 'f', 2);
           };
           netTotalLabel->setText(QString("↓%1  ↑%2").arg(fmtTotal(netTotalRxBytes), fmtTotal(netTotalTxBytes)));
         }
-        netRxPrev = rx;
-        netTxPrev = tx;
+        netRxPrev = rxNow;
+        netTxPrev = txNow;
         netTimePrev = now;
       }
     }
@@ -12363,8 +12363,8 @@ int main(int argc, char *argv[]) {
     });
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
 
-    QSpinBox *qpImgW = nullptr, *qpImgH = nullptr;   // camera resolution and field of view, for the Quick preview
-    QDoubleSpinBox *qpFov = nullptr;
+    [[maybe_unused]] QSpinBox *qpImgW = nullptr, *qpImgH = nullptr;   // camera resolution and field of view, for the Quick preview
+    [[maybe_unused]] QDoubleSpinBox *qpFov = nullptr;
     if (isCameraSensorName(sensor_name)) {
       CameraOptics optics = cameraOpticsByName.value(sensor_name, CameraOptics{});
 
@@ -20058,10 +20058,14 @@ int main(int argc, char *argv[]) {
         QApplication::processEvents();
 
         QTimer::singleShot(600, &window, [captureOutDir, w = &window]() {
-          QWidget *modal = QApplication::activeModalWidget();
-          if (!modal || modal == w) return;
-          modal->grab().save(captureOutDir + "/dialog-sensor-assembly.png", "PNG");
-          modal->close();
+          // Assembly is not modal, so look it up as a child of the window; openSensorConfigDialog
+          // does not return until it is closed.
+          const QList<QDialog *> dialogs = w->findChildren<QDialog *>();
+          for (QDialog *d : dialogs) {
+            if (!d->isVisible() || !d->windowTitle().startsWith("Calibration View")) continue;
+            d->grab().save(captureOutDir + "/dialog-sensor-assembly.png", "PNG");
+            d->close();
+          }
         });
         openSensorConfigDialog("Fisheye");
 

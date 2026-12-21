@@ -83,13 +83,13 @@ static bool ask(const QString &question) {
     return buf[0] != 'n' && buf[0] != 'N';
 }
 
+#ifdef Q_OS_MACOS
 static void wait_enter(const QString &what) {
     if (g_yes || !isatty(0)) return;
     out() << "[setup] " << what << "  Press Enter to continue. "; out().flush();
     char buf[16]; (void)!fgets(buf, sizeof buf, stdin);
 }
 
-#ifdef Q_OS_MACOS
 // Everything a Mac needs before CARLA can be built: Xcode, Homebrew, Rosetta (Unreal's build
 // tool ships an Intel-only protoc), then the brew packages. Returns false if the user declines
 // or a step fails; each step says what to do by hand.
