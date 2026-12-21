@@ -12,6 +12,8 @@
 
 #include <algorithm>
 
+#if !defined(Q_OS_WIN)
+
 #include <csignal>
 #include <sys/types.h>
 
@@ -238,3 +240,13 @@ int carla_cli_stop_main(int argc, char **argv) {
     if (full) stopStack();
     return 0;
 }
+
+#else
+
+int carla_cli_stop_main(int argc, char **argv) {
+    QCoreApplication app(argc, argv);
+    QTextStream(stderr) << "stop is not supported on Windows.\n";
+    return 2;
+}
+
+#endif

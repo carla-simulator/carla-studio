@@ -212,19 +212,27 @@ private slots:
   }
 
   void resource_fit_detect_cpu_non_zero() {
+#if defined(__linux__)
     QString model;
     int logical = 0;
     int physical = 0;
     carla_studio::utils::detail::detect_cpu(&model, &logical, &physical);
     QVERIFY2(logical > 0,  qPrintable(QString("logical=%1").arg(logical)));
     QVERIFY2(physical > 0, qPrintable(QString("physical=%1").arg(physical)));
+#else
+    QSKIP("CPU detection currently reads Linux procfs");
+#endif
   }
 
   void resource_fit_detect_ram_non_zero() {
+#if defined(__linux__)
     std::int64_t total = 0;
     std::int64_t free = 0;
     carla_studio::utils::detail::detect_ram(&total, &free);
     QVERIFY2(total > 0, qPrintable(QString("ram total bytes=%1").arg(total)));
+#else
+    QSKIP("RAM detection currently reads Linux procfs");
+#endif
   }
 
   // --- CARLA_ROOT may be the macOS .app itself -----------------------------------------------
