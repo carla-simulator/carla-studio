@@ -321,3 +321,24 @@ Continuous integration and versioned releases. Backward compatible, so a minor r
 - LibCarla comes from the latest stable CARLA release, 1.0 or newer.
 - A `vX.Y.Z` tag that matches the project version builds and publishes a Linux, a macOS and a Windows package.
 - `docs/BUILD.md` describes the runners, the tagging and the package formats.
+
+---
+
+## v1.9.0
+
+Optimized start, the home view as a console, sensor presets with assembly preview, and code generation.
+Backward compatible, so a minor release.
+
+### Start, drive and home window
+- CARLA starts headless by default; the chase view opens in the home box with keyboard driving ready.
+- Sense and Actuate open as side wings; the process table and the NET card read the system natively on
+  macOS, Linux and Windows.
+
+### Sensors and previews
+- Sensor presets modelled on real rigs, a separate Previews window, and a bandwidth bar that measures the link.
+- Assembly shows what each sensor sees, with all of its CARLA settings, and no longer blocks Start and Stop.
+
+### Code generation and citation
+- `carla-studio codegen`: the sensor rig as a CARLA Python script, a C++ LibCarla program and a
+  carla_ros_bridge `objects.json`, and a DBC file as C99 pack / unpack functions, from editable templates.
+- `CITATION.cff` cites CARLA Studio.
