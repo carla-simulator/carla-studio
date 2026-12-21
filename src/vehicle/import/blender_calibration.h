@@ -21,19 +21,22 @@ struct BlenderCalibrationResult {
 };
 
 // Render calibration views (top / side / front / perspective) for a vehicle
-// mesh using Blender in headless/batch mode. Wheel positions are in CARLA cm
-// (X=lateral, Y=forward, Z=up). Returns false if blender is not found or
-// rendering fails.
+// mesh using Blender in headless/batch mode. Images only: the mesh file is not
+// modified. Wheel positions are in cm in the mesh's own axes (Z up).
+// scale_to_cm is centimetres per mesh unit. ok is false if blender is not found
+// or rendering fails.
 //
 // Order of wheel_xyz_cm: FL x,y,z  FR x,y,z  RL x,y,z  RR x,y,z
 BlenderCalibrationResult render_calibration_with_blender(
     const QString &mesh_path,
     const std::array<float, 12> &wheel_xyz_cm,
-    const QString &out_dir);
+    const QString &out_dir,
+    float scale_to_cm = 1.0f);
 
 // Convenience overload: no wheel positions (shows mesh only).
 BlenderCalibrationResult render_calibration_with_blender(
     const QString &mesh_path,
-    const QString &out_dir);
+    const QString &out_dir,
+    float scale_to_cm = 1.0f);
 
 }

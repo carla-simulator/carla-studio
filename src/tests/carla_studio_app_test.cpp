@@ -1055,6 +1055,62 @@ private slots:
     QVERIFY(mr.reason.contains("would not be drivable"));
   }
 
+  void mesh_analysis_scale_keeps_large_vehicles_large() {
+    using namespace carla_studio::vehicle_import;
+    QCOMPARE(detect_scale_to_cm_from_extent(4.5f),     100.0f);
+    QCOMPARE(detect_scale_to_cm_from_extent(12.0f),    100.0f);   // a 12 m bus in metres
+    QCOMPARE(detect_scale_to_cm_from_extent(1200.0f),  1.0f);     // the same in centimetres
+    QCOMPARE(detect_scale_to_cm_from_extent(12000.0f), 0.1f);     // and in millimetres
+    QCOMPARE(detect_scale_to_cm_from_extent(450.0f),   1.0f);
+    QCOMPARE(detect_scale_to_cm_from_extent(4500.0f),  0.1f);
+  }
+
+  static QString writeObjFile(const QTemporaryDir &dir, const char *name, const char *text) {
+    const QString p = dir.filePath(name);
+    QFile f(p);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(text);
+    return p;
+  }
+
+  void mesh_geometry_keeps_obj_corner_normals() {
+    using namespace carla_studio::vehicle_import;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // two faces folded along an edge, each with its own flat normal
+    const MeshGeometry g = load_mesh_geometry_obj(writeObjFile(dir, "fold.obj",
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvn 0 0 1\nvn 0 1 0\n"
+        "f 1//1 2//1 3//1\nf 1//2 4//2 2//2\n"));
+    QVERIFY(g.valid);
+    QCOMPARE(g.vertex_count(), 4);                    // vertices stay shared
+    QVERIFY(g.has_corner_normals());
+    QCOMPARE(g.corner_normals[2], 1.0f);              // vertex 1 in the first face: +Z
+    QCOMPARE(g.corner_normals[3 * 3 + 1], 1.0f);      // vertex 1 in the second face: +Y
+
+    const MeshGeometry plain = load_mesh_geometry_obj(writeObjFile(dir, "plain.obj",
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"));
+    QVERIFY(plain.has_normals());
+    QVERIFY(!plain.has_corner_normals());
+  }
+
+  void obj_normals_follow_their_vertices() {
+    using namespace carla_studio::vehicle_import;
+    QCOMPARE(transform_obj_normal_line("vn 1 0 0", {0, 1, 2}, {-1.0, 1.0, 1.0}),
+             QString("vn -1.000000 0.000000 0.000000"));
+    QCOMPARE(transform_obj_normal_line("v 1 0 0", {1, 0, 2}, {1.0, 1.0, 1.0}), QString("v 1 0 0"));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // longer in Y than X, so the sanitizer swaps the two axes
+    const SanitizeReport rep = sanitize_obj(writeObjFile(dir, "long_y.obj",
+        "v 0 0 0\nv 1 0 0\nv 0 3 0\nvn 1 0 0\nf 1//1 2//1 3//1\n"), 0.0f);
+    QVERIFY(rep.ok);
+    QVERIFY(rep.swap_xy);
+    QFile out(rep.output_path);
+    QVERIFY(out.open(QIODevice::ReadOnly | QIODevice::Text));
+    QVERIFY(out.readAll().contains("vn 0.000000 1.000000 0.000000"));
+    out.remove();
+  }
+
   void mesh_analysis_body_only_no_wheels() {
     using namespace carla_studio::vehicle_import;
     QTemporaryDir dir;
