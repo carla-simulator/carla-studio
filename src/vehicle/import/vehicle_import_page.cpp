@@ -35,6 +35,7 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QGroupBox>
+#include <QHostAddress>
 #include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -51,9 +52,7 @@
 #include <QStandardPaths>
 #include <QTime>
 #include <QTimer>
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
+#include <QTcpSocket>
 #include <QVBoxLayout>
 #include <QtConcurrent/QtConcurrent>
 #include <algorithm>
@@ -1056,7 +1055,7 @@ void VehicleImportPage::on_import() {
       progressPtr->setRange(0, 0);
       progressPtr->setFormat("importing in UE Editor…");
     }
-    Q_UNUSED(QtConcurrent::run([=, this]() {
+    auto importTask = QtConcurrent::run([=, this]() {
       const QString response = send_json(spec);
       QMetaObject::invokeMethod(qApp, [=, this]() {
         if (!log_ptr) return;
@@ -1117,7 +1116,8 @@ void VehicleImportPage::on_import() {
           log_ptr->appendPlainText(QString("[%1]  Failed: %2").arg(stamp(), err));
         }
       }, Qt::QueuedConnection);
-    }));
+    });
+    Q_UNUSED(importTask);
   };
 
   const QString uprojectEarly = resolved_uproject();
@@ -1243,7 +1243,7 @@ void VehicleImportPage::on_import() {
   const qint64 launchedPid = pid;
   auto *poll = new QTimer(this);
   poll->setInterval(1000);
-  connect(poll, &QTimer::timeout, this, [=, this]() {
+  connect(poll, &QTimer::timeout, this, [=]() {
     ++*attempts;
     if (probe_importer_port()) {
       poll->stop(); poll->deleteLater();
@@ -1318,7 +1318,7 @@ void VehicleImportPage::on_drop() {
   const QString            model     = reg.model;
 
   QPointer<QProgressBar> progPtr = m_progress;
-  Q_UNUSED(QtConcurrent::run([=, this]() {
+  auto driveTask = QtConcurrent::run([=, this]() {
     RegisterResult rr;
     DeployResult   dr;
     SpawnResult    sr;
@@ -1455,14 +1455,10 @@ void VehicleImportPage::on_drop() {
             const QString            mk   = make;
             const QString            md   = model;
             auto probePort2000 = []() {
-              int s = ::socket(AF_INET, SOCK_STREAM, 0);
-              if (s < 0) return false;
-              sockaddr_in addr{};
-              addr.sin_family = AF_INET;
-              addr.sin_port   = htons(2000);
-              ::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr);
-              const bool up = ::connect(s, (sockaddr*)&addr, sizeof(addr)) == 0;
-              ::close(s);
+              QTcpSocket socket;
+              socket.connectToHost(QHostAddress::LocalHost, quint16{2000});
+              const bool up = socket.waitForConnected(250);
+              socket.abort();
               return up;
             };
             connect(poll, &QTimer::timeout, this, [=, this]() {
@@ -1476,7 +1472,7 @@ void VehicleImportPage::on_drop() {
                   SpawnResult sr2;
                   try { sr2 = spawn_in_running_carla(mk, md); }
                   catch (...) { sr2.detail = "second-pass spawn threw"; }
-                  QMetaObject::invokeMethod(qApp, [=, this]() {
+                  QMetaObject::invokeMethod(qApp, [=]() {
                     if (logL) logL->appendPlainText(QString("[%1]  Retry spawn: %2 - %3")
                                                       .arg(stamp())
                                                       .arg(sr2.kind == SpawnResult::Kind::Spawned ? "OK" : "FAIL")
@@ -1538,7 +1534,8 @@ void VehicleImportPage::on_drop() {
           break;
       }
     }, Qt::QueuedConnection);
-  }));
+  });
+  Q_UNUSED(driveTask);
 }
 
 void VehicleImportPage::on_export() {
@@ -1567,7 +1564,7 @@ void VehicleImportPage::on_export() {
   QPointer<QPlainTextEdit> log_ptr  = m_log;
   const QString            engineRoot = qEnvironmentVariable("CARLA_UNREAL_ENGINE_PATH");
 
-  Q_UNUSED(QtConcurrent::run([=, this]() {
+  auto exportTask = QtConcurrent::run([=, this]() {
     DeployResult dr;
     QString unhandled;
     try {
@@ -1629,7 +1626,8 @@ void VehicleImportPage::on_export() {
         log_ptr->appendPlainText(QString("[%1]  Export: zip failed - %2").arg(stamp(), zipDetail));
       }
     }, Qt::QueuedConnection);
-  }));
+  });
+  Q_UNUSED(exportTask);
 }
 
 }

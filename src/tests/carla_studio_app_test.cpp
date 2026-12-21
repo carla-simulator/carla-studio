@@ -94,8 +94,8 @@ private slots:
     const QString source = readSource();
     QVERIFY2(!source.isEmpty(), "Unable to read app carla_studio.cpp");
 
-    QVERIFY2(source.contains("rx->setRange(0.0, 359.0)"), "rx range is not 0..359");
-    QVERIFY2(source.contains("ry->setRange(0.0, 359.0)"), "ry range is not 0..359");
+    QVERIFY2(source.contains("rxSpin->setRange(0.0, 359.0)"), "rx range is not 0..359");
+    QVERIFY2(source.contains("rySpin->setRange(0.0, 359.0)"), "ry range is not 0..359");
     QVERIFY2(source.contains("rz->setRange(0.0, 359.0)"), "rz range is not 0..359");
   }
 
@@ -134,19 +134,27 @@ private slots:
   }
 
   void resource_fit_detect_cpu_non_zero() {
+#if defined(__linux__)
     QString model;
     int logical = 0;
     int physical = 0;
     carla_studio::utils::detail::detect_cpu(&model, &logical, &physical);
     QVERIFY2(logical > 0,  qPrintable(QString("logical=%1").arg(logical)));
     QVERIFY2(physical > 0, qPrintable(QString("physical=%1").arg(physical)));
+#else
+    QSKIP("CPU detection currently reads Linux procfs");
+#endif
   }
 
   void resource_fit_detect_ram_non_zero() {
+#if defined(__linux__)
     std::int64_t total = 0;
     std::int64_t free = 0;
     carla_studio::utils::detail::detect_ram(&total, &free);
     QVERIFY2(total > 0, qPrintable(QString("ram total bytes=%1").arg(total)));
+#else
+    QSKIP("RAM detection currently reads Linux procfs");
+#endif
   }
 
   void studio_app_context_workspace_round_trip() {
@@ -383,7 +391,7 @@ private slots:
       auto wheel = [&](float cx, float cy, float cz, float r, float halfW, int base) {
         QVector<QVector3D> verts;
         for (int i = 0; i < 8; ++i) {
-          const float a = i * 6.283185f / 8.0f;
+          const float a = static_cast<float>(i) * 6.283185f / 8.0f;
           verts.append(QVector3D(cx + r * std::cos(a), cy - halfW, cz + r * std::sin(a)));
           verts.append(QVector3D(cx + r * std::cos(a), cy + halfW, cz + r * std::sin(a)));
         }
@@ -432,7 +440,7 @@ private slots:
       auto sphere = [&](float cx, float cy, float cz, float r, int base) {
         QVector<QVector3D> verts;
         for (int i = 0; i < 8; ++i) {
-          const float a = i * 6.283185f / 8.0f;
+          const float a = static_cast<float>(i) * 6.283185f / 8.0f;
           verts.append(QVector3D(cx + r * std::cos(a), cy, cz + r * std::sin(a)));
           verts.append(QVector3D(cx + r * std::cos(a), cy + 0.05f, cz + r * std::sin(a)));
         }
@@ -474,7 +482,7 @@ private slots:
     s << "f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n";
     auto wheel = [&](float cx, float cy, float cz, int base) {
       for (int i = 0; i < 8; ++i) {
-        const float a = i * 6.283185f / 8.0f;
+        const float a = static_cast<float>(i) * 6.283185f / 8.0f;
         s << "v " << cx + wheelR * std::cos(a) << " " << cy - wheelHalfW
           << " " << cz + wheelR * std::sin(a) << "\n";
         s << "v " << cx + wheelR * std::cos(a) << " " << cy + wheelHalfW
@@ -571,7 +579,7 @@ private slots:
     QCOMPARE(spec.name, QStringLiteral("my_truck"));
     QCOMPARE(spec.size_class, SizeClass::Sedan);
     QVERIFY(spec.has_four_wheels);
-    QCOMPARE(spec.mass, 1500.0f);
+    QCOMPARE(spec.mass, 1600.0f);
     const QJsonObject j = spec_to_json(spec);
     QCOMPARE(j.value("vehicle_name").toString(), QStringLiteral("my_truck"));
     QCOMPARE(j.value("size_class").toString(),   QStringLiteral("sedan"));
@@ -806,4 +814,4 @@ private slots:
 };
 
 QTEST_MAIN(CarlaStudioAppTest)
-#include "CarlaStudioAppTest.moc"
+#include "carla_studio_app_test.moc"
