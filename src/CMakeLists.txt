@@ -319,6 +319,7 @@ add_library (
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_aabb.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_analysis.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_geometry.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/blender_calibration.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/name_sanitizer.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/spec_applicator.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/vehicle_spec.cpp

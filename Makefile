@@ -153,18 +153,15 @@ all: $(BUILD)/CMakeCache.txt
 app: $(BUILD)/CMakeCache.txt
 	cmake --build "$(BUILD)" --target carla-studio -j$(JOBS)
 
-ifdef UNREAL_DIR
-_CARLA_SIM_ROOT := $(shell find "$(_CARLA_BUILD)/Package" -maxdepth 2 \
-  \( -name "CarlaUnreal-Linux-Shipping" -o -name "CarlaUnreal.sh" \
-     -o -name "CarlaUE5.sh" -o -name "CarlaUE4.sh" \) \
-  -printf '%h\n' 2>/dev/null | head -1)
-endif
-
 test: $(BUILD)/CMakeCache.txt
 	cmake --build "$(BUILD)" --target carla-studio -j$(JOBS)
 	cmake --build "$(BUILD)" --target test-suite   -j$(JOBS)
-ifdef _CARLA_SIM_ROOT
-	CARLA_SIM_ROOT="$(_CARLA_SIM_ROOT)" "$(BUILD)/carla-studio-test-suite$(_EXT)" --update-documentation
+ifdef UNREAL_DIR
+	@# looked up here, not while make parses the file: on a clean build the package did not exist then
+	@sim_root="$$(find "$(_CARLA_BUILD)/Package" -maxdepth 2 \( -name "CarlaUnreal-Linux-Shipping" \
+	    -o -name "CarlaUnreal.sh" -o -name "CarlaUE5.sh" -o -name "CarlaUE4.sh" \) -printf '%h\n' 2>/dev/null | head -1)"; \
+	[ -z "$$sim_root" ] || export CARLA_SIM_ROOT="$$sim_root"; \
+	"$(BUILD)/carla-studio-test-suite$(_EXT)" --update-documentation
 else
 	"$(BUILD)/carla-studio-test-suite$(_EXT)" --update-documentation
 endif

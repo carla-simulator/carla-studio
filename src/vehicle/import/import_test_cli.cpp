@@ -529,7 +529,8 @@ QString centerObjOnDisk(const QString &srcPath, const QString &out_dir)
   double unitScale = 1.0;
   if      (maxExt >= 200.0 && maxExt <= 800.0) unitScale = 1.0;
   else if (maxExt >= 2.0   && maxExt <= 8.0)   unitScale = 100.0;
-  else if (maxExt >= 2000.0 && maxExt <= 8000.0) unitScale = 0.1;
+  else if (maxExt > 8.0    && maxExt <= 30.0)    unitScale = 100.0;   // bus or truck in metres
+  else if (maxExt >= 2000.0 && maxExt <= 30000.0) unitScale = 0.1;
   else if (maxExt > 0.0 && maxExt < 2.0)       unitScale = 450.0 / maxExt;
 
   QDir().mkpath(out_dir);
@@ -573,6 +574,12 @@ QString centerObjOnDisk(const QString &srcPath, const QString &out_dir)
           continue;
         }
       }
+    }
+    if (line.startsWith("vn ") || line.startsWith("vn\t")) {
+      os << cs::transform_obj_normal_line(line,
+          {static_cast<int>(latAxis), static_cast<int>(fwdAxis), static_cast<int>(up_axis)},
+          {1.0, 1.0, 1.0}) << "\n";
+      continue;
     }
     os << line << "\n";
   }
