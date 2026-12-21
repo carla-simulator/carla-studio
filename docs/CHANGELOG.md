@@ -308,3 +308,16 @@ ADAS and active-safety demos for the regional safety-assessment catalogue. Backw
 - Manual mode hands the hero vehicle to Studio's own controls (keys, or a game controller or wheel where supported).
 - New `carla-studio adas-demo` command: `--list`, `--table`, `--variants`, `--run <id>`, `--run-variant <id>`,
   `--manual`, `--record`, `--index`.
+
+---
+
+## v1.8.0
+
+Continuous integration and versioned releases. Backward compatible, so a minor release.
+
+### CI and releases
+- GitHub Actions builds and tests Studio on Linux (Ubuntu 22.04 and 24.04, with LibCarla), macOS (standalone)
+  and Windows (with LibCarla), for every pull request and every push to `master`.
+- LibCarla comes from the latest stable CARLA release, 1.0 or newer.
+- A `vX.Y.Z` tag that matches the project version builds and publishes a Linux, a macOS and a Windows package.
+- `docs/BUILD.md` describes the runners, the tagging and the package formats.
