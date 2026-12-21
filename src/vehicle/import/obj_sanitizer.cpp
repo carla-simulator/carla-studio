@@ -8,6 +8,8 @@
 
 #include "vehicle/import/obj_sanitizer.h"
 
+#include "vehicle/import/mesh_geometry.h"
+
 #include <QDir>
 #include <QDirIterator>
 #include <QFile>
@@ -120,6 +122,10 @@ SanitizeReport sanitize_obj(const QString &input_path, float scale_to_cm) {
           continue;
         }
       }
+    }
+    if (swap_xy && (line.startsWith("vn ") || line.startsWith("vn\t"))) {
+      sOut << transform_obj_normal_line(line, {1, 0, 2}, {1.0, 1.0, 1.0}) << '\n';
+      continue;
     }
     if (line.startsWith("f ") || line.startsWith("f\t")) {
       const QStringList tok = line.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);

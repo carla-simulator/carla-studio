@@ -878,10 +878,23 @@ static bool installMeshGeometry(Qt3DCore::QEntity *meshEntity,
 
   auto *geom = new QGeometry(meshEntity);
 
-  const int nV = g.vertex_count();
+  // With the file's own normals, each face corner becomes a vertex so hard edges stay sharp.
+  const bool corners = g.has_corner_normals();
+  std::vector<float> cornerVerts;
+  if (corners) {
+    cornerVerts.reserve(g.faces.size() * 3);
+    for (const int vi : g.faces) {
+      const auto at = g.verts.begin() + static_cast<std::ptrdiff_t>(vi) * 3;
+      cornerVerts.insert(cornerVerts.end(), at, at + 3);
+    }
+  }
+  const std::vector<float> &verts   = corners ? cornerVerts : g.verts;
+  const std::vector<float> &normals = corners ? g.corner_normals : g.normals;
+
+  const int nV = static_cast<int>(verts.size() / 3);
   QByteArray vBuf;
   vBuf.resize(nV * 3 * static_cast<int>(sizeof(float)));
-  std::memcpy(vBuf.data(), g.verts.data(), static_cast<size_t>(vBuf.size()));
+  std::memcpy(vBuf.data(), verts.data(), static_cast<size_t>(vBuf.size()));
   auto *vBuffer = new QBuffer(geom);
   vBuffer->setData(vBuf);
   auto *posAttr = new QAttribute(geom);
@@ -894,10 +907,10 @@ static bool installMeshGeometry(Qt3DCore::QEntity *meshEntity,
   posAttr->setCount(static_cast<uint>(nV));
   geom->addAttribute(posAttr);
 
-  if (g.has_normals()) {
+  if (corners || g.has_normals()) {
     QByteArray nBuf;
     nBuf.resize(nV * 3 * static_cast<int>(sizeof(float)));
-    std::memcpy(nBuf.data(), g.normals.data(), static_cast<size_t>(nBuf.size()));
+    std::memcpy(nBuf.data(), normals.data(), static_cast<size_t>(nBuf.size()));
     auto *nBuffer = new QBuffer(geom);
     nBuffer->setData(nBuf);
     auto *normAttr = new QAttribute(geom);
@@ -915,7 +928,8 @@ static bool installMeshGeometry(Qt3DCore::QEntity *meshEntity,
   QByteArray iBuf;
   iBuf.resize(nF * 3 * static_cast<int>(sizeof(quint32)));
   auto *iPtr = reinterpret_cast<quint32 *>(iBuf.data());
-  for (int i = 0; i < nF * 3; ++i) iPtr[i] = static_cast<quint32>(g.faces[static_cast<size_t>(i)]);
+  for (int i = 0; i < nF * 3; ++i)
+    iPtr[i] = static_cast<quint32>(corners ? i : g.faces[static_cast<size_t>(i)]);
   auto *iBuffer = new QBuffer(geom);
   iBuffer->setData(iBuf);
   auto *idxAttr = new QAttribute(geom);

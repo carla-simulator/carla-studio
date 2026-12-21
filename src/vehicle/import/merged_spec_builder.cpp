@@ -8,6 +8,8 @@
 
 #include "vehicle/import/merged_spec_builder.h"
 
+#include "vehicle/import/mesh_geometry.h"
+
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -359,6 +361,11 @@ void writeBodyLinesScaledTranslated(QTextStream &out, const ParsedObj &body,
           continue;
         }
       }
+    }
+    if (line.startsWith(QStringLiteral("vn ")) || line.startsWith(QStringLiteral("vn\t"))) {
+      const auto inverse = [](double s) { return std::abs(s) > 1e-12 ? 1.0 / s : 1.0; };
+      out << transform_obj_normal_line(line, {0, 1, 2}, {inverse(sx), inverse(sy), inverse(sz)}) << "\n";
+      continue;
     }
     out << line << "\n";
   }
