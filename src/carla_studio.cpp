@@ -137,11 +137,13 @@
 #include <csignal>
 #include <cerrno>
 #include <cstring>
+#ifndef Q_OS_WIN
 #include <pthread.h>
 #include <execinfo.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <netdb.h>
+#endif
 #include <QElapsedTimer>
 #include <QStyleHints>
 #include <atomic>
@@ -1054,6 +1056,11 @@ struct ThemeDef {
 // Plain POSIX connect with a timeout: "is something listening on host:port?". Used by capture,
 // where a Qt socket gave false positives; works the same on macOS, Linux and in containers.
 static bool tcpPortOpen(const QString &host, int port, int timeoutMs) {
+#ifdef Q_OS_WIN
+  QTcpSocket socket;
+  socket.connectToHost(host, static_cast<quint16>(port));
+  return socket.waitForConnected(timeoutMs);
+#else
   struct addrinfo hints{}; hints.ai_socktype = SOCK_STREAM;
   struct addrinfo *res = nullptr;
   if (getaddrinfo(host.toUtf8().constData(), QByteArray::number(port).constData(), &hints, &res) != 0 || !res)
@@ -1077,6 +1084,7 @@ static bool tcpPortOpen(const QString &host, int port, int timeoutMs) {
   }
   freeaddrinfo(res);
   return open;
+#endif
 }
 
 static const char *const kLightQssStr = R"QSS(
@@ -2167,12 +2175,14 @@ int main(int argc, char *argv[]) {
       }
     }
 
+#ifndef Q_OS_WIN
     // Print backtrace to identify the call site.
     void *frames[64];
     int nframes = backtrace(frames, 64);
     std::fprintf(stderr, "[carla-studio] terminate: backtrace (%d frames):\n", nframes);
     backtrace_symbols_fd(frames, nframes, 2 /*stderr*/);
     std::fflush(stderr);
+#endif
 
     // If the uncaught exception is on a libcarla background thread (not the
     // Qt event-loop thread), exit just that thread so the UI keeps running.
@@ -2183,6 +2193,7 @@ int main(int argc, char *argv[]) {
         (int)onQtThread, exType.c_str(), exWhat.c_str());
     std::fflush(stderr);
 
+#ifndef Q_OS_WIN
     if (!onQtThread) {
       std::fprintf(stderr,
         "[carla-studio] WARNING: uncaught exception on libcarla background thread"
@@ -2205,6 +2216,9 @@ int main(int argc, char *argv[]) {
       pthread_setcanceltype(PTHREAD_CANCEL_DEFERRED, nullptr);
       while (true) ::pause(); // cancelled by killer thread above
     }
+#else
+    (void)onQtThread;   // no per-thread cancellation on Windows: the process exits
+#endif
 
     // On the Qt main thread we cannot recover — exit the whole process.
     std::fprintf(stderr,
@@ -4728,7 +4742,11 @@ int main(int argc, char *argv[]) {
           const qint64 jiff  = f[13].toLongLong() + f[14].toLongLong();
           const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
           if (selfCpuPrevWallMs > 0 && nowMs > selfCpuPrevWallMs) {
+#ifdef Q_OS_WIN
+            const double hz = 100.0;   // not reached: there is no /proc to read
+#else
             const double hz = static_cast<double>(sysconf(_SC_CLK_TCK));
+#endif
             selfCpuPctEarly = static_cast<double>(jiff - selfCpuPrevJiffies) / hz
                               / (static_cast<double>(nowMs - selfCpuPrevWallMs) / 1000.0) * 100.0;
             selfCpuPctEarly = std::max(0.0, selfCpuPctEarly);
