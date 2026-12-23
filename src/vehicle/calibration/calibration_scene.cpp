@@ -36,6 +36,7 @@
 #include <Qt3DExtras/QPlaneMesh>
 #include <Qt3DExtras/QSphereMesh>
 #include <Qt3DExtras/Qt3DWindow>
+#include "utils/qt3d_support.h"
 #include <Qt3DRender/QCamera>
 #include <Qt3DRender/QCameraLens>
 #include <Qt3DRender/QDirectionalLight>
@@ -195,6 +196,7 @@ CalibrationScene::CalibrationScene(QWidget *parent)
   QVBoxLayout *layout = new QVBoxLayout(this);
   layout->setContentsMargins(0, 0, 0, 0);
   layout->addWidget(container);
+  if (QWidget *ph = studio::utils::hideUnusableQt3d(container, this)) layout->addWidget(ph);
 
   m_root = new Qt3DCore::QEntity();
   m_view->setRootEntity(m_root);

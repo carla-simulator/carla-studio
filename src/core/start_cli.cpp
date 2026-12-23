@@ -13,6 +13,7 @@
 #include <QCoreApplication>
 #include <QDir>
 #include <QDirIterator>
+#include "utils/carla_app_bundle.h"
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
@@ -58,7 +59,13 @@ static QString findCarlaRoot(const QString &hint) {
 }
 
 static QString findShippingBinary(const QString &carla_root) {
+    // macOS: CARLA_ROOT may be the .app bundle itself.
+    if (const QString appExe = studio::utils::macAppExecutable(carla_root); !appExe.isEmpty()) return appExe;
     static const QStringList kBinaries = {
+        // macOS: UAT archives the game as an app bundle; run the executable inside it.
+        "CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping",
+        "Mac/CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping",
+        "CarlaUnreal.app/Contents/MacOS/CarlaUnreal",
         // Prefer direct shipping executable inside CARLA 0.10 extracted layout.
         "CarlaUnreal/Binaries/Linux/CarlaUnreal-Linux-Shipping",
         "CarlaUnreal-Linux-Shipping",
@@ -465,6 +472,11 @@ int carla_cli_start_main(int argc, char **argv) {
         // Default to Town01_Opt (~24 s boot) when no map specified.
         const QString effectiveMap = mapName.isEmpty() ? QStringLiteral("Town01_Opt") : mapName;
         launchArgs << QString("-map=%1").arg(effectiveMap);
+#ifdef Q_OS_LINUX
+        // No display (SSH session, CI box): a packaged build exits at once unless it renders off-screen.
+        if (qEnvironmentVariableIsEmpty("DISPLAY") && qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY"))
+            launchArgs << QStringLiteral("-RenderOffScreen") << QStringLiteral("-nosound");
+#endif
         workingDir = QFileInfo(binary).absolutePath();
     } else if (!uproject.isEmpty() && !editor.isEmpty()) {
         launchProgram = editor;
@@ -500,6 +512,10 @@ int carla_cli_start_main(int argc, char **argv) {
         };
         const QString cmds = kExec.value(quality);
         if (!cmds.isEmpty()) launchArgs << QString("-ExecCmds=%1").arg(cmds);
+        // ExecCmds run after the first map is up; on small GPUs that first map at full quality already
+        // runs out of VRAM, so a packaged build also gets CARLA's own flag, applied before any map loads.
+        if (quality == "low" && launchProgram == binary)
+            launchArgs << QStringLiteral("-quality-level=Low");
     }
     log(QString("Launching: %1 %2").arg(launchProgram).arg(launchArgs.join(' ')));
     if (!mapName.isEmpty()) log("Map: " + mapName);

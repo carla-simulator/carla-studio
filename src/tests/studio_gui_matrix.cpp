@@ -170,13 +170,13 @@ class StudioGuiMatrix : public QObject {
   void test_b06_process_table_columns_wired() {
     QVERIFY(sourceContains("carla_process_table"));
     QVERIFY(sourceContains("trackedCarlaPids"));
-    QVERIFY(sourceContains("\"PID\" << \"Process\" << \"CPU\" << \"Memory\" << \"GPU\""));
+    QVERIFY(sourceContains("\"PID\" << \"Name\" << \"CPU\" << \"MEM\" << \"GPU\" << \"NET\""));
   }
 
   void test_b07_nvidia_probes_guarded_for_mac() {
     QVERIFY2(sourceMatches(QRegularExpression(
-        "#if !defined\\(Q_OS_MAC\\)[\\s\\S]{0,500}nvidia-smi pmon")),
-        "nvidia-smi block not guarded by !Q_OS_MAC");
+        "#if !defined\\(Q_OS_MACOS\\)[\\s\\S]{0,500}nvidia-smi pmon")),
+        "nvidia-smi block not guarded by !Q_OS_MACOS");
   }
 
   void test_b08_platform_total_ram_works() {
@@ -784,7 +784,7 @@ class StudioGuiMatrix : public QObject {
   }
 
   void test_g33_process_table_has_gpu_column() {
-    QVERIFY2(sourceContains("\"PID\" << \"Process\" << \"CPU\" << \"Memory\" << \"GPU\""),
+    QVERIFY2(sourceContains("\"PID\" << \"Name\" << \"CPU\" << \"MEM\" << \"GPU\" << \"NET\""),
              "Process table missing GPU column header");
   }
 
@@ -863,9 +863,9 @@ class StudioGuiMatrix : public QObject {
     QVERIFY2(sourceContains("render/no_sound"),
              "No-sound setting not persisted to QSettings");
   }
-  void test_r04_render_offscreen_persists() {
-    QVERIFY2(sourceContains("render/offscreen"),
-             "Offscreen rendering setting not persisted to QSettings");
+  void test_r04_render_launch_profile_persists() {
+    QVERIFY2(sourceContains("render/launch_profile"),
+             "Headless or windowed launch profile not persisted to QSettings");
   }
   void test_r05_render_window_small_persists() {
     QVERIFY2(sourceContains("render/window_small"),
@@ -1079,6 +1079,21 @@ class StudioGuiMatrix : public QObject {
              "token still embedded in argv via -H");
     QVERIFY2(src.contains("\"--config\", \"-\""),
              "curl --config - not used for stdin header injection");
+  }
+
+  void test_g30_game_controller_drives_the_car() {
+    QVERIFY2(sourceContains("gamepadManager->state(0)"), "game controller does not drive the car");
+    QVERIFY2(sourceContains("pad.rt") && sourceContains("pad.lx"), "triggers and stick are not mapped to the controls");
+  }
+
+  void test_z01_adas_demo_tab_wired() {
+    // One variant box and two run buttons per region tab, fed by the catalogue and the runner.
+    QVERIFY2(sourceContains("adasVariant_"), "variant box missing");
+    QVERIFY2(sourceContains("adasRunL5_") && sourceContains("adasRunManual_"), "run buttons missing");
+    QVERIFY2(sourceContains("studio::testplans::adas::variantsFor"), "tab not fed by the variant catalogue");
+    QVERIFY2(sourceContains("studio::testplans::adas::runScenario"), "runner not called");
+    QVERIFY2(sourceContains("Record a video"), "record box missing");
+    QVERIFY2(sourceContains("adoptHero"), "manual mode does not hand the hero to Studio's controls");
   }
 };
 
