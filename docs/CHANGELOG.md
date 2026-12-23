@@ -127,6 +127,22 @@ Vehicle import build support: full-stack build path, a hardened mesh pipeline an
 
 ---
 
+## v1.5.0
+
+Sensor wiring, simulation control and process metrics hardening. Backward compatible, so a minor release.
+
+### Sensors, simulation control and metrics
+- Stricter build: `-Werror` with `-Wconversion -Wshadow -Wsign-conversion -Wdouble-promotion`; standalone
+  CARLA client wired through `CARLA_INSTALL_DIR`.
+- Sensor names are read correctly, and new sensors get a default name `sensor_<name>_<n>` unless you set one.
+- START no longer reports "Initializing" for orphan processes found at start-up.
+- `carla-studio start` and `stop` can target a remote host over SSH (`--host`, `--port`).
+- Process metrics: per-process CPU from `/proc` deltas, GPU SM % and VRAM tracked separately, plus network
+  statistics and a process monitor panel.
+- `actuate` gains `--backend` and `--vehicle-blueprint`; `--preview-live` for live sensor previews.
+
+---
+
 ## Roadmap
 
 Tabs shipped in this release as deliberate skeletons - toggleable via

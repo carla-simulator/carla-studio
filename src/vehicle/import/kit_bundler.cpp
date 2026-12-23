@@ -40,8 +40,7 @@ QString render_kit_readme(const VehicleSpec &spec) {
   s << "| Name | `" << spec.name << "` |\n";
   s << "| Size class | `" << size_class_name(spec.size_class) << "` |\n";
   s << "| Mass | " << QString::number(static_cast<double>(spec.mass), 'f', 0) << " kg |\n";
-  s << "| Suspension damping | "
-    << QString::number(static_cast<double>(spec.susp_damping), 'f', 2) << " |\n";
+  s << "| Suspension damping | " << QString::number(static_cast<double>(spec.susp_damping), 'f', 2) << " |\n";
   s << "| Torque-curve preset | `" << spec.torque_curve_tag << "` |\n";
   s << "| Chassis bbox (cm) | "
     << QString("X[%1..%2] Y[%3..%4] Z[%5..%6]")

@@ -65,9 +65,9 @@ inline QString cpu_model_string() {
   for (const QByteArray &line : all.split('\n')) {
     const qsizetype colon = line.indexOf(':');
     if (colon < 0) continue;
-    const QByteArray key = line.left(colon).trimmed();
+    const QByteArray key = line.left(static_cast<int>(colon)).trimmed();
     if (key == "model name")
-      return QString::fromLocal8Bit(line.mid(colon + 1).trimmed());
+      return QString::fromLocal8Bit(line.mid(static_cast<int>(colon + 1)).trimmed());
   }
   return {};
 #endif
@@ -99,7 +99,7 @@ inline double cpu_clock_ghz() {
       const qsizetype colon = line.indexOf(':');
       if (colon < 0) continue;
       bool ok = false;
-      const double mhz = QByteArray(line.mid(colon + 1)).trimmed().toDouble(&ok);
+      const double mhz = QByteArray(line.mid(static_cast<int>(colon + 1))).trimmed().toDouble(&ok);
       if (ok && mhz > 0.0) return mhz / 1000.0;
     }
   }

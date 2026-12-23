@@ -23,6 +23,8 @@ endif
 _STUDIO := carla-studio-$(_PLATFORM)-$(_ARCH)$(_APP_EXT)
 _CLI    := carla-studio-test-suite-$(_PLATFORM)-$(_ARCH)$(_EXT)
 
+_CARLA_INSTALL := $(if $(CARLA_INSTALL_DIR),-DCARLA_INSTALL_DIR="$(CARLA_INSTALL_DIR)")
+
 ifdef CARLA_DIR
 _CARLA_ABS   := $(abspath $(CARLA_DIR))
 _CARLA       := -DCARLA_DIR="$(_CARLA_ABS)"
@@ -55,7 +57,7 @@ $(_CARLA_SIM_STAMP):
 $(_CARLA_LIB): $(_CARLA_SIM_STAMP)
 
 $(BUILD)/CMakeCache.txt: $(_CARLA_SIM_STAMP)
-	cmake -S src -B "$(BUILD)" -DCMAKE_BUILD_TYPE=Release $(_CARLA)
+	cmake -S src -B "$(BUILD)" -DCMAKE_BUILD_TYPE=Release $(_CARLA) $(_CARLA_INSTALL)
 
 else
 # Client-only build: libcarla-client.a only, no UE5.
@@ -70,7 +72,7 @@ $(_CARLA_LIB):
 	cmake --build "$(_CARLA_BUILD)" --target carla-client -j$(JOBS)
 
 $(BUILD)/CMakeCache.txt: $(_CARLA_LIB)
-	cmake -S src -B "$(BUILD)" -DCMAKE_BUILD_TYPE=Release $(_CARLA)
+	cmake -S src -B "$(BUILD)" -DCMAKE_BUILD_TYPE=Release $(_CARLA) $(_CARLA_INSTALL)
 
 endif
 
@@ -78,7 +80,7 @@ else
 _CARLA :=
 
 $(BUILD)/CMakeCache.txt:
-	cmake -S src -B "$(BUILD)" -DCMAKE_BUILD_TYPE=Release
+	cmake -S src -B "$(BUILD)" -DCMAKE_BUILD_TYPE=Release $(_CARLA_INSTALL)
 
 endif
 
