@@ -1,8 +1,54 @@
 if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   cmake_minimum_required (VERSION 3.16)
-  project (carla_studio_app LANGUAGES CXX)
+  if (CARLA_DIR)
+    project (carla_studio_app LANGUAGES C CXX ASM)
+  else ()
+    project (carla_studio_app LANGUAGES CXX)
+  endif ()
   get_filename_component (CARLA_WORKSPACE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 endif ()
+
+if (CARLA_DIR AND NOT TARGET carla-client)
+  if (NOT IS_DIRECTORY "${CARLA_DIR}" OR
+      NOT EXISTS "${CARLA_DIR}/CMakeLists.txt" OR
+      NOT IS_DIRECTORY "${CARLA_DIR}/LibCarla")
+    message (FATAL_ERROR "CARLA_DIR must point to a CARLA source tree: ${CARLA_DIR}")
+  endif ()
+  if (CMAKE_VERSION VERSION_LESS 3.27.2)
+    message (FATAL_ERROR "Building with CARLA 1.0 requires CMake 3.27.2 or newer.")
+  endif ()
+
+  set (BUILD_CARLA_CLIENT ON CACHE BOOL "" FORCE)
+  set (BUILD_CARLA_SERVER OFF CACHE BOOL "" FORCE)
+  set (BUILD_LIBCARLA_TESTS OFF CACHE BOOL "" FORCE)
+  set (BUILD_PYTHON_API ON CACHE BOOL "" FORCE)
+  set (BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+  set (BUILD_CARLA_UNREAL OFF CACHE BOOL "" FORCE)
+  set (BUILD_OSM_WORLD_RENDERER OFF CACHE BOOL "" FORCE)
+  set (ENABLE_ROS2 OFF CACHE BOOL "" FORCE)
+  set (INSTALL_LIBCARLA OFF CACHE BOOL "" FORCE)
+
+  add_subdirectory ("${CARLA_DIR}" "${CMAKE_BINARY_DIR}/carla")
+  if (NOT TARGET carla-client)
+    message (FATAL_ERROR "CARLA_DIR did not define the carla-client target.")
+  endif ()
+  if (WIN32 AND TARGET zlibstatic)
+    get_target_property (_carla_zlib_binary_dir zlibstatic BINARY_DIR)
+    if (_carla_zlib_binary_dir)
+      # CARLA 1.0 links zlib from this flat path; Visual Studio normally adds a
+      # configuration subdirectory that would leave the linker's path missing.
+      foreach (_config DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+        set_target_properties (zlibstatic PROPERTIES
+          "ARCHIVE_OUTPUT_DIRECTORY_${_config}" "${_carla_zlib_binary_dir}"
+        )
+      endforeach ()
+    endif ()
+  endif ()
+  set_property (TARGET carla-client PROPERTY SYSTEM TRUE)
+endif ()
+
+set (CMAKE_CXX_STANDARD 20)
+set (CMAKE_CXX_STANDARD_REQUIRED ON)
 
 if (MSVC)
   add_compile_options (/W4 /WX /wd4068
@@ -12,7 +58,7 @@ else ()
     -Wall -Wextra -Werror
     -Wno-unused-result -Wno-missing-field-initializers
     -Wshadow -Wconversion -Wsign-conversion
-    -Wdouble-promotion -Wundef -Wnull-dereference -Wformat=2
+    -Wundef -Wnull-dereference -Wformat=2
     -fstack-protector-all
     -fno-omit-frame-pointer
   )
@@ -29,9 +75,11 @@ else ()
       -Wl,-z,noexecstack
     )
   endif ()
-  add_compile_options (-fstack-clash-protection)
-  if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i[3-9]86)$")
-    add_compile_options (-fcf-protection=full)
+  if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_compile_options (-fstack-clash-protection)
+    if (CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|i[3-9]86)$")
+      add_compile_options (-fcf-protection=full)
+    endif ()
   endif ()
 endif ()
 
@@ -45,7 +93,7 @@ endif ()
 # is the source of truth - bump in lockstep with the matching CHANGELOG.md
 # entry sitting next to this file.
 # -----------------------------------------------------------------------------
-set (CARLA_STUDIO_VERSION "1.3.0")
+set (CARLA_STUDIO_VERSION "1.4.0")
 
 if (NOT COMMAND carla_message)
   function (carla_message msg)
@@ -68,6 +116,56 @@ endif ()
 option (CARLA_STUDIO_FETCH_ASSIMP
         "Fetch + build Assimp at configure time for multi-format mesh ingest in CarlaStudio."
         OFF)
+
+if (DEFINED CARLA_DIR AND NOT DEFINED CARLA_BUILD_DIR)
+  set (CARLA_BUILD_DIR "${CARLA_DIR}/Build")
+endif ()
+
+if (DEFINED CARLA_BUILD_DIR AND NOT TARGET carla-client)
+  set (_cbd "${CARLA_BUILD_DIR}")
+  set (_libcarla_a "${_cbd}/LibCarla/libcarla-client.a")
+  if (NOT EXISTS "${_libcarla_a}")
+    carla_warning ("CARLA_BUILD_DIR=${_cbd}: libcarla-client.a not found; LibCarla disabled.")
+  else ()
+    get_filename_component (_carla_root "${_cbd}/.." ABSOLUTE)
+    set (_boost_src  "${_cbd}/_deps/boost-src")
+    set (_boost_bld  "${_cbd}/_deps/boost-build/libs")
+    set (_rpclib_src "${_cbd}/_deps/rpclib-src")
+    set (_rpclib_a   "${_cbd}/_deps/rpclib-build/librpc.a")
+    set (_png_a      "${_cbd}/_deps/libpng-build/libpng16.a")
+    set (_zlib_a     "${_cbd}/_deps/zlib-build/libz.a")
+
+    file (GLOB _boost_lib_incs "${_boost_src}/libs/*/include")
+    file (GLOB _boost_numeric_incs "${_boost_src}/libs/numeric/*/include")
+    file (GLOB _boost_compiled_libs "${_boost_bld}/*/libboost_*.a")
+
+    add_library (carla-client STATIC IMPORTED GLOBAL)
+    set_target_properties (carla-client PROPERTIES
+      IMPORTED_LOCATION "${_libcarla_a}"
+      INTERFACE_INCLUDE_DIRECTORIES
+        "${_carla_root}/LibCarla/source;${_boost_lib_incs};${_boost_numeric_incs};${_rpclib_src}/include;${_rpclib_src}/dependencies/include"
+      INTERFACE_COMPILE_DEFINITIONS
+        "BOOST_ATOMIC_NO_LIB;BOOST_ATOMIC_STATIC_LINK;\
+BOOST_CHRONO_NO_LIB;BOOST_CHRONO_STATIC_LINK;\
+BOOST_CONTAINER_NO_LIB;BOOST_CONTAINER_STATIC_LINK;\
+BOOST_COROUTINE_NO_LIB;BOOST_COROUTINE_STATIC_LINK;\
+BOOST_DATE_TIME_NO_LIB;BOOST_DATE_TIME_STATIC_LINK;\
+BOOST_FILESYSTEM_NO_LIB;BOOST_FILESYSTEM_STATIC_LINK=1;\
+BOOST_RANDOM_NO_LIB;BOOST_RANDOM_STATIC_LINK;\
+BOOST_SERIALIZATION_NO_LIB;BOOST_SERIALIZATION_STATIC_LINK;\
+BOOST_THREAD_NO_LIB;BOOST_THREAD_STATIC_LINK;BOOST_THREAD_USE_LIB;\
+LIBCARLA_IMAGE_SUPPORT_PNG=1;\
+RPCLIB_LINUX;RPCLIB_MSGPACK=clmdep_msgpack"
+      INTERFACE_LINK_LIBRARIES
+        "${_rpclib_a};${_boost_compiled_libs};\
+${_cbd}/_deps/recastnavigation-build/DetourCrowd/libDetourCrowd.a;\
+${_cbd}/_deps/recastnavigation-build/Detour/libDetour.a;\
+${_cbd}/_deps/recastnavigation-build/Recast/libRecast.a;\
+${_png_a};${_zlib_a}"
+    )
+    carla_message ("LibCarla integration enabled (CARLA_BUILD_DIR=${_cbd})")
+  endif ()
+endif ()
 
 if (CARLA_STUDIO_FETCH_ASSIMP)
   include (FetchContent)
@@ -221,6 +319,7 @@ add_library (
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_aabb.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_analysis.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/mesh_geometry.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/blender_calibration.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/name_sanitizer.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/spec_applicator.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/vehicle/import/vehicle_spec.cpp

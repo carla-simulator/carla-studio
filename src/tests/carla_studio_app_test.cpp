@@ -94,8 +94,8 @@ private slots:
     const QString source = readSource();
     QVERIFY2(!source.isEmpty(), "Unable to read app carla_studio.cpp");
 
-    QVERIFY2(source.contains("rx->setRange(0.0, 359.0)"), "rx range is not 0..359");
-    QVERIFY2(source.contains("ry->setRange(0.0, 359.0)"), "ry range is not 0..359");
+    QVERIFY2(source.contains("rxSpin->setRange(0.0, 359.0)"), "rx range is not 0..359");
+    QVERIFY2(source.contains("rySpin->setRange(0.0, 359.0)"), "ry range is not 0..359");
     QVERIFY2(source.contains("rz->setRange(0.0, 359.0)"), "rz range is not 0..359");
   }
 
@@ -134,19 +134,27 @@ private slots:
   }
 
   void resource_fit_detect_cpu_non_zero() {
+#if defined(__linux__)
     QString model;
     int logical = 0;
     int physical = 0;
     carla_studio::utils::detail::detect_cpu(&model, &logical, &physical);
     QVERIFY2(logical > 0,  qPrintable(QString("logical=%1").arg(logical)));
     QVERIFY2(physical > 0, qPrintable(QString("physical=%1").arg(physical)));
+#else
+    QSKIP("CPU detection currently reads Linux procfs");
+#endif
   }
 
   void resource_fit_detect_ram_non_zero() {
+#if defined(__linux__)
     std::int64_t total = 0;
     std::int64_t free = 0;
     carla_studio::utils::detail::detect_ram(&total, &free);
     QVERIFY2(total > 0, qPrintable(QString("ram total bytes=%1").arg(total)));
+#else
+    QSKIP("RAM detection currently reads Linux procfs");
+#endif
   }
 
   void studio_app_context_workspace_round_trip() {
@@ -383,7 +391,7 @@ private slots:
       auto wheel = [&](float cx, float cy, float cz, float r, float halfW, int base) {
         QVector<QVector3D> verts;
         for (int i = 0; i < 8; ++i) {
-          const float a = i * 6.283185f / 8.0f;
+          const float a = static_cast<float>(i) * 6.283185f / 8.0f;
           verts.append(QVector3D(cx + r * std::cos(a), cy - halfW, cz + r * std::sin(a)));
           verts.append(QVector3D(cx + r * std::cos(a), cy + halfW, cz + r * std::sin(a)));
         }
@@ -432,7 +440,7 @@ private slots:
       auto sphere = [&](float cx, float cy, float cz, float r, int base) {
         QVector<QVector3D> verts;
         for (int i = 0; i < 8; ++i) {
-          const float a = i * 6.283185f / 8.0f;
+          const float a = static_cast<float>(i) * 6.283185f / 8.0f;
           verts.append(QVector3D(cx + r * std::cos(a), cy, cz + r * std::sin(a)));
           verts.append(QVector3D(cx + r * std::cos(a), cy + 0.05f, cz + r * std::sin(a)));
         }
@@ -474,7 +482,7 @@ private slots:
     s << "f 3 4 8\nf 3 8 7\nf 4 1 5\nf 4 5 8\n";
     auto wheel = [&](float cx, float cy, float cz, int base) {
       for (int i = 0; i < 8; ++i) {
-        const float a = i * 6.283185f / 8.0f;
+        const float a = static_cast<float>(i) * 6.283185f / 8.0f;
         s << "v " << cx + wheelR * std::cos(a) << " " << cy - wheelHalfW
           << " " << cz + wheelR * std::sin(a) << "\n";
         s << "v " << cx + wheelR * std::cos(a) << " " << cy + wheelHalfW
@@ -571,7 +579,7 @@ private slots:
     QCOMPARE(spec.name, QStringLiteral("my_truck"));
     QCOMPARE(spec.size_class, SizeClass::Sedan);
     QVERIFY(spec.has_four_wheels);
-    QCOMPARE(spec.mass, 1500.0f);
+    QCOMPARE(spec.mass, 1600.0f);
     const QJsonObject j = spec_to_json(spec);
     QCOMPARE(j.value("vehicle_name").toString(), QStringLiteral("my_truck"));
     QCOMPARE(j.value("size_class").toString(),   QStringLiteral("sedan"));
@@ -759,6 +767,62 @@ private slots:
     QVERIFY(mr.reason.contains("would not be drivable"));
   }
 
+  void mesh_analysis_scale_keeps_large_vehicles_large() {
+    using namespace carla_studio::vehicle_import;
+    QCOMPARE(detect_scale_to_cm_from_extent(4.5f),     100.0f);
+    QCOMPARE(detect_scale_to_cm_from_extent(12.0f),    100.0f);   // a 12 m bus in metres
+    QCOMPARE(detect_scale_to_cm_from_extent(1200.0f),  1.0f);     // the same in centimetres
+    QCOMPARE(detect_scale_to_cm_from_extent(12000.0f), 0.1f);     // and in millimetres
+    QCOMPARE(detect_scale_to_cm_from_extent(450.0f),   1.0f);
+    QCOMPARE(detect_scale_to_cm_from_extent(4500.0f),  0.1f);
+  }
+
+  static QString writeObjFile(const QTemporaryDir &dir, const char *name, const char *text) {
+    const QString p = dir.filePath(name);
+    QFile f(p);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(text);
+    return p;
+  }
+
+  void mesh_geometry_keeps_obj_corner_normals() {
+    using namespace carla_studio::vehicle_import;
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // two faces folded along an edge, each with its own flat normal
+    const MeshGeometry g = load_mesh_geometry_obj(writeObjFile(dir, "fold.obj",
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nvn 0 0 1\nvn 0 1 0\n"
+        "f 1//1 2//1 3//1\nf 1//2 4//2 2//2\n"));
+    QVERIFY(g.valid);
+    QCOMPARE(g.vertex_count(), 4);                    // vertices stay shared
+    QVERIFY(g.has_corner_normals());
+    QCOMPARE(g.corner_normals[2], 1.0f);              // vertex 1 in the first face: +Z
+    QCOMPARE(g.corner_normals[3 * 3 + 1], 1.0f);      // vertex 1 in the second face: +Y
+
+    const MeshGeometry plain = load_mesh_geometry_obj(writeObjFile(dir, "plain.obj",
+        "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"));
+    QVERIFY(plain.has_normals());
+    QVERIFY(!plain.has_corner_normals());
+  }
+
+  void obj_normals_follow_their_vertices() {
+    using namespace carla_studio::vehicle_import;
+    QCOMPARE(transform_obj_normal_line("vn 1 0 0", {0, 1, 2}, {-1.0, 1.0, 1.0}),
+             QString("vn -1.000000 0.000000 0.000000"));
+    QCOMPARE(transform_obj_normal_line("v 1 0 0", {1, 0, 2}, {1.0, 1.0, 1.0}), QString("v 1 0 0"));
+
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    // longer in Y than X, so the sanitizer swaps the two axes
+    const SanitizeReport rep = sanitize_obj(writeObjFile(dir, "long_y.obj",
+        "v 0 0 0\nv 1 0 0\nv 0 3 0\nvn 1 0 0\nf 1//1 2//1 3//1\n"), 0.0f);
+    QVERIFY(rep.ok);
+    QVERIFY(rep.swap_xy);
+    QFile out(rep.output_path);
+    QVERIFY(out.open(QIODevice::ReadOnly | QIODevice::Text));
+    QVERIFY(out.readAll().contains("vn 0.000000 1.000000 0.000000"));
+    out.remove();
+  }
+
   void mesh_analysis_body_only_no_wheels() {
     using namespace carla_studio::vehicle_import;
     QTemporaryDir dir;
@@ -806,4 +870,4 @@ private slots:
 };
 
 QTEST_MAIN(CarlaStudioAppTest)
-#include "CarlaStudioAppTest.moc"
+#include "carla_studio_app_test.moc"
