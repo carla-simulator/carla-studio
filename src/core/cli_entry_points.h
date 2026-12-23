@@ -12,4 +12,5 @@ int carla_cli_cosim_main(int argc, char **argv);
 int carla_cli_preview_main(int argc, char **argv);
 int carla_cli_scenario_main(int argc, char **argv);
 int carla_cli_keepalive_main(int argc, char **argv);
+int carla_cli_camera_test_main(int argc, char **argv);
 int carla_cli_stack_main(int argc, char **argv);

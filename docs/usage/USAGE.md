@@ -45,6 +45,79 @@ wizard to point Studio at your CARLA installation (basically the env $CARLA_ROOT
 carla-studio setup
 ```
 
+### 4. Choose `CARLA_ROOT` and, if you build from source, the branch
+
+`CARLA_ROOT` is where Studio finds the simulator it starts. What to point it at depends on the
+platform.
+
+| Platform | Point `CARLA_ROOT` at | Example |
+|---|---|---|
+| macOS | **the `.app` bundle itself** (the folder that contains it also works) | `export CARLA_ROOT=~/carla-1.0/Build/Package/Carla-1.0-Mac-Shipping/CarlaUnreal-Mac-Shipping.app` |
+| Linux | the extracted package folder (the one holding `CarlaUnreal.sh`) | `export CARLA_ROOT=~/carla-1.0-linux/Build/Package/Carla-1.0-Linux-Shipping` |
+| Windows | the extracted package folder (the one holding `CarlaUnreal.exe`) | `set CARLA_ROOT=C:\carla\Carla-1.0-Windows-Shipping` |
+
+On macOS Studio runs the executable inside the bundle (`Contents/MacOS/...`). The same applies
+to the **CARLA root** field in the GUI, to `carla-studio start --directory <path>` and to
+`carla-studio healthcheck`. If the bundle holds more than one executable Studio uses the one named
+`Carla*`; if it cannot tell, point at the folder that contains the `.app` instead.
+
+A **source tree** (the folder holding `Unreal/CarlaUnreal`) is also a valid `CARLA_ROOT`; it is what
+**Build from Source** in the setup wizard produces.
+
+**Build from Source: which branch.** The wizard's *Branch* list and `carla-studio build --branch`
+follow the organisation's CI for each platform:
+
+| Platform | Branches offered | Notes |
+|---|---|---|
+| Linux, Windows | `1.0`, `ue5-dev` | `ue5-dev` is what the CARLA CI builds; `1.0` is the release (Unreal Engine 5.8). Other branches or tags can be typed in, for example a future release. |
+| macOS | `1.0` only | CARLA 1.0 on Unreal Engine 5.8. Studio embeds part of the macOS port for the time being and applies it while building, so you can try CARLA on a Mac quickly (see below). The box is not editable, and `carla-studio build --branch <other>` stops with the allowed list. |
+
+**macOS: build from source, start to finish.** In the Setup wizard's *Build from Source* tab, *Build* runs
+`carla-studio build` in a terminal window and asks before each step:
+
+1. Needs Xcode (the full app, from the App Store; opened once and its licence accepted) and Homebrew. Installs
+   git, git-lfs, cmake, ninja, Python 3.10 and, on Apple Silicon, Rosetta.
+2. Unreal Engine: if the engine folder is empty it clones the CarlaUnreal fork (branch `ue58-dev-carla`; your
+   GitHub account must be linked to Epic Games, *Sign in to GitHub* does the sign-in), then runs Setup and
+   GenerateProjectFiles.
+3. CARLA `1.0`: clones it and applies the macOS patches described below.
+4. Compiles CARLA and packages the app. The first time takes many hours and a few hundred GB; *Build settings*
+   (or `--jobs N`) sets how many cores it uses.
+5. Sets `CARLA_ROOT` to the finished `.app`.
+
+While *Build* runs in the wizard, the **Build monitor** shows how far it is (with time left) and what the build
+itself uses (CPU, memory, GPU), on macOS and Linux. The main window's CPU, memory and GPU cards likewise show only
+Studio and the processes it started.
+
+`--yes` answers every question, `--prepare-python` only prepares the private Python environment CARLA's Python API
+is built with (Studio does this itself before step 4), `--prereqs-only` stops after step 1, and `--prereqs-only --check` only reports what is missing (exit 1) without changing anything.
+
+In the wizard, *Clone CARLA* and *Clone Unreal* print their progress in the log. *Build* stays greyed until both checkouts check out (right ref, content present, Unreal 5.8 or newer for CARLA 1.0) and runs in the log when every prerequisite is already there; it opens a terminal only when something has to be installed. *Set as CARLA_ROOT* stays greyed until a build has produced the packaged simulator.
+
+**macOS: part of the port is embedded, for now.** To make trying CARLA on a Mac quick and easy,
+`carla-studio build` on a Mac applies Studio's own macOS patches to
+the two trees it builds, first to the Unreal Engine one (`--engine`, the CarlaUnreal fork on branch
+`ue58-dev-carla`) and then to the CARLA one (`--directory`, tag `1.0`). They are stored in
+`src/patches/macos/` and embedded in the Studio binary. Applying is idempotent: a tree that already has
+them is left alone, and a tree they do not fit stops the build with the reason and changes nothing.
+
+| Option | What it does |
+|---|---|
+| `--patch-only` | apply the patches and stop, so you can inspect the trees first |
+| `--no-patch` | skip them, for a tree that already carries its own macOS changes |
+
+The Unreal patch edits the engine build tool's own sources. If the engine's build tool was already built
+before the patch went in, Studio stops once and tells you to rebuild it (`Engine/Build/BatchFiles/BuildUBT.sh`
+or `GenerateProjectFiles.command`) and run the command again.
+
+**Self-drive without the agents.** The L1-L5 levels use CARLA's navigation agents, which `1.0` and
+`ue5-dev` have. Studio also copes with a CARLA client library built without them: it still works fully
+(start, attach, sensor previews, `camera-test`, capture) and only SAE Levels 1-5 are greyed out, with a
+tooltip explaining why.
+
+`carla-studio build --build-only --directory <your tree>` builds a tree you already have without
+cloning, so it accepts any directory whatever its branch.
+
 ---
 
 ## The tab strip
@@ -305,7 +378,50 @@ The GUI path to importing a custom 3D vehicle model into CARLA.
 | Method | How to activate |
 |---|---|
 | **Keyboard** | WASD or arrow keys drive the ego vehicle while a session is active |
-| **Joystick** | Any SDL2-compatible gamepad is auto-detected; remap axes in **Cfg → Settings** |
+| **Joystick** | Gamepads are auto-detected on macOS, Linux and Windows (see [Game controllers](#game-controllers)) |
+
+### Game controllers
+
+Supported on macOS, Linux and Windows: Xbox 360 / One / Series, Logitech
+F310 / F510 / F710 / Rumblepad, 8BitDo and other XInput or standard-profile
+pads. PS5 DualSense / DualSense Edge, DualShock 4 and Nintendo Switch Pro work
+natively on macOS and Linux (see the notes per platform for Windows).
+Hotplug is handled; the left panel shows the first controller and each
+further one opens a mirror window.
+
+- **macOS:** pair or plug in the controller first (Bluetooth pairing is done
+  in System Settings → Bluetooth). Studio uses Apple's GameController
+  framework; no permission prompt appeared when tested with a wired DualSense
+  Edge. If input stops while another app is in front, check Privacy & Security
+  → Input Monitoring. macOS keeps the PS / Home button for itself (it opens the
+  Game Center overlay), so Studio never receives it on a Mac.
+- **Linux:** Studio reads `/dev/input/event*`; your user needs read access
+  (usually membership of the `input` group, or a udev rule that grants the
+  active seat access). If only `/dev/input/js*` is readable, the legacy js
+  interface is used instead.
+- **Windows:** Studio reads pads through XInput (up to four at once), loaded
+  at run time so nothing extra needs installing. That covers Xbox pads and every
+  pad that runs in XInput mode, for example the Logitech F310 / F710 with the
+  **X** switch set, or 8BitDo in X mode. A DualSense or DualShock 4 is not an
+  XInput device: use Steam Input or DS4Windows, which present it as an Xbox
+  controller. The Guide button is reported when the driver exposes it. This
+  backend has been type-checked but **not yet run on a Windows machine**; please
+  report what you see.
+- **Override a mapping** (Linux, unknown or odd pads): create
+  `~/.config/carla-studio/gamepad_mappings.json` (or point
+  `CARLA_STUDIO_GAMEPAD_MAPPINGS` at another file) and restart Studio:
+
+```json
+{"devices": [{"vid": "0x054c", "pid": "0x0ce6",
+  "axes": {"lx": 0, "ly": 1, "rx": 3, "ry": 4, "lt": 2, "rt": 5},
+  "buttons": {"a": 304, "b": 305, "x": 307, "y": 308, "l1": 310, "r1": 311},
+  "invert": ["ly"]}]}
+```
+
+  Values are evdev codes (decimal or `"0x.."`); `-1` disables a control.
+  Axis names: `lx ly rx ry lt rt hat_x hat_y`. Button names: `a b x y l1 r1 l3
+  r3 start back guide lt rt dpad_up dpad_down dpad_left dpad_right`. List
+  codes with `evtest`. Entries not mentioned keep the built-in mapping.
 
 ---
 

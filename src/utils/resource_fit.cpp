@@ -56,7 +56,20 @@ QString detect_os_pretty() {
   return QSysInfo::prettyProductName();
 }
 
+#ifdef Q_OS_MACOS
+static QString sysctl_value(const QString &key) {
+  return run_cmd("/usr/sbin/sysctl", QStringList() << "-n" << key, 2000).trimmed();
+}
+#endif
+
 void detect_cpu(QString *model, int *logical, int *physical) {
+#ifdef Q_OS_MACOS
+  *model = sysctl_value("machdep.cpu.brand_string");
+  *logical = sysctl_value("hw.logicalcpu").toInt();
+  *physical = sysctl_value("hw.physicalcpu").toInt();
+  if (*physical == 0) *physical = *logical;
+  return;
+#endif
   const QString text = read_file("/proc/cpuinfo");
   QStringList lines = text.split('\n');
   *logical = 0;
@@ -81,6 +94,23 @@ void detect_cpu(QString *model, int *logical, int *physical) {
 }
 
 void detect_ram(std::int64_t *total, std::int64_t *free) {
+#ifdef Q_OS_MACOS
+  *total = sysctl_value("hw.memsize").toLongLong();
+  // Free + inactive + speculative pages approximate MemAvailable.
+  const QString vm = run_cmd("/usr/bin/vm_stat", {}, 2000);
+  std::int64_t pageSize = 16384, pages = 0;
+  for (const QString &line : vm.split('\n')) {
+    if (line.contains("page size of")) {
+      const QRegularExpressionMatch m = QRegularExpression("(\\d+) bytes").match(line);
+      if (m.hasMatch()) pageSize = m.captured(1).toLongLong();
+    } else if (line.startsWith("Pages free") || line.startsWith("Pages inactive")
+               || line.startsWith("Pages speculative")) {
+      pages += line.section(':', 1).trimmed().remove('.').toLongLong();
+    }
+  }
+  *free = pages * pageSize;
+  return;
+#endif
   const QString text = read_file("/proc/meminfo");
   for (const QString &line : text.split('\n')) {
     QStringList parts = line.split(QRegularExpression("\\s+"), Qt::SkipEmptyParts);

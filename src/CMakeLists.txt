@@ -8,7 +8,13 @@ if (CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
   get_filename_component (CARLA_WORKSPACE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
 endif ()
 
-if (CARLA_DIR AND NOT TARGET carla-client)
+# A LibCarla already built under CARLA_BUILD_DIR (default CARLA_DIR/Build) is linked as is, further
+# below. Otherwise (Windows, or a fresh checkout) CARLA's client is built as part of this project.
+set (_carla_prebuilt_dir "${CARLA_BUILD_DIR}")
+if (NOT _carla_prebuilt_dir)
+  set (_carla_prebuilt_dir "${CARLA_DIR}/Build")
+endif ()
+if (CARLA_DIR AND NOT TARGET carla-client AND NOT EXISTS "${_carla_prebuilt_dir}/LibCarla/libcarla-client.a")
   if (NOT IS_DIRECTORY "${CARLA_DIR}" OR
       NOT EXISTS "${CARLA_DIR}/CMakeLists.txt" OR
       NOT IS_DIRECTORY "${CARLA_DIR}/LibCarla")
@@ -93,7 +99,7 @@ endif ()
 # is the source of truth - bump in lockstep with the matching CHANGELOG.md
 # entry sitting next to this file.
 # -----------------------------------------------------------------------------
-set (CARLA_STUDIO_VERSION "1.5.0")
+set (CARLA_STUDIO_VERSION "1.6.0")
 
 if (NOT COMMAND carla_message)
   function (carla_message msg)
@@ -127,7 +133,12 @@ if (DEFINED CARLA_BUILD_DIR AND NOT TARGET carla-client)
   if (NOT EXISTS "${_libcarla_a}")
     carla_warning ("CARLA_BUILD_DIR=${_cbd}: libcarla-client.a not found; LibCarla disabled.")
   else ()
-    get_filename_component (_carla_root "${_cbd}/.." ABSOLUTE)
+    if (DEFINED CARLA_DIR)
+      # Out-of-tree or preset build dirs (e.g. Build/Release) are not <root>/Build.
+      get_filename_component (_carla_root "${CARLA_DIR}" ABSOLUTE)
+    else ()
+      get_filename_component (_carla_root "${_cbd}/.." ABSOLUTE)
+    endif ()
     set (_boost_src  "${_cbd}/_deps/boost-src")
     set (_boost_bld  "${_cbd}/_deps/boost-build/libs")
     set (_rpclib_src "${_cbd}/_deps/rpclib-src")
@@ -235,6 +246,8 @@ carla_message ("CARLA Building CarlaStudio application (top-layer app module)")
 add_library (
   carla-studio-core STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/core/studio_app_context.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/sensors/camera_presets.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/sensors/bandwidth_shares.cpp
 )
 
 target_include_directories (
@@ -253,6 +266,7 @@ target_link_libraries (
 add_library (
   carla-studio-utils STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/utils/resource_fit.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/utils/system_stats.cpp
 )
 
 target_include_directories (
@@ -262,6 +276,54 @@ target_include_directories (
 
 target_link_libraries (
   carla-studio-utils PUBLIC
+  ${CARLA_STUDIO_QT_CORE_TARGET}
+)
+
+# Game controllers: platform-neutral state/mapping/evdev decoding plus one thin
+# backend per OS (GameController.framework on macOS, evdev + legacy js on
+# Linux). Pure Qt Core, no external library.
+if (APPLE)
+  enable_language (OBJCXX)
+endif ()
+
+add_library (
+  carla-studio-input STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_mapping.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_evdev.cpp
+)
+
+if (APPLE)
+  target_sources (carla-studio-input PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_mac.mm)
+  set_source_files_properties (
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_mac.mm PROPERTIES
+    COMPILE_OPTIONS "-fobjc-arc")
+  target_link_libraries (carla-studio-input PUBLIC
+    "-framework GameController" "-framework Foundation")
+elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_sources (carla-studio-input PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_linux.cpp)
+elseif (WIN32)
+  target_sources (carla-studio-input PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_windows.cpp)
+else ()
+  target_sources (carla-studio-input PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/input/gamepad_backend_null.cpp)
+endif ()
+
+set_target_properties (
+  carla-studio-input PROPERTIES
+  AUTOMOC ON
+)
+
+target_include_directories (
+  carla-studio-input PUBLIC
+  ${CARLA_STUDIO_SOURCE_DIR}
+)
+
+target_link_libraries (
+  carla-studio-input PUBLIC
   ${CARLA_STUDIO_QT_CORE_TARGET}
 )
 
@@ -272,12 +334,14 @@ target_link_libraries (
 add_library (
   carla-studio-integ STATIC
   ${CMAKE_CURRENT_SOURCE_DIR}/integrations/hf/hugging_face.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/integrations/auth/github_auth.cpp
 )
 
 target_include_directories (
   carla-studio-integ PUBLIC
   ${CARLA_STUDIO_SOURCE_DIR}
   ${CMAKE_CURRENT_SOURCE_DIR}/integrations/hf
+  ${CMAKE_CURRENT_SOURCE_DIR}/integrations/auth
 )
 
 target_link_libraries (
@@ -288,6 +352,7 @@ target_link_libraries (
 
 add_library (
   carla-studio-setup-wizard STATIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/setup/patch_apply.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/setup/prereq_probe.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/setup/setup_wizard_dialog.cpp
 )
@@ -302,10 +367,18 @@ target_include_directories (
   ${CARLA_STUDIO_SOURCE_DIR}
 )
 
+# Where this Studio was built from, so the wizard can rebuild Studio against a CARLA tree it just built.
+target_compile_definitions (
+  carla-studio-setup-wizard PRIVATE
+  "CARLA_STUDIO_REPO_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
+)
+
 target_link_libraries (
   carla-studio-setup-wizard PUBLIC
   ${CARLA_STUDIO_QT_WIDGETS_TARGET}
   ${CARLA_STUDIO_QT_NETWORK_TARGET}
+  carla-studio-integ     # the sign-in buttons store their tokens through it
+  carla-studio-utils     # the build monitor's CPU, memory and GPU readings
 )
 
 add_library (
@@ -533,6 +606,7 @@ target_link_libraries (
   ${CARLA_STUDIO_QT_WIDGETS_TARGET}
   carla-studio-core
   carla-studio-utils
+  carla-studio-input
   carla-studio-integ
   carla-studio-vehicle-import
   carla-studio-setup-wizard
@@ -558,17 +632,30 @@ target_sources (carla-studio PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/core/preview_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/scenario_cli.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/keepalive_cli.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/interfaces/camera_cli.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/sensors/bandwidth_bar.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/core/stack_cli.cpp
 )
 
+if (APPLE)
+  # The static libraries reference each other, so the linker sees some twice; that is intended.
+  target_link_options (carla-studio PRIVATE -Wl,-no_warn_duplicate_libraries)
+endif ()
+
+if (APPLE)
+  # Inside a .app, Contents/MacOS may only hold signed code; data goes to Resources.
+  set (CARLA_STUDIO_CFG_DIR "$<TARGET_FILE_DIR:carla-studio>/../Resources/cfg")
+else ()
+  set (CARLA_STUDIO_CFG_DIR "$<TARGET_FILE_DIR:carla-studio>/cfg")
+endif ()
 add_custom_command (TARGET carla-studio POST_BUILD
-  COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:carla-studio>/cfg"
+  COMMAND ${CMAKE_COMMAND} -E make_directory "${CARLA_STUDIO_CFG_DIR}"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/utils/launch/terminal_launch_map.json"
-    "$<TARGET_FILE_DIR:carla-studio>/cfg/terminal_launch_map.json"
+    "${CARLA_STUDIO_CFG_DIR}/terminal_launch_map.json"
   COMMAND ${CMAKE_COMMAND} -E copy_if_different
     "${CMAKE_CURRENT_SOURCE_DIR}/cfg/env.ini"
-    "$<TARGET_FILE_DIR:carla-studio>/cfg/env.ini"
+    "${CARLA_STUDIO_CFG_DIR}/env.ini"
 )
 
 carla_add_executable (
@@ -615,13 +702,17 @@ if (TARGET carla-client)
           -Wno-sign-conversion
           -Wno-shadow
           -Wno-undef
-          -Wno-class-memaccess
         )
+      endif ()
+      # GCC-only flag; Clang rejects it as an unknown warning option under -Werror.
+      if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options (${_t} PRIVATE -Wno-class-memaccess)
       endif ()
     endif ()
   endforeach ()
 else ()
-  carla_warning ("carla-client target is unavailable; configure from the CARLA workspace root with BUILD_CARLA_CLIENT=ON and BUILD_CARLA_STUDIO=ON for full LibCarla integration.")
+  # A standalone build is normal; libCARLA is optional (make all CARLA_DIR=...).
+  message (STATUS "CARLA: libCARLA not linked (standalone build, using the Python API driver).")
 endif ()
 
 if (CARLA_STUDIO_QT3D_AVAILABLE)
@@ -717,12 +808,15 @@ if (CARLA_STUDIO_QT_TEST_TARGET)
     ${CARLA_STUDIO_QT_WIDGETS_TARGET}
     carla-studio-core
     carla-studio-utils
+    carla-studio-input
     carla-studio-vehicle-import
+    carla-studio-setup-wizard
   )
 
   target_compile_definitions (
     carla-studio-tests PRIVATE
     "CARLA_STUDIO_SOURCE_PATH=\"${CARLA_STUDIO_APP_SOURCE}\""
+    "CARLA_STUDIO_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
   )
 
   if (BUILD_TESTING)
@@ -744,6 +838,7 @@ if (CARLA_STUDIO_QT_TEST_TARGET)
     ${CARLA_STUDIO_QT_NETWORK_TARGET}
     carla-studio-core
     carla-studio-utils
+    carla-studio-input
     carla-studio-vehicle-import
   )
   if (CARLA_STUDIO_QT3D_AVAILABLE)
@@ -763,6 +858,7 @@ if (CARLA_STUDIO_QT_TEST_TARGET)
   target_compile_definitions (
     carla-studio-test-suite PRIVATE
     "CARLA_STUDIO_SOURCE_PATH=\"${CARLA_STUDIO_APP_SOURCE}\""
+    "CARLA_STUDIO_SOURCE_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}\""
     "CARLA_STUDIO_REPO_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}/..\""
     "CARLA_STUDIO_TESTS_DIR=\"${CMAKE_CURRENT_SOURCE_DIR}/tests\""
     "CARLA_STUDIO_BINARY_PATH=\"$<TARGET_FILE:carla-studio>\""

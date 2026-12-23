@@ -44,6 +44,7 @@ static const struct { const char *id; int level; const char *label; } kLevels[] 
 int carla_cli_actuate_main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
     QCoreApplication::setOrganizationName("CARLA Simulator");
+    QCoreApplication::setOrganizationDomain("carla.org");  // same identity as the GUI: on macOS the domain picks the settings file
     QCoreApplication::setApplicationName("CARLA Studio");
 
     const QStringList args = app.arguments();

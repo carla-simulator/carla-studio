@@ -74,6 +74,7 @@ bool VehiclePreviewPage::eventFilter(QObject *, QEvent *) { return false; }
 #include <Qt3DCore/QEntity>
 #include <Qt3DCore/QTransform>
 #include <Qt3DExtras/Qt3DWindow>
+#include "utils/qt3d_support.h"
 #include <Qt3DExtras/QOrbitCameraController>
 #include <Qt3DExtras/QPhongMaterial>
 #include <Qt3DExtras/QPhongAlphaMaterial>
@@ -612,6 +613,7 @@ VehiclePreviewPage::VehiclePreviewPage(QWidget *parent) : QWidget(parent)
   mainRow->setSpacing(0);
   mainRow->addWidget(m_left_stack,  0);
   mainRow->addWidget(m_container,  1);
+  if (QWidget *ph = studio::utils::hideUnusableQt3d(m_container, this)) mainRow->addWidget(ph, 1);
   mainRow->addWidget(m_right_stack, 0);
   outer->addLayout(mainRow, 1);
 

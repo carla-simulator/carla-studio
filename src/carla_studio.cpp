@@ -72,6 +72,7 @@
 #include <QJsonParseError>
 #include <QSet>
 #include <QSettings>
+#include "integrations/auth/github_auth.h"
 #include <chrono>
 #include <thread>
 #include <QPalette>
@@ -135,8 +136,12 @@
 #ifndef Q_OS_WIN
 #include <pthread.h>
 #include <execinfo.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <netdb.h>
 #endif
 #include <QElapsedTimer>
+#include <QStyleHints>
 #include <atomic>
 
 // ── SparklineWidget ──────────────────────────────────────────────────────────
@@ -198,7 +203,7 @@ protected:
         p.drawPolygon(fill);
 
         // Stroke
-        QPen pen(m_color, 1.5f, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        QPen pen(m_color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         p.setBrush(Qt::NoBrush);
         p.setPen(pen);
         p.drawPolyline(poly);
@@ -306,10 +311,8 @@ private:
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/select.h>
-#include <linux/joystick.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
-#define CARLA_STUDIO_HAS_LINUX_JOYSTICK 1
 #endif
 
 #if defined(__APPLE__)
@@ -320,6 +323,7 @@ private:
 #endif
 
 #include "utils/platform_proc.h"
+#include "input/gamepad.h"
 
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
 #include <carla/Version.h>
@@ -352,7 +356,14 @@ private:
 #include <carla/client/Waypoint.h>
 #include <carla/rpc/WeatherParameters.h>
 #include <carla/rpc/OpendriveGenerationParameters.h>
+// The navigation agents (L1-L5 self-drive) arrived in CARLA PR #9707 on ue5-dev. A client library built
+// from a branch without them (e.g. ue5-dev-mac) still lets Studio start, attach, preview and measure
+// sensors: only the self-drive levels are switched off, and the UI says why.
+// CARLA_STUDIO_FORCE_NO_NAV_AGENTS builds the no-agents variant on purpose (used to test it).
+#if !defined(CARLA_STUDIO_FORCE_NO_NAV_AGENTS) && __has_include(<carla/agents/navigation/BehaviorAgent.h>)
 #include <carla/agents/navigation/BehaviorAgent.h>
+#define CARLA_STUDIO_HAS_NAV_AGENTS 1
+#endif
 #endif
 
 #ifdef CARLA_STUDIO_WITH_QT3D
@@ -361,8 +372,13 @@ private:
 #endif
 
 #include "traffic/player_slots.h"
+#include "utils/system_stats.h"
+#include "sensors/camera_presets.h"
+#include "sensors/bandwidth_bar.h"
+#include <QInputDialog>
 #include "vehicle/mount/sensor_mount_key.h"
 #include "utils/resource_fit.h"
+#include "utils/carla_app_bundle.h"
 #include "integrations/hf/hugging_face.h"
 #include "setup/setup_wizard_dialog.h"
 #include "vehicle/import/vehicle_preview_window.h"
@@ -393,6 +409,40 @@ struct ThemeDef {
   bool isDark;
   const char *qss;
 };
+
+// Plain POSIX connect with a timeout: "is something listening on host:port?". Used by capture,
+// where a Qt socket gave false positives; works the same on macOS, Linux and in containers.
+static bool tcpPortOpen(const QString &host, int port, int timeoutMs) {
+#ifdef Q_OS_WIN
+  QTcpSocket socket;
+  socket.connectToHost(host, static_cast<quint16>(port));
+  return socket.waitForConnected(timeoutMs);
+#else
+  struct addrinfo hints{}; hints.ai_socktype = SOCK_STREAM;
+  struct addrinfo *res = nullptr;
+  if (getaddrinfo(host.toUtf8().constData(), QByteArray::number(port).constData(), &hints, &res) != 0 || !res)
+    return false;
+  bool open = false;
+  for (struct addrinfo *ai = res; ai && !open; ai = ai->ai_next) {
+    const int fd = ::socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+    if (fd < 0) continue;
+    ::fcntl(fd, F_SETFL, ::fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+    int rc = ::connect(fd, ai->ai_addr, ai->ai_addrlen);
+    if (rc == 0) {
+      open = true;
+    } else if (errno == EINPROGRESS) {
+      struct pollfd pfd{fd, POLLOUT, 0};
+      if (::poll(&pfd, 1, timeoutMs) == 1) {
+        int err = 0; socklen_t len = sizeof err;
+        open = ::getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0;
+      }
+    }
+    ::close(fd);
+  }
+  freeaddrinfo(res);
+  return open;
+#endif
+}
 
 static const char *const kLightQssStr = R"QSS(
   QWidget {
@@ -1235,6 +1285,7 @@ bool dispatchSubcommand(int argc, char *argv[]) {
   else if (sub == "preview")                 std::exit(carla_cli_preview_main(sub_argc, sub_argv.data()));
   else if (sub == "scenario")                std::exit(carla_cli_scenario_main(sub_argc, sub_argv.data()));
   else if (sub == "keepalive")               std::exit(carla_cli_keepalive_main(sub_argc, sub_argv.data()));
+  else if (sub == "camera-test")             std::exit(carla_cli_camera_test_main(sub_argc, sub_argv.data()));
   else if (sub == "stack")                   std::exit(carla_cli_stack_main(sub_argc, sub_argv.data()));
   else if (sub == "run-test-suite") {
 #if defined(Q_OS_WIN)
@@ -1296,6 +1347,7 @@ bool dispatchSubcommand(int argc, char *argv[]) {
       "  carla-studio preview [--directory <dir>]      ROS2 preview control\n"
       "  carla-studio scenario [--scenario <s>]        TeraSim scenario\n"
       "  carla-studio keepalive [disable|enable|status|run]  system keepalive\n"
+      "  carla-studio camera-test [--list|--preset ID|--vendor NAME|--modes all]  stream camera presets, print bandwidth\n"
       "  carla-studio stack [--terminator]             launch full cosim stack\n"
       "  carla-studio stop --full                      stop full stack\n"
       "  carla-studio help                              this message\n");
@@ -1310,7 +1362,12 @@ bool dispatchSubcommand(int argc, char *argv[]) {
 static void applyEnvironmentDefaults() {
   QSettings app;
 
-  const QString iniPath = QCoreApplication::applicationDirPath() + "/cfg/env.ini";
+  QString iniPath = QCoreApplication::applicationDirPath() + "/cfg/env.ini";
+#ifdef Q_OS_MACOS
+  // In a .app bundle, data lives in Contents/Resources (Contents/MacOS is sealed by codesign).
+  if (!QFileInfo::exists(iniPath))
+    iniPath = QCoreApplication::applicationDirPath() + "/../Resources/cfg/env.ini";
+#endif
   const bool hasIni = QFileInfo::exists(iniPath);
 
   // Read from env.ini if present, otherwise return the hardcoded fallback.
@@ -1534,6 +1591,15 @@ int main(int argc, char *argv[]) {
     fmt.setSwapBehavior(QSurfaceFormat::DoubleBuffer);
     QSurfaceFormat::setDefaultFormat(fmt);
   }
+
+#ifdef Q_OS_LINUX
+  // Capture / CLI automation on a box with no display (SSH session, container, CI): render
+  // off-screen instead of failing with "no Qt platform plugin could be initialized". A caller
+  // that chose a platform, or has a display, is left alone.
+  if (qEnvironmentVariableIsEmpty("DISPLAY") && qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")
+      && qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM"))
+    qputenv("QT_QPA_PLATFORM", "offscreen");
+#endif
 
   QApplication app(argc, argv);
   app.setApplicationName("CARLA Studio");
@@ -1793,6 +1859,23 @@ int main(int argc, char *argv[]) {
   optNoSound->setCheckable(true);
   QAction *optRos2 = new QAction("ROS Native (--ros2)", &window);
   optRos2->setCheckable(true);
+  // CARLA 1.0 selects the DDS middleware with -rmw= (fastdds is the default).
+  QAction *optRosCyclone = new QAction("ROS DDS: CycloneDDS (-rmw=cyclonedds)", &window);
+  optRosCyclone->setCheckable(true);
+  optRosCyclone->setToolTip("CARLA 1.0 only; applies when ROS Native is on. Default middleware is Fast DDS.");
+  QActionGroup *viewportProfileGroup = new QActionGroup(&window);
+  viewportProfileGroup->setExclusive(true);
+  QMenu *viewportProfileMenu = new QMenu("Viewport profile (CARLA 1.0)", &window);
+  {
+    QAction *def = viewportProfileMenu->addAction("(server default)");
+    def->setCheckable(true); def->setChecked(true);
+    viewportProfileGroup->addAction(def);
+    for (const QString &pn : studio::sensors::builtinProfileNames()) {
+      QAction *a = viewportProfileMenu->addAction(pn);
+      a->setCheckable(true); a->setData(pn);
+      viewportProfileGroup->addAction(a);
+    }
+  }
   QAction *optPreferNvidia = new QAction("Prefer NVIDIA (-prefernvidia)", &window);
   optPreferNvidia->setCheckable(true);
 
@@ -2534,6 +2617,9 @@ int main(int argc, char *argv[]) {
   connGroup->setLayout(connLayout);
 
   QList<qint64> trackedCarlaPids;
+  // PIDs this Studio itself started. Only these are terminated when Studio exits; processes
+  // found by discoverCarlaSimPids() (a simulator launched elsewhere) stay untouched.
+  QSet<qint64> studioStartedPids;
   bool launchRequestedOrRunning = false;
   QString g_dockerContainerId;
   bool rootConfiguredOk = false;
@@ -2589,6 +2675,27 @@ int main(int argc, char *argv[]) {
     }
   };
 
+  auto rememberStartedPid = [&](qint64 pid) {
+    if (pid > 0) studioStartedPids.insert(pid);
+    rememberPid(pid);
+  };
+
+  // True if pid is, or descends from, a process this Studio started.
+  auto isStudioStartedTree = [&](qint64 pid) -> bool {
+    qint64 cur = pid;
+    for (int depth = 0; depth < 8 && cur > 1; ++depth) {
+      if (studioStartedPids.contains(cur)) return true;
+      QProcess ps;
+      ps.start("/bin/ps", QStringList() << "-o" << "ppid=" << "-p" << QString::number(cur));
+      ps.waitForFinished(500);
+      bool ok = false;
+      const qint64 parent = QString::fromLocal8Bit(ps.readAllStandardOutput()).trimmed().toLongLong(&ok);
+      if (!ok || parent <= 1) return false;
+      cur = parent;
+    }
+    return false;
+  };
+
   auto discoverCarlaSimPids = [&]() {
     QProcess finder;
     finder.start("/bin/bash", QStringList() << "-lc"
@@ -2598,8 +2705,8 @@ int main(int argc, char *argv[]) {
     for (const QString &token : out.split('\n', Qt::SkipEmptyParts)) {
       bool ok = false;
       const qint64 pid = token.trimmed().toLongLong(&ok);
-      if (ok) {
-        rememberPid(pid);
+      if (ok && isStudioStartedTree(pid)) {
+        rememberStartedPid(pid);   // on Linux the simulator is a child of CarlaUnreal.sh
       }
     }
   };
@@ -2960,36 +3067,18 @@ int main(int argc, char *argv[]) {
   bool l1Pressed = false, r1Pressed = false;
   bool l3Pressed = false, r3Pressed = false;
   bool dpadUpPressed = false, dpadDownPressed = false, dpadLeftPressed = false, dpadRightPressed = false;
-#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
-  int jsFd = -1;
+  bool jsConnected = false;
+  QStringList jsDeviceNames;
+  auto *gamepadManager = new carla_studio::input::GamepadManager(&window);
   QString jsName;
-#endif
   std::vector<QWidget *> joystickMirrorWindows;
   std::vector<QLabel *> joystickMirrorTelemetryLabels;
 
-#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
-  auto scanJoystickDevices = [&]() -> QStringList {
-    QStringList names;
-#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
-    for (int index = 0; index < 8; ++index) {
-      const QString path = QString("/dev/input/js%1").arg(index);
-      int fd = open(path.toStdString().c_str(), O_RDONLY | O_NONBLOCK);
-      if (fd < 0) {
-        continue;
-      }
-      char nameBuf[128] = {0};
-      QString resolvedName = QString("Joystick %1").arg(index + 1);
-      if (ioctl(fd, JSIOCGNAME(sizeof(nameBuf)), nameBuf) >= 0 && std::strlen(nameBuf) > 0) {
-        resolvedName = QString::fromLocal8Bit(nameBuf);
-      }
-      close(fd);
-      names.append(resolvedName);
-    }
-#endif
-    return names;
+  [[maybe_unused]] auto scanJoystickDevices = [&]() -> QStringList {
+    return gamepadManager->deviceNames();
   };
 
-  auto rebuildJoystickMirrorWindows = [&](const QStringList &allJoysticks) {
+  [[maybe_unused]] auto rebuildJoystickMirrorWindows = [&](const QStringList &allJoysticks) {
     for (QWidget *windowPtr : joystickMirrorWindows) {
       if (windowPtr) {
         windowPtr->close();
@@ -3030,7 +3119,6 @@ int main(int argc, char *argv[]) {
       joystickMirrorTelemetryLabels.push_back(mirrorTelemetry);
     }
   };
-#endif
 
   auto updateTelemetry = [&]() {
     leftUpLabel->setText("↑");
@@ -3122,138 +3210,77 @@ int main(int argc, char *argv[]) {
   };
 
   auto tryConnectJoystick = [&]() {
-#ifndef CARLA_STUDIO_HAS_LINUX_JOYSTICK
-    resetJoystickUi();
-    return;
-#else
-    if (jsFd >= 0) {
+    const QVector<carla_studio::input::GamepadDeviceInfo> devices = gamepadManager->devices();
+    if (devices.isEmpty()) {
+      jsConnected = false;
+      jsDeviceNames.clear();
+      jsName.clear();
+      resetJoystickUi();
       return;
     }
 
-    const char *paths[] = {"/dev/input/js0", "/dev/input/js1", "/dev/input/js2"};
-    for (const char *path : paths) {
-      int fd = open(path, O_RDONLY | O_NONBLOCK);
-      if (fd < 0) {
-        continue;
-      }
-
-      jsFd = fd;
-      char nameBuf[128] = {0};
-      if (ioctl(jsFd, JSIOCGNAME(sizeof(nameBuf)), nameBuf) >= 0 && std::strlen(nameBuf) > 0) {
-        jsName = QString::fromLocal8Bit(nameBuf);
+    jsConnected = true;
+    jsName = devices.first().name;
+    jsDeviceNames = gamepadManager->deviceNames();
+    jsStatus->setText("Joystick connected: " + jsName);
+    setControlGroupConnected(jsGroup, true);
+    int usbCount = 0;
+    int btCount = 0;
+    for (const auto &device : devices) {
+      const QString lower = device.name.toLower();
+      if (device.connection == carla_studio::input::GamepadConnection::Bluetooth ||
+          lower.contains("bluetooth") || lower.contains("wireless")) {
+        ++btCount;
       } else {
-        jsName = "Generic Gamepad";
+        ++usbCount;
       }
-
-      jsStatus->setText("Joystick connected: " + jsName);
-      setControlGroupConnected(jsGroup, true);
-      const QString lower = jsName.toLower();
-      const bool isBluetooth = lower.contains("bluetooth") || lower.contains("wireless");
-      const QStringList connectedNames = scanJoystickDevices();
-      int usbCount = 0;
-      int btCount = 0;
-      for (const QString &connected : connectedNames) {
-        const QString connectedLower = connected.toLower();
-        if (connectedLower.contains("bluetooth") || connectedLower.contains("wireless")) {
-          ++btCount;
-        } else {
-          ++usbCount;
-        }
-      }
-      if (connectedNames.isEmpty()) {
-        usbCount = isBluetooth ? 0 : 1;
-        btCount = isBluetooth ? 1 : 0;
-      }
-      usbCountText->setText(QString("x%1").arg(usbCount));
-      bluetoothCountText->setText(QString("x%1").arg(btCount));
-      setIndicatorState(usbIndicator, usbCount > 0);
-      setIndicatorState(bluetoothIndicator, btCount > 0);
-      assignments->setText(QString("#1 %1 -> EGO Vehicle Control").arg(jsName));
-      rebuildJoystickMirrorWindows(connectedNames);
-      updateTelemetry();
-      return;
     }
-
-    resetJoystickUi();
-#endif
+    usbCountText->setText(QString("x%1").arg(usbCount));
+    bluetoothCountText->setText(QString("x%1").arg(btCount));
+    setIndicatorState(usbIndicator, usbCount > 0);
+    setIndicatorState(bluetoothIndicator, btCount > 0);
+    assignments->setText(QString("#1 %1 -> EGO Vehicle Control").arg(jsName));
+    rebuildJoystickMirrorWindows(jsDeviceNames);
+    updateTelemetry();
   };
 
   auto pollJoystick = [&]() {
-#ifndef CARLA_STUDIO_HAS_LINUX_JOYSTICK
-    return;
-#else
-    if (jsFd < 0) {
-      tryConnectJoystick();
-      return;
-    }
-
-    bool changed = false;
-    js_event event;
-    while (true) {
-      const ssize_t bytesRead = read(jsFd, &event, sizeof(event));
-      if (bytesRead == static_cast<ssize_t>(sizeof(event))) {
-        const unsigned char type = static_cast<unsigned char>(event.type & ~JS_EVENT_INIT);
-        if (type == JS_EVENT_AXIS) {
-          const double value = static_cast<double>(event.value) / 32767.0;
-          switch (event.number) {
-            case 0: lx = value; changed = true; break;
-            case 1: ly = value; changed = true; break;
-            case 2: lt = (value + 1.0) / 2.0; changed = true; break;
-            case 3: rx = value; changed = true; break;
-            case 4: ry = value; changed = true; break;
-            case 5: rt = (value + 1.0) / 2.0; changed = true; break;
-            case 6:
-              dpadLeftPressed = (value < -0.5);
-              dpadRightPressed = (value > 0.5);
-              changed = true;
-              break;
-            case 7:
-              dpadUpPressed = (value < -0.5);
-              dpadDownPressed = (value > 0.5);
-              changed = true;
-              break;
-            default: break;
-          }
-        } else if (type == JS_EVENT_BUTTON) {
-          const bool pressed = (event.value != 0);
-          switch (event.number) {
-            case 0: aPressed = pressed; changed = true; break;
-            case 1: bPressed = pressed; changed = true; break;
-            case 2: xPressed = pressed; changed = true; break;
-            case 3: yPressed = pressed; changed = true; break;
-            case 4: l1Pressed = pressed; changed = true; break;
-            case 5: r1Pressed = pressed; changed = true; break;
-            case 9: l3Pressed = pressed; changed = true; break;
-            case 10: r3Pressed = pressed; changed = true; break;
-            default: break;
-          }
-        }
-      } else {
-        if (bytesRead < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-          break;
-        }
-
-        close(jsFd);
-        jsFd = -1;
+    gamepadManager->pollOnce();
+    if (gamepadManager->deviceCount() == 0) {
+      if (jsConnected) {
+        jsConnected = false;
+        jsDeviceNames.clear();
         jsName.clear();
         resetJoystickUi();
-        return;
       }
+      return;
+    }
+    if (!jsConnected || gamepadManager->deviceNames() != jsDeviceNames) {
+      tryConnectJoystick();
     }
 
+    const carla_studio::input::GamepadState pad = gamepadManager->state(0);
+    const bool changed =
+      lx != pad.lx || ly != pad.ly || rx != pad.rx || ry != pad.ry ||
+      lt != pad.lt || rt != pad.rt ||
+      aPressed != pad.a || bPressed != pad.b || xPressed != pad.x || yPressed != pad.y ||
+      l1Pressed != pad.l1 || r1Pressed != pad.r1 || l3Pressed != pad.l3 || r3Pressed != pad.r3 ||
+      dpadUpPressed != pad.dpadUp || dpadDownPressed != pad.dpadDown ||
+      dpadLeftPressed != pad.dpadLeft || dpadRightPressed != pad.dpadRight;
+    lx = pad.lx; ly = pad.ly; rx = pad.rx; ry = pad.ry;
+    lt = pad.lt; rt = pad.rt;
+    aPressed = pad.a; bPressed = pad.b; xPressed = pad.x; yPressed = pad.y;
+    l1Pressed = pad.l1; r1Pressed = pad.r1; l3Pressed = pad.l3; r3Pressed = pad.r3;
+    dpadUpPressed = pad.dpadUp; dpadDownPressed = pad.dpadDown;
+    dpadLeftPressed = pad.dpadLeft; dpadRightPressed = pad.dpadRight;
     if (changed) {
       updateTelemetry();
     }
-#endif
   };
 
   QTimer *joystickTimer = new QTimer(&window);
   QObject::connect(joystickTimer, &QTimer::timeout, &window, [&]() { pollJoystick(); });
-#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
   joystickTimer->start(50);
-#else
-  Q_UNUSED(joystickTimer);
-#endif
 
   QTimer *keyboardStateTimer = new QTimer(&window);
   QObject::connect(keyboardStateTimer, &QTimer::timeout, &window, [&]() {
@@ -3329,7 +3356,13 @@ int main(int argc, char *argv[]) {
       }
     }
 
-    if (QFileInfo(root + "/CarlaUnreal.sh").isFile()) return QStringLiteral("0.10.0");
+    // Packages put the version in the directory name (Carla-1.0-Linux-Shipping);
+    // otherwise leave it to the caller, which falls back to the linked libcarla.
+    if (QFileInfo(root + "/CarlaUnreal.sh").isFile()) {
+      static const QRegularExpression kDirVersion(QStringLiteral("(?:^|[-_])(\\d+\\.\\d+(?:\\.\\d+)?)(?:[-_]|$)"));
+      const QRegularExpressionMatch m = kDirVersion.match(QFileInfo(root).fileName());
+      if (m.hasMatch()) return m.captured(1);
+    }
     return QString();
   };
 
@@ -3473,7 +3506,14 @@ int main(int argc, char *argv[]) {
 
     const bool hasUE4    = QFileInfo(path + "/CarlaUE4.sh").isFile();
     const bool hasUE5    = QFileInfo(path + "/CarlaUE5.sh").isFile();
-    const bool hasUnreal = QFileInfo(path + "/CarlaUnreal.sh").isFile();
+    // macOS packages are app bundles (CarlaUnreal-Mac-Shipping.app, ...), not .sh launchers.
+    // CARLA_ROOT may be the .app bundle itself (macOS), or the folder that contains it.
+    const bool hasMacApp =
+        !studio::utils::macAppExecutable(path).isEmpty()
+        || QFileInfo(path + "/CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping").isFile()
+        || QFileInfo(path + "/Mac/CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping").isFile()
+        || QFileInfo(path + "/CarlaUnreal.app/Contents/MacOS/CarlaUnreal").isFile();
+    const bool hasUnreal = QFileInfo(path + "/CarlaUnreal.sh").isFile() || hasMacApp;
     const QString envUnrealPath = QString::fromLocal8Bit(qgetenv("CARLA_UNREAL_ENGINE_PATH")).trimmed();
 
     auto inferEngine = [&]() -> QString {
@@ -3540,7 +3580,12 @@ int main(int argc, char *argv[]) {
     }
     if (optRos2->isChecked()) {
       args << "--ros2";
+      if (optRosCyclone->isChecked()) args << "-rmw=cyclonedds";
     }
+    // CARLA 1.0 spectator/viewport post-process profile (default: Cinematic).
+    if (QAction *vp = viewportProfileGroup->checkedAction(); vp && !vp->data().toString().isEmpty())
+      args << QString("-ini:Engine:[ConsoleVariables]:carla.PostProcess.ViewportProfile=%1")
+                .arg(vp->data().toString());
     if (optPreferNvidia->isChecked()) {
       args << "-prefernvidia";
     }
@@ -3855,8 +3900,6 @@ int main(int argc, char *argv[]) {
   qint64  remoteGpuLastMemUsedMiB = -1;
   qint64  remoteGpuLastMemTotalMiB = -1;
   // Local /proc CPU sampling state
-  qint64  localCpuPrevIdle  = 0;
-  qint64  localCpuPrevTotal = 0;
   // carla-studio self-CPU sampling (/proc/self/stat jiffies)
   qint64  selfCpuPrevJiffies = 0;
   qint64  selfCpuPrevWallMs  = 0;
@@ -3882,95 +3925,40 @@ int main(int argc, char *argv[]) {
     gpuCard->setVisible(isRemote);
     netCard->setVisible(isRemote);
 
-    // ── Local machine /proc stats (always updated regardless of remote) ─────
-    {
-      // CPU from /proc/stat
-      QFile cpuF("/proc/stat");
-      if (cpuF.open(QIODevice::ReadOnly)) {
-        const QString ln = QString::fromLocal8Bit(cpuF.readLine()).trimmed();
-        if (ln.startsWith("cpu ")) {
-          const QStringList tok = ln.mid(4).split(' ', Qt::SkipEmptyParts);
-          if (tok.size() >= 4) {
-            const qint64 user  = tok[0].toLongLong();
-            const qint64 nice  = tok[1].toLongLong();
-            const qint64 sys   = tok[2].toLongLong();
-            const qint64 idle  = tok[3].toLongLong();
-            qint64 total = user + nice + sys + idle;
-            for (int i = 4; i < tok.size(); ++i) total += tok[i].toLongLong();
-            if (localCpuPrevTotal > 0) {
-              const qint64 diffIdle  = idle  - localCpuPrevIdle;
-              const qint64 diffTotal = total - localCpuPrevTotal;
-              const double pct = (diffTotal > 0)
-                ? (1.0 - double(diffIdle) / double(diffTotal)) * 100.0 : 0.0;
-              totalCpuBarL->setValue(int(pct));
-              cpuValueLabelL->setText(QString("%1%").arg(pct, 0, 'f', 1));
-              cpuSubLabelL->setText(QString("≈ %1 cores").arg(
-                pct / 100.0 * QThread::idealThreadCount(), 0, 'f', 1));
-              cpuSparklineL->addSample(pct);
-            } else {
-              cpuValueLabelL->setText(QStringLiteral("…"));
-            }
-            localCpuPrevIdle  = idle;
-            localCpuPrevTotal = total;
-          }
-        }
+    // ── Local usage: Studio itself and the processes it started, not the whole machine ──
+    if (!isRemote) {
+      static carla_studio_stats::ProcessSampler localSampler;
+      QList<qint64> roots;
+      roots << QCoreApplication::applicationPid();
+      for (qint64 pid : trackedCarlaPids) roots << pid;
+      const carla_studio_stats::Usage u = localSampler.sample(roots);
+      const QString who = QString("Studio and the %1 process(es) it started or runs").arg(std::max(0, u.processes - 1));
+      for (QWidget *w : {static_cast<QWidget *>(cpuCardL), static_cast<QWidget *>(memCardL), static_cast<QWidget *>(gpuCardL)})
+        if (w) w->setToolTip(who);
+      if (u.valid) {
+        totalCpuBarL->setValue(int(u.cpuPct));
+        cpuValueLabelL->setText(QString("%1%").arg(u.cpuPct, 0, 'f', 1));
+        cpuSubLabelL->setText(QString("≈ %1 cores").arg(u.cores, 0, 'f', 1));
+        cpuSparklineL->addSample(u.cpuPct);
+      } else {
+        cpuValueLabelL->setText(QStringLiteral("…"));
       }
-      // MEM from /proc/meminfo (readAll + regex — avoids line-read timing issues)
-      {
-        QFile memF("/proc/meminfo");
-        if (memF.open(QIODevice::ReadOnly)) {
-          const QString content = QString::fromLocal8Bit(memF.readAll());
-          static const QRegularExpression reTot(R"(MemTotal:\s+(\d+))");
-          static const QRegularExpression reAvail(R"(MemAvailable:\s+(\d+))");
-          const auto mTot   = reTot.match(content);
-          const auto mAvail = reAvail.match(content);
-          if (mTot.hasMatch() && mAvail.hasMatch()) {
-            const qint64 memTotal = mTot.captured(1).toLongLong();
-            const qint64 memAvail = mAvail.captured(1).toLongLong();
-            if (memTotal > 0) {
-              const double pct    = (1.0 - double(memAvail) / double(memTotal)) * 100.0;
-              const double usedGB = double(memTotal - memAvail) / 1048576.0;
-              const double totGB  = double(memTotal) / 1048576.0;
-              totalMemBarL->setValue(int(pct));
-              memValueLabelL->setText(QString("%1 GB").arg(usedGB, 0, 'f', 1));
-              memSubLabelL->setText(QString("%1 / %2 GB  (%3%)")
-                .arg(usedGB, 0, 'f', 1).arg(totGB, 0, 'f', 1).arg(pct, 0, 'f', 1));
-              memSparklineL->addSample(pct);
-            }
-          }
-        }
-      }
-    }  // ── end local /proc stats block ──────────────────────────────────
-
-      // GPU (L) from local nvidia-smi (non-blocking, 500ms max).
-      // Skip while in remote runtime to avoid excessive local probe churn.
-      if (!isRemote) {
-        QProcess localGpu;
-        localGpu.start("nvidia-smi",
-          {"--query-gpu=utilization.gpu,memory.used,memory.total",
-           "--format=csv,noheader,nounits"});
-        if (localGpu.waitForFinished(500)) {
-          const QStringList gp = QString::fromLocal8Bit(
-            localGpu.readAllStandardOutput()).trimmed().split(',');
-          if (gp.size() >= 3) {
-            const double gUtil  = gp[0].trimmed().toDouble();
-            const double gUsed  = gp[1].trimmed().toDouble();
-            const double gTotal = gp[2].trimmed().toDouble();
-            totalGpuBarL->setValue(static_cast<int>(gUtil));
-            gpuValueLabelL->setText(QString("%1%").arg(gUtil, 0, 'f', 1));
-            gpuSubLabelL->setText(QString("%1 / %2 MiB")
-              .arg(qint64(gUsed)).arg(qint64(gTotal)));
-            gpuSparklineL->addSample(gUtil);
-          }
-        } else {
-          localGpu.kill();
-          localGpu.waitForFinished(500);
-          gpuValueLabelL->setText(QStringLiteral("n/a"));
-        }
+      totalMemBarL->setValue(int(u.memPct));
+      memValueLabelL->setText(QString("%1 GB").arg(u.memGb, 0, 'f', 1));
+      memSubLabelL->setText(QString("%1 / %2 GB  (%3%)").arg(u.memGb, 0, 'f', 1).arg(u.memTotalGb, 0, 'f', 0).arg(u.memPct, 0, 'f', 1));
+      memSparklineL->addSample(u.memPct);
+      if (u.gpuPct >= 0) {
+        totalGpuBarL->setValue(int(u.gpuPct));
+        gpuValueLabelL->setText(QString("%1%").arg(u.gpuPct, 0, 'f', 1));
+        gpuSubLabelL->setText(u.gpuName);
+        gpuSparklineL->addSample(u.gpuPct);
       } else {
         gpuValueLabelL->setText(QStringLiteral("n/a"));
-        gpuSubLabelL->setText(QStringLiteral("remote runtime"));
       }
+    } else {
+      gpuValueLabelL->setText(QStringLiteral("n/a"));
+      gpuSubLabelL->setText(QStringLiteral("remote runtime"));
+    }
     if (!isRemote) discoverCarlaSimPids();
     totalCpuBar->setValue(0);
     totalMemBar->setValue(0);
@@ -4421,7 +4409,7 @@ int main(int argc, char *argv[]) {
     QMap<qint64, double> gpuMemPctByPid;
     QMap<qint64, qint64> gpuMemMiBByPid;
 
-#if !defined(__APPLE__)
+#if !defined(Q_OS_MACOS) && !defined(__APPLE__)
     {
       QProcess smProbe;
       smProbe.start("/bin/bash", QStringList() << "-lc"
@@ -4758,7 +4746,18 @@ int main(int argc, char *argv[]) {
     AssistAggressive = 4,
     AutonomousLoop   = 5,
   };
-  std::unique_ptr<carla::agents::navigation::BehaviorAgent> selfDriveAgent;
+#ifdef CARLA_STUDIO_HAS_NAV_AGENTS
+  using SelfDriveAgent = carla::agents::navigation::BehaviorAgent;
+#else
+  // Stand-in for a client library without navigation agents: never instantiated (engageSelfDrive
+  // refuses and the SAE buttons are disabled), it only lets the drive tick below compile unchanged.
+  struct SelfDriveAgent {
+    bool Done() const { return true; }
+    void SetDestination(const carla::geom::Location &) {}
+    carla::rpc::VehicleControl RunStep() { return {}; }
+  };
+#endif
+  std::unique_ptr<SelfDriveAgent> selfDriveAgent;
   SelfDriveMode selfDriveMode = SelfDriveMode::Off;
 
   auto pickForwardDestination = [&](const cg::Transform &from,
@@ -4803,6 +4802,11 @@ int main(int argc, char *argv[]) {
       return true;
     }
     if (!inAppDriveClient || !in_app_drive_vehicle) return false;
+#ifndef CARLA_STUDIO_HAS_NAV_AGENTS
+    fprintf(stderr, "[self-drive] this CARLA client library has no navigation agents "
+                    "(needs ue5-dev or the 1.0 release)\n");
+    return false;
+#else
     try {
       using BA = carla::agents::navigation::BehaviorAgent;
       BA::Behavior behavior = BA::Behavior::Normal;
@@ -4827,6 +4831,7 @@ int main(int argc, char *argv[]) {
       selfDriveMode = SelfDriveMode::Off;
       return false;
     }
+#endif
   };
 
   auto stopInAppDriver = [&]() {
@@ -4930,6 +4935,18 @@ int main(int argc, char *argv[]) {
         control.steer = -0.45f;
       } else {
         control.steer = 0.45f;
+      }
+
+      // A connected game controller or wheel drives too: right trigger throttle, left trigger brake,
+      // left stick steering. It takes over only while it is being used, so the keys still work.
+      if (gamepadManager->deviceCount() > 0) {
+        const carla_studio::input::GamepadState pad = gamepadManager->state(0);
+        if (pad.rt > 0.02 || pad.lt > 0.02 || std::fabs(pad.lx) > 0.05 || pad.b) {
+          control.throttle = static_cast<float>(pad.rt);
+          control.brake = static_cast<float>(pad.lt);
+          control.steer = static_cast<float>(std::clamp(pad.lx, -1.0, 1.0));
+          control.hand_brake = pad.b;
+        }
       }
     }
 
@@ -5625,7 +5642,7 @@ int main(int argc, char *argv[]) {
     bool ok = false;
     const qint64 manualPid = QString::fromLocal8Bit(manual.readAllStandardOutput()).trimmed().toLongLong(&ok);
     if (ok) {
-      rememberPid(manualPid);
+      rememberStartedPid(manualPid);
       setSimulationStatus("Running (python manual_control started)");
     } else {
       setSimulationStatus("Running (failed to start python manual_control)");
@@ -5842,6 +5859,9 @@ int main(int argc, char *argv[]) {
   };
 
   auto findLaunchable = [](const QString &rootPath) -> LaunchableBinary {
+    // macOS: CARLA_ROOT pointing straight at the .app bundle.
+    if (const QString appExe = studio::utils::macAppExecutable(rootPath); !appExe.isEmpty())
+      return {appExe, false};
     struct Candidate { const char *rel; bool clearIni; };
 #if defined(Q_OS_WIN)
     static const Candidate kCandidates[] = {
@@ -5850,8 +5870,11 @@ int main(int argc, char *argv[]) {
       {"CarlaUE4.exe",                   false},
       {"WindowsNoEditor/CarlaUE4.exe",   false},
     };
-#elif defined(__APPLE__)
+#elif defined(Q_OS_MACOS)
     static const Candidate kCandidates[] = {
+      {"CarlaUnreal.app/Contents/MacOS/CarlaUnreal", false},
+      {"CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping", false},
+      {"Mac/CarlaUnreal-Mac-Shipping.app/Contents/MacOS/CarlaUnreal-Mac-Shipping", false},
       {"CarlaUE4.app/Contents/MacOS/CarlaUE4", false},
       {"CarlaUE5.app/Contents/MacOS/CarlaUE5", false},
       {"CarlaUnreal.sh",                 true},
@@ -5962,11 +5985,8 @@ int main(int argc, char *argv[]) {
 
       bool carlaAlreadyRunning = false;
       {
-        QProcess probe;
-        probe.start("/bin/bash", QStringList() << "-lc"
-            << QString("ss -ltn 2>/dev/null | grep -q ':%1 '").arg(launchPort));
-        probe.waitForFinished(1500);
-        carlaAlreadyRunning = (probe.exitCode() == 0);
+        // Portable (ss is Linux-only): a TCP connect to the RPC port.
+        carlaAlreadyRunning = isCarlaPortReachable(launchPort);
       }
 
       qint64 launchDelayMs = 1500;
@@ -6002,7 +6022,7 @@ int main(int argc, char *argv[]) {
         bool ok = false;
         const qint64 pid = pidText.toLongLong(&ok);
         if (ok) {
-          rememberPid(pid);
+          rememberStartedPid(pid);
 
           QTimer::singleShot(30000, &window, [pid, &window, &setSimulationStatus]() {
             if (carla_studio_proc::pid_is_alive(pid)) return;
@@ -6027,7 +6047,10 @@ int main(int argc, char *argv[]) {
       if (launchDelayMs <= 0) {
         waitForCarlaReadyThenLaunch(rootPath, target, scenarioName, launchPort, 30000);
       } else {
-        QTimer::singleShot(launchDelayMs, &window, [&, rootPath]() {
+        // Capture the handler's locals by value: this timer fires after the click handler
+        // has returned, so reference captures would dangle (the port probe then polls garbage).
+        QTimer::singleShot(launchDelayMs, &window,
+            [&, rootPath, target, scenarioName, launchPort, waitForCarlaReadyThenLaunch]() {
         waitForCarlaReadyThenLaunch(rootPath, target, scenarioName, launchPort, 0);
         });
       }
@@ -6182,7 +6205,7 @@ int main(int argc, char *argv[]) {
     QStringList args;
     args << "-fsSL"
          << "-H" << "Accept: application/vnd.github+json";
-    const QString gh_token = QString::fromLocal8Bit(qgetenv("GITHUB_TOKEN")).trimmed();
+    const QString gh_token = carla_studio::integrations::auth::github_token();
     if (!gh_token.isEmpty()) {
       args << "-H" << QStringLiteral("Authorization: Bearer %1").arg(gh_token);
     }
@@ -8338,13 +8361,39 @@ int main(int argc, char *argv[]) {
     double lensCircleFalloff = 5.0;
     double lensCircleMultiplier = 1.0;
     double chromaticAberration = 0.0;
+    QString sensorPresetId;       // studio::sensors catalogue id, empty = none
+    QString profile;              // CARLA post_process_profile, empty = server default
+    double sensorTick = 0.0;      // seconds; 0 = leave blueprint default
   };
   QMap<QString, CameraOptics> cameraOpticsByName;
+
+  // Shared by the apply-to-hero spawn and the preview spawn. `full` also sets
+  // resolution and sensor_tick; the preview keeps its own size and its 30 fps
+  // cap, so it passes false. Attributes a blueprint lacks are skipped.
+  [[maybe_unused]] auto applyCameraOptics = [](auto &bp, const CameraOptics &o, bool full) {
+    auto trySetAttr = [&](const char *attr, const QString &v) {
+      if (bp.ContainsAttribute(attr)) bp.SetAttribute(attr, v.toStdString());
+    };
+    if (full) {
+      trySetAttr("image_size_x", QString::number(o.imgW));
+      trySetAttr("image_size_y", QString::number(o.imgH));
+      if (o.sensorTick > 0.0) trySetAttr("sensor_tick", QString::number(o.sensorTick, 'f', 6));
+    }
+    trySetAttr("fov", QString::number(o.fov, 'f', 4));
+    trySetAttr("lens_k", QString::number(o.lensK, 'f', 6));
+    trySetAttr("lens_kcube", QString::number(o.lensKcube, 'f', 6));
+    trySetAttr("lens_x_size", QString::number(o.lensXSize, 'f', 6));
+    trySetAttr("lens_y_size", QString::number(o.lensYSize, 'f', 6));
+    trySetAttr("lens_circle_falloff", QString::number(o.lensCircleFalloff, 'f', 4));
+    trySetAttr("lens_circle_multiplier", QString::number(o.lensCircleMultiplier, 'f', 4));
+    trySetAttr("chromatic_aberration_intensity", QString::number(o.chromaticAberration, 'f', 4));
+    if (!o.profile.isEmpty()) trySetAttr("post_process_profile", o.profile);
+  };
 
   auto isCameraSensorName = [](const QString &name) -> bool {
     static const QSet<QString> kCameraNames = {
       "RGB", "Depth", "Semantic Seg", "Instance Seg",
-      "DVS", "Optical Flow", "Fisheye"
+      "DVS", "Optical Flow", "Fisheye", "RT Lens"
     };
     return kCameraNames.contains(name);
   };
@@ -8703,7 +8752,7 @@ int main(int argc, char *argv[]) {
   QLabel *cameraCountLabel = new VerticalTitleLabel("×0");
   QGroupBox *cameraCategory = makeCompactCategory("Camera", QStringList()
     << "RGB" << "Depth" << "Semantic Seg" << "Instance Seg" << "DVS" << "Optical Flow" << "Fisheye"
-    << "Camera Cabin",
+    << "RT Lens" << "Camera Cabin",
     cameraCountLabel, cameraChecks, cameraGears, cameraPluses, cameraSensorCountLabels, cameraSensorCounts);
   sensorLayout->addWidget(cameraCategory);
 
@@ -8725,7 +8774,7 @@ int main(int argc, char *argv[]) {
   std::vector<int> lidarSensorCounts;
   QLabel *lidarCountLabel = new VerticalTitleLabel("×0");
   QGroupBox *lidarCategory = makeCompactCategory("LiDAR", QStringList()
-    << "Ray Cast" << "Semantic" << "Roof 360",
+    << "Ray Cast" << "Semantic" << "Roof 360" << "HSS Lidar",
     lidarCountLabel, lidarChecks, lidarGears, lidarPluses, lidarSensorCountLabels, lidarSensorCounts);
   sensorLayout->addWidget(lidarCategory);
 
@@ -9613,9 +9662,9 @@ int main(int argc, char *argv[]) {
     (*actuatePlayers)[static_cast<size_t>(11 + i)].defaultName = carla::studio::core::default_player_name(11 + i);
   }
 
-  auto detectJoystickCount = []() -> int {
-    QDir d("/dev/input");
-    return static_cast<int>(d.entryList(QStringList() << "js*", QDir::Files | QDir::System).size());
+  auto detectJoystickCount = [gamepadManager]() -> int {
+    gamepadManager->pollOnce();
+    return gamepadManager->deviceCount();
   };
   auto detectedJoystickCount = std::make_shared<int>(detectJoystickCount());
 
@@ -9708,7 +9757,6 @@ int main(int argc, char *argv[]) {
           lines << "(driver control inactive - START the sim to activate)";
         }
       } else if (assigned.startsWith("Joystick")) {
-#ifdef CARLA_STUDIO_HAS_LINUX_JOYSTICK
         auto bar = [](double v) -> QString {
           int n = qBound(0, static_cast<int>((v + 1.0) * 10.0), 20);
           QString s; s.fill(' ', 20); for (int i = 0; i < n; ++i) s[i] = '#'; return s;
@@ -9727,13 +9775,10 @@ int main(int argc, char *argv[]) {
         lines << QString("A%1 B%2 X%3 Y%4 L1%5 R1%6")
                   .arg(mark(aPressed)).arg(mark(bPressed)).arg(mark(xPressed))
                   .arg(mark(yPressed)).arg(mark(l1Pressed)).arg(mark(r1Pressed));
-        if (jsFd < 0) {
+        if (!jsConnected) {
           lines << QString();
           lines << "(no joystick device open - plug in a controller)";
         }
-#else
-        lines << "(joystick support not compiled in)";
-#endif
       } else {
         lines << "(no device assigned)";
         lines << QString();
@@ -10054,9 +10099,21 @@ int main(int argc, char *argv[]) {
     btn->setCheckable(true);
     btn->setMinimumHeight(28);
     btn->setToolTip(QString::fromLatin1(kSaeLevels[i].second));
-#ifndef CARLA_STUDIO_WITH_LIBCARLA
-
-    if (i > 0) btn->setEnabled(false);
+#ifndef CARLA_STUDIO_HAS_NAV_AGENTS
+    if (i > 0) {
+      // Not available in this build: no libCARLA at all, or a CARLA client library without the
+      // navigation agents. Say so instead of leaving a button that cannot work.
+      btn->setEnabled(false);
+      btn->setToolTip(QString::fromLatin1(kSaeLevels[i].second)
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+          + QStringLiteral("\n\nUnavailable: the CARLA client library Studio was built against has no "
+                           "navigation agents. Build Studio against ue5-dev or the 1.0 release to enable "
+                           "self-drive.")
+#else
+          + QStringLiteral("\n\nUnavailable: this Studio was built without libCARLA.")
+#endif
+      );
+    }
 #endif
     saeBtnGroup->addButton(btn, static_cast<int>(i));
     saeButtons.push_back(btn);
@@ -10267,8 +10324,8 @@ int main(int argc, char *argv[]) {
 
   QPushButton *rescanJsBtn = new QPushButton("↻");
   rescanJsBtn->setFixedSize(28, 28);
-  rescanJsBtn->setToolTip("Re-scan /dev/input/js* for newly-connected "
-                            "joysticks. Useful after plugging in a controller.");
+  rescanJsBtn->setToolTip("Re-scan for newly-connected "
+                            "game controllers. Useful after plugging in a controller.");
   QObject::connect(rescanJsBtn, &QPushButton::clicked, &window,
     [detectedJoystickCount, detectJoystickCount, repopulateControlCombos]() {
       *detectedJoystickCount = detectJoystickCount();
@@ -11058,7 +11115,7 @@ int main(int argc, char *argv[]) {
     QVBoxLayout *characteristicsLayout = new QVBoxLayout();
     QFormLayout *form = new QFormLayout();
 
-    if (sensor_name == "RGB" || sensor_name == "Depth" || sensor_name == "Semantic Seg" || sensor_name == "Instance Seg" || sensor_name == "DVS" || sensor_name == "Optical Flow" || sensor_name == "Fisheye") {
+    if (sensor_name == "RGB" || sensor_name == "Depth" || sensor_name == "Semantic Seg" || sensor_name == "Instance Seg" || sensor_name == "DVS" || sensor_name == "Optical Flow" || sensor_name == "Fisheye" || sensor_name == "RT Lens") {
       QSpinBox *w = new QSpinBox(); w->setRange(64, 8192); w->setValue(800);
       QSpinBox *h = new QSpinBox(); h->setRange(64, 8192); h->setValue(600);
       QDoubleSpinBox *fov = new QDoubleSpinBox(); fov->setRange(1.0, 179.0); fov->setValue(90.0);
@@ -11094,7 +11151,7 @@ int main(int argc, char *argv[]) {
       form->addRow("range", range);
       form->addRow("points_per_second", pps);
       form->addRow("sensor_tick", tick);
-    } else if (sensor_name == "Ray Cast" || sensor_name == "Semantic" || sensor_name == "Roof 360") {
+    } else if (sensor_name == "Ray Cast" || sensor_name == "Semantic" || sensor_name == "Roof 360" || sensor_name == "HSS Lidar") {
       QSpinBox *channels = new QSpinBox(); channels->setRange(1, 256); channels->setValue(32);
       QDoubleSpinBox *range = new QDoubleSpinBox(); range->setRange(1.0, 10000.0); range->setValue(sensor_name == "Roof 360" ? 120.0 : 10.0);
       QSpinBox *pps = new QSpinBox(); pps->setRange(1, 5000000); pps->setValue(56000);
@@ -11184,6 +11241,43 @@ int main(int argc, char *argv[]) {
       const int restoreIdx = presetCombo->findText(optics.preset);
       if (restoreIdx >= 0) presetCombo->setCurrentIndex(restoreIdx);
       optForm->addRow("Preset:", presetCombo);
+
+      // Datasheet-derived sensor presets and CARLA post-process profiles.
+      static const QList<studio::sensors::CameraPreset> kSensorPresets = []() {
+        QFile f(":/sensors/camera_presets.json");
+        if (!f.open(QIODevice::ReadOnly)) return QList<studio::sensors::CameraPreset>{};
+        return studio::sensors::parseCatalog(f.readAll());
+      }();
+      QComboBox *sensorPresetCombo = new QComboBox();
+      sensorPresetCombo->addItem("(none - manual)", QString());
+      for (const auto &sp : kSensorPresets)
+        sensorPresetCombo->addItem(sp.displayName, sp.id);
+      QComboBox *sensorLensCombo = new QComboBox();
+      QComboBox *sensorModeCombo = new QComboBox();
+      QLabel *sensorSummary = new QLabel();
+      sensorSummary->setWordWrap(true);
+      sensorSummary->setTextFormat(Qt::RichText);
+      sensorSummary->setOpenExternalLinks(true);
+      sensorSummary->setStyleSheet("color:#555;");
+      QComboBox *profileCombo = new QComboBox();
+      profileCombo->addItem("(server default)", QString());
+      for (const QString &pn : studio::sensors::builtinProfileNames())
+        profileCombo->addItem(pn, pn);
+      profileCombo->setToolTip("CARLA 1.0 post_process_profile attribute; read at spawn time only.");
+      QDoubleSpinBox *tickSpin = new QDoubleSpinBox();
+      tickSpin->setRange(0.0, 10.0); tickSpin->setDecimals(4); tickSpin->setSingleStep(0.01);
+      tickSpin->setSuffix(" s"); tickSpin->setSpecialValueText("(every frame)");
+      tickSpin->setValue(optics.sensorTick);
+      optForm->addRow("Sensor preset:", sensorPresetCombo);
+      optForm->addRow("Lens option:", sensorLensCombo);
+      optForm->addRow("Mode:", sensorModeCombo);
+      optForm->addRow(sensorSummary);
+      optForm->addRow("Post-process profile:", profileCombo);
+      optForm->addRow("sensor_tick:", tickSpin);
+      {
+        const int pi = profileCombo->findData(optics.profile);
+        if (pi >= 0) profileCombo->setCurrentIndex(pi);
+      }
 
       QSpinBox *imgWSpin = new QSpinBox(); imgWSpin->setRange(64, 8192); imgWSpin->setValue(optics.imgW);
       QSpinBox *imgHSpin = new QSpinBox(); imgHSpin->setRange(64, 8192); imgHSpin->setValue(optics.imgH);
@@ -11281,9 +11375,80 @@ int main(int argc, char *argv[]) {
         QOverload<int>::of(&QComboBox::currentIndexChanged), &dialog,
         [applyPreset](int) { applyPreset(); });
 
+      auto currentSensorPreset = [sensorPresetCombo]() -> const studio::sensors::CameraPreset * {
+        const QString id = sensorPresetCombo->currentData().toString();
+        for (const auto &sp : kSensorPresets)
+          if (sp.id == id) return &sp;
+        return nullptr;
+      };
+      auto describeSensorPreset = [sensorSummary, currentSensorPreset, sensorLensCombo, sensorModeCombo]() {
+        const auto *sp = currentSensorPreset();
+        if (!sp) { sensorSummary->clear(); return; }
+        QStringList bits;
+        bits << QString("%1 %2").arg(sp->sensorMaker, sp->sensorPart).trimmed();
+        bits << QString("%1×%2").arg(sp->activeWidth).arg(sp->activeHeight);
+        if (!sp->shutter.isEmpty()) bits << sp->shutter + " shutter";
+        if (!sp->chroma.isEmpty()) bits << sp->chroma;
+        if (sp->hdrDb) bits << QString("%1 dB HDR").arg(*sp->hdrDb);
+        if (sp->pixelUm) bits << QString("%1 µm pixel").arg(*sp->pixelUm);
+        if (!sp->interface.isEmpty()) bits << sp->interface;
+        QString html = bits.join(" · ");
+        const auto attrs = studio::sensors::toCarlaAttrs(*sp, sensorLensCombo->currentIndex(),
+                                                         sensorModeCombo->currentIndex());
+        if (attrs.blueprintId.endsWith("fisheye"))
+          html += "<br><b>Lens wider than 170° - use the Fisheye camera sensor.</b>";
+        if (!sp->sourceUrl.isEmpty())
+          html += QString("<br><small>Datasheet-derived: <a href=\"%1\">source</a></small>").arg(sp->sourceUrl);
+        sensorSummary->setText(html);
+      };
+      auto applySensorPreset = [=]() {
+        const auto *sp = currentSensorPreset();
+        if (!sp) { describeSensorPreset(); return; }
+        const auto a = studio::sensors::toCarlaAttrs(*sp, sensorLensCombo->currentIndex(),
+                                                     sensorModeCombo->currentIndex());
+        imgWSpin->setValue(a.imageSizeX);
+        imgHSpin->setValue(a.imageSizeY);
+        fovSpin->setValue(a.fov);
+        tickSpin->setValue(a.sensorTick);
+        describeSensorPreset();
+      };
+      auto fillLensAndModes = [=]() {
+        sensorLensCombo->blockSignals(true);
+        sensorModeCombo->blockSignals(true);
+        sensorLensCombo->clear();
+        sensorModeCombo->clear();
+        if (const auto *sp = currentSensorPreset()) {
+          for (const auto &l : sp->lensOptions) {
+            QString t = l.label.isEmpty() ? QStringLiteral("lens") : l.label;
+            if (l.hfov) t += QString(" (%1° H)").arg(*l.hfov);
+            sensorLensCombo->addItem(t);
+          }
+          for (const auto &m : sp->fpsModes)
+            sensorModeCombo->addItem(QString("%1×%2 @ %3 fps").arg(m.width).arg(m.height).arg(m.fps));
+        }
+        sensorLensCombo->blockSignals(false);
+        sensorModeCombo->blockSignals(false);
+      };
+      {
+        const int si = sensorPresetCombo->findData(optics.sensorPresetId);
+        if (si > 0) {
+          sensorPresetCombo->blockSignals(true);
+          sensorPresetCombo->setCurrentIndex(si);
+          sensorPresetCombo->blockSignals(false);
+          fillLensAndModes();
+          describeSensorPreset();
+        }
+      }
+      QObject::connect(sensorPresetCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+        &dialog, [=](int) { fillLensAndModes(); applySensorPreset(); });
+      QObject::connect(sensorLensCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+        &dialog, [=](int) { applySensorPreset(); });
+      QObject::connect(sensorModeCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+        &dialog, [=](int) { applySensorPreset(); });
+
       QObject::connect(&dialog, &QDialog::accepted, &dialog,
         [&, sensor_name, presetCombo, imgWSpin, imgHSpin, fovSpin, kSpin, kcubeSpin,
-         xSize, ySize, vFalloff, vMult, chromAb]() {
+         xSize, ySize, vFalloff, vMult, chromAb, sensorPresetCombo, profileCombo, tickSpin]() {
           CameraOptics o;
           o.preset = presetCombo->currentText();
           o.imgW = imgWSpin->value();
@@ -11296,6 +11461,9 @@ int main(int argc, char *argv[]) {
           o.lensCircleFalloff = vFalloff->value();
           o.lensCircleMultiplier = vMult->value();
           o.chromaticAberration = chromAb->value();
+          o.sensorPresetId = sensorPresetCombo->currentData().toString();
+          o.profile = profileCombo->currentData().toString();
+          o.sensorTick = tickSpin->value();
           cameraOpticsByName[sensor_name] = o;
         });
     } else {
@@ -11455,6 +11623,18 @@ int main(int argc, char *argv[]) {
   previewTopBar->addStretch(1);
   previewDockLayout->addLayout(previewTopBar);
 
+  // Bandwidth bar at the top of the sensor preview window: each preview's share of the link,
+  // coloured at 70 % / 90 %, with a one-click Disable / Enable per sensor.
+  auto *previewBandwidthBar = new studio::sensors::BandwidthBar(previewDockContent);
+  previewBandwidthBar->setCapacityMbps(QSettings().value("preview/bandwidth_capacity_mbps", 1000.0).toDouble());
+  previewBandwidthBar->setVisible(false);
+  previewDockLayout->addWidget(previewBandwidthBar);
+  std::function<void()> refreshBandwidthBar;
+  QSet<QString> previewUserDisabled;
+  // Opt-in: spawn preview cameras at the sensor preset's resolution and frame rate (heavy)
+  // instead of the tile's own small size, so the bar shows the preset's real bandwidth.
+  bool previewAtPresetResolution = QSettings().value("preview/at_preset_resolution", false).toBool();
+
   QWidget *previewGridHost = new QWidget();
   // Row 0:    ego/hero views — up to 4 side-by-side (Ego Driver/Chase/Cockpit/Bird Eye)
   // Rows 1-4: sensor tiles  — column-major, 4×4 = 16 max
@@ -11586,6 +11766,9 @@ int main(int argc, char *argv[]) {
     {"Ray Cast",       {"Ray Cast",       "sensor.lidar.ray_cast",               SensorDescriptor::LidarTopDown}},
     {"Semantic",       {"Semantic",       "sensor.lidar.ray_cast_semantic",      SensorDescriptor::LidarTopDown}},
     {"Roof 360",       {"Roof 360",       "sensor.lidar.ray_cast",               SensorDescriptor::LidarTopDown}},
+    // CARLA 1.0 sensors; servers without these blueprints skip them at spawn.
+    {"RT Lens",        {"RT Lens",        "sensor.camera.rt_lens",               SensorDescriptor::Camera, 640, 640, 90.0}},
+    {"HSS Lidar",      {"HSS Lidar",      "sensor.lidar.hss_lidar",              SensorDescriptor::LidarTopDown}},
     {"GNSS",           {"GNSS",           "sensor.other.gnss",                   SensorDescriptor::GnssText}},
     {"IMU",            {"IMU",            "sensor.other.imu",                    SensorDescriptor::ImuText}},
     {"Collision",      {"Collision",      "sensor.other.collision",              SensorDescriptor::CollisionEvt}},
@@ -11644,6 +11827,47 @@ int main(int argc, char *argv[]) {
     }
   }
 #endif
+
+  refreshBandwidthBar = [&]() {
+    QList<studio::sensors::BandwidthEntry> es;
+    for (auto it = previewTiles.constBegin(); it != previewTiles.constEnd(); ++it) {
+      studio::sensors::BandwidthEntry e;
+      e.name = it.key();
+      e.mbps = previewBandwidthMbps.value(e.name, 0.0);
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+      e.active = activePreviewSensors.contains(e.name) && !previewUserDisabled.contains(e.name);
+#endif
+      if (e.active || previewUserDisabled.contains(e.name)) es.append(e);
+    }
+    previewBandwidthBar->setEntries(es);
+  };
+
+  QObject::connect(previewBandwidthBar, &studio::sensors::BandwidthBar::toggleRequested, &window,
+                   [&](const QString &name, bool enable) {
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    if (enable) {
+      previewUserDisabled.remove(name);
+      if (startSensorPreview) startSensorPreview(name);
+    } else {
+      previewUserDisabled.insert(name);
+      auto it = activePreviewSensors.find(name);
+      if (it != activePreviewSensors.end()) {
+        try { if (it.value()) { it.value()->Stop(); it.value()->Destroy(); } } catch (...) {}
+        activePreviewSensors.erase(it);
+      }
+      pendingPreviewSensors.removeAll(name);
+      previewBandwidthMbps[name] = 0.0;
+      netPreviewMbpsByName.remove(name);
+      previewBandwidthBytes.remove(name);
+      previewBandwidthWindowStartMs.remove(name);
+      if (QLabel *l = previewBandwidthLabels.value(name, nullptr)) l->setText("disabled");
+    }
+    refreshBandwidthBar();
+#else
+    Q_UNUSED(name);
+    Q_UNUSED(enable);
+#endif
+  });
 
   auto stopAllPreviews = [&]() {
 #ifdef CARLA_STUDIO_WITH_LIBCARLA
@@ -11714,6 +11938,7 @@ int main(int argc, char *argv[]) {
       netPreviewMbpsByName[name] = mbps;
       if (QLabel *bwLbl = previewBandwidthLabels.value(name, nullptr))
         bwLbl->setText(QString("%1 Mbps").arg(mbps, 0, 'f', 2));
+      if (refreshBandwidthBar) refreshBandwidthBar();
       winStart = now;
       accBytes = 0;
     }
@@ -12422,6 +12647,11 @@ int main(int argc, char *argv[]) {
           trySet("fov",          QString::number(desc.fov));
           // Keep camera previews at 10 fps by default.
           trySet("sensor_tick", QString::number(kPreviewDefaultTickSec, 'f', 6));
+          if (cameraOpticsByName.contains(desc.tabName)) {
+            const auto opt = cameraOpticsByName.value(desc.tabName);
+            // Normally the tile keeps its own size and tick; the opt-in mode uses the preset's.
+            applyCameraOptics(bpCopy, opt, previewAtPresetResolution && !opt.sensorPresetId.isEmpty());
+          }
           break;
         case SensorDescriptor::LidarTopDown:
           trySet("range",             "50.0");
@@ -12650,11 +12880,8 @@ int main(int argc, char *argv[]) {
                     const double ang = std::atan2(double(p.y), double(p.x));
                     const double hue = (ang + M_PI) / (2.0 * M_PI);
                     const double sat = std::min(1.0, mag / maxMag);
-                    const QColor c = QColor::fromHsvF(
-                        static_cast<float>(hue), static_cast<float>(sat), 1.0f);
-                    L[x*3+0] = static_cast<uchar>(c.red());
-                    L[x*3+1] = static_cast<uchar>(c.green());
-                    L[x*3+2] = static_cast<uchar>(c.blue());
+                    const QColor c = QColor::fromHsvF(static_cast<float>(hue), static_cast<float>(sat), 1.0f);
+                    L[x*3+0] = static_cast<uchar>(c.red()); L[x*3+1] = static_cast<uchar>(c.green()); L[x*3+2] = static_cast<uchar>(c.blue());
                   }
                 }
                 postImageToSink(tab, frame, qint64(flow->size()) * qint64(sizeof(csd::OpticalFlowPixel)));
@@ -13516,32 +13743,15 @@ int main(int argc, char *argv[]) {
           } else {
             mount = getOrCreateSensorMount(sensor_mount_key(name, k + 1));
           }
-          cg::Location loc(static_cast<float>(mount.tx), static_cast<float>(mount.ty),
-                           static_cast<float>(mount.tz));
-          cg::Rotation rot(static_cast<float>(mount.ry), static_cast<float>(mount.rz),
-                           static_cast<float>(mount.rx));
+          cg::Location loc(static_cast<float>(mount.tx), static_cast<float>(mount.ty), static_cast<float>(mount.tz));
+          cg::Rotation rot(static_cast<float>(mount.ry), static_cast<float>(mount.rz), static_cast<float>(mount.rx));
           cg::Transform tr(loc, rot);
 
           auto bpCopy = *bp;
           if (isCameraSensorName(spawnName)) {
             const CameraOptics o = cameraOpticsByName.value(spawnName,
                 cameraOpticsByName.value(name, CameraOptics{}));
-            auto trySetAttr = [&](const char *attr, const QString &v) {
-              if (bpCopy.ContainsAttribute(attr)) {
-                bpCopy.SetAttribute(attr, v.toStdString());
-              }
-            };
-            trySetAttr("image_size_x", QString::number(o.imgW));
-            trySetAttr("image_size_y", QString::number(o.imgH));
-            trySetAttr("fov", QString::number(o.fov, 'f', 4));
-            trySetAttr("lens_k", QString::number(o.lensK, 'f', 6));
-            trySetAttr("lens_kcube", QString::number(o.lensKcube, 'f', 6));
-            trySetAttr("lens_x_size", QString::number(o.lensXSize, 'f', 6));
-            trySetAttr("lens_y_size", QString::number(o.lensYSize, 'f', 6));
-            trySetAttr("lens_circle_falloff", QString::number(o.lensCircleFalloff, 'f', 4));
-            trySetAttr("lens_circle_multiplier", QString::number(o.lensCircleMultiplier, 'f', 4));
-            trySetAttr("chromatic_aberration_intensity",
-                        QString::number(o.chromaticAberration, 'f', 4));
+            applyCameraOptics(bpCopy, o, true);
           }
           ++totalRequested;
           auto actor = world.TrySpawnActor(bpCopy, tr, hero.get());
@@ -13613,6 +13823,9 @@ int main(int argc, char *argv[]) {
         oo["lens_circle_falloff"] = o.lensCircleFalloff;
         oo["lens_circle_multiplier"] = o.lensCircleMultiplier;
         oo["chromatic_aberration_intensity"] = o.chromaticAberration;
+        oo["sensor_preset_id"] = o.sensorPresetId;
+        oo["post_process_profile"] = o.profile;
+        oo["sensor_tick"] = o.sensorTick;
         e["optics"] = oo;
       }
       sensors.append(e);
@@ -13682,6 +13895,9 @@ int main(int argc, char *argv[]) {
           o.lensCircleFalloff = oo.value("lens_circle_falloff").toDouble(5.0);
           o.lensCircleMultiplier = oo.value("lens_circle_multiplier").toDouble(1.0);
           o.chromaticAberration = oo.value("chromatic_aberration_intensity").toDouble();
+          o.sensorPresetId = oo.value("sensor_preset_id").toString();
+          o.profile = oo.value("post_process_profile").toString();
+          o.sensorTick = oo.value("sensor_tick").toDouble();
           cameraOpticsByName[checks[i]->text()] = o;
         }
       }
@@ -13723,6 +13939,8 @@ int main(int argc, char *argv[]) {
           out += QString("    fov: %1\n").arg(o.fov);
           out += QString("    lens_k: %1\n").arg(o.lensK);
           out += QString("    lens_kcube: %1\n").arg(o.lensKcube);
+          if (o.sensorTick > 0.0) out += QString("    sensor_tick: %1\n").arg(o.sensorTick);
+          if (!o.profile.isEmpty()) out += QString("    post_process_profile: %1\n").arg(o.profile);
         }
       }
     });
@@ -13771,7 +13989,9 @@ int main(int argc, char *argv[]) {
     stopInAppDriver();
     stopAllPreviews();
 
-    const QList<qint64> launchedPids = trackedCarlaPids;
+    QList<qint64> launchedPids;
+    for (qint64 pid : trackedCarlaPids)
+      if (studioStartedPids.contains(pid)) launchedPids.append(pid);
     for (qint64 pid : launchedPids) {
       if (pid > 0) {
         QProcess::execute("/bin/bash", QStringList() << "-lc" << QString("kill -TERM %1 2>/dev/null || true").arg(pid));
@@ -14160,8 +14380,7 @@ int main(int argc, char *argv[]) {
   QObject::connect(mapLoadBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
 #ifndef CARLA_STUDIO_WITH_LIBCARLA
     Q_UNUSED(scenarioLogLine);
-#endif
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
+#else
     const QString m = mapCombo->currentText();
     if (m.isEmpty() || m.startsWith("(")) {
       scenarioLogLine("✗ select a map first (press Refresh)");
@@ -14181,8 +14400,7 @@ int main(int argc, char *argv[]) {
   QObject::connect(mapReloadBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
 #ifndef CARLA_STUDIO_WITH_LIBCARLA
     Q_UNUSED(scenarioLogLine);
-#endif
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
+#else
     auto c = scenarioConnectClient();
     if (!c) return;
     try {
@@ -14236,8 +14454,7 @@ int main(int argc, char *argv[]) {
   QObject::connect(xodrImportBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
 #ifndef CARLA_STUDIO_WITH_LIBCARLA
     Q_UNUSED(scenarioLogLine);
-#endif
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
+#else
     const QString path = xodrPath->text().trimmed();
     if (path.isEmpty()) { scenarioLogLine("✗ no XODR file selected"); return; }
     QFile f(path);
@@ -14261,8 +14478,7 @@ int main(int argc, char *argv[]) {
   QObject::connect(xodrExportBtn, &QPushButton::clicked, &window, [&, scenarioLogLine]() {
 #ifndef CARLA_STUDIO_WITH_LIBCARLA
     Q_UNUSED(scenarioLogLine);
-#endif
-#ifdef CARLA_STUDIO_WITH_LIBCARLA
+#else
     auto c = scenarioConnectClient();
     if (!c) return;
     try {
@@ -14610,10 +14826,10 @@ int main(int argc, char *argv[]) {
       };
       for (const auto &pair : topology) {
         if (!pair.first || !pair.second) continue;
-        const auto locA = pair.first->GetTransform().location;
-        const auto locB = pair.second->GetTransform().location;
-        grow(locA.x, locA.y);
-        grow(locB.x, locB.y);
+        const auto loc1 = pair.first->GetTransform().location;
+        const auto loc2 = pair.second->GetTransform().location;
+        grow(loc1.x, loc1.y);
+        grow(loc2.x, loc2.y);
       }
       for (const auto &tr : spawns) {
         grow(tr.location.x, tr.location.y);
@@ -14627,9 +14843,9 @@ int main(int argc, char *argv[]) {
       topoPen.setWidthF(0);
       for (const auto &pair : topology) {
         if (!pair.first || !pair.second) continue;
-        const auto locA = pair.first->GetTransform().location;
-        const auto locB = pair.second->GetTransform().location;
-        previewScene->addLine(locA.x, -locA.y, locB.x, -locB.y, topoPen);
+        const auto loc1 = pair.first->GetTransform().location;
+        const auto loc2 = pair.second->GetTransform().location;
+        previewScene->addLine(loc1.x, -loc1.y, loc2.x, -loc2.y, topoPen);
       }
 
       const double r = std::max(1.5, (std::max(maxX - minX, maxY - minY)) / 300.0);
@@ -15978,6 +16194,25 @@ int main(int argc, char *argv[]) {
     previewWindowFileMenu->addAction(previewApplyCrossPresetAct);
     previewWindowFileMenu->addAction(previewApplyCabinPresetAct);
     previewWindowFileMenu->addAction(previewClearLayoutAct);
+    previewWindowFileMenu->addSeparator();
+    QAction *previewAtPresetAct = previewWindowFileMenu->addAction("Preview at preset resolution (heavy)");
+    previewAtPresetAct->setCheckable(true);
+    previewAtPresetAct->setChecked(previewAtPresetResolution);
+    previewAtPresetAct->setToolTip("Spawn preview cameras at the sensor preset's resolution and frame rate so the "
+                                   "bandwidth bar shows the preset's real bandwidth. Applies to previews started afterwards.");
+    QObject::connect(previewAtPresetAct, &QAction::toggled, &window, [&](bool on) {
+      previewAtPresetResolution = on;
+      QSettings().setValue("preview/at_preset_resolution", on);
+    });
+    QAction *previewBwCapAct = previewWindowFileMenu->addAction("Bandwidth bar link capacity...");
+    QObject::connect(previewBwCapAct, &QAction::triggered, &window, [&]() {
+      bool ok = false;
+      const double v = QInputDialog::getDouble(&window, "Bandwidth bar", "Link capacity (Mbps):",
+                                               previewBandwidthBar->capacityMbps(), 10.0, 400000.0, 0, &ok);
+      if (!ok) return;
+      previewBandwidthBar->setCapacityMbps(v);
+      QSettings().setValue("preview/bandwidth_capacity_mbps", v);
+    });
   }
   toolsMenu->addSeparator();
   QAction *quitAction = toolsMenu->addAction("Quit");
@@ -16308,7 +16543,7 @@ int main(int argc, char *argv[]) {
     }
     if (s.cpu.isEmpty()) s.cpu = "n/a";
 
-#if defined(__APPLE__)
+#if defined(Q_OS_MACOS) || defined(__APPLE__)
     s.gpu = run_cmd(
       "system_profiler SPDisplaysDataType 2>/dev/null "
       "| awk -F': *' '/Chipset Model:/ { name=$2 } "
@@ -16512,6 +16747,8 @@ int main(int argc, char *argv[]) {
   cfgMenu->addAction(optPreferNvidia);
   cfgMenu->addAction(optNoSound);
   cfgMenu->addAction(optRos2);
+  cfgMenu->addAction(optRosCyclone);
+  cfgMenu->addMenu(viewportProfileMenu);
   cfgMenu->addSeparator();
   cfgMenu->addAction(optDriverInApp);
   cfgMenu->addAction(optDriverPython);
@@ -17393,6 +17630,87 @@ int main(int argc, char *argv[]) {
     QString cliWarn;
     const QString requestedPreviewMode = parsePreviewModeArg(&cliWarn);
     const QStringList requestedSensorTiles = parseSensorPreviewSpec(&cliWarn);
+
+    // --preview-at-preset            spawn preview cameras at the preset's resolution / fps
+    // --preview-preset <preset-id>   apply a sensor preset (see `carla-studio camera-test --list`)
+    //                                to every tile named by --sensor-preview
+    // --preview-report <seconds>     print each tile's live Mbps, then exit
+    if (args.contains("--preview-at-preset")) previewAtPresetResolution = true;
+    if (const qsizetype pi = args.indexOf("--preview-preset");
+        pi >= 0 && pi + 1 < args.size() && !requestedSensorTiles.isEmpty()) {
+      const QString presetId = args.at(static_cast<int>(pi + 1)).trimmed();
+      QFile cf(QStringLiteral(":/sensors/camera_presets.json"));
+      bool found = false;
+      if (cf.open(QIODevice::ReadOnly)) {
+        const auto presets = studio::sensors::parseCatalog(cf.readAll());
+        for (const auto &pr : presets) {
+          if (pr.id != presetId) continue;
+          const auto a = studio::sensors::toCarlaAttrs(pr, 0, 0);
+          for (const QString &tile : requestedSensorTiles) {
+            CameraOptics o = cameraOpticsByName.value(tile);
+            o.imgW = a.imageSizeX;
+            o.imgH = a.imageSizeY;
+            o.fov = a.fov;
+            o.sensorTick = a.sensorTick;
+            o.sensorPresetId = pr.id;
+            cameraOpticsByName[tile] = o;
+          }
+          fprintf(stderr, "[cli] preview preset %s -> %dx%d, tick %.4f s%s\n", qPrintable(pr.id),
+                  a.imageSizeX, a.imageSizeY, a.sensorTick,
+                  previewAtPresetResolution ? "" : " (ignored by previews unless --preview-at-preset)");
+          found = true;
+          break;
+        }
+      }
+      if (!found) fprintf(stderr, "[cli] WARNING: unknown --preview-preset '%s'\n", qPrintable(presetId));
+    }
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    if (const qsizetype ri = args.indexOf("--preview-report");
+        ri >= 0 && ri + 1 < args.size() && !requestedSensorTiles.isEmpty()) {
+      const int reportSecs = std::max(6, args.at(static_cast<int>(ri + 1)).toInt());
+      // --preview-click-disable <seconds>: press the bar's first Disable button at that time.
+      int clickDisableAt = -1;
+      if (const qsizetype ci = args.indexOf("--preview-click-disable"); ci >= 0 && ci + 1 < args.size())
+        clickDisableAt = args.at(static_cast<int>(ci + 1)).toInt();
+      auto *reportTimer = new QTimer(&window);
+      reportTimer->setInterval(2000);
+      auto elapsedSecs = std::make_shared<int>(0);
+      auto clickedDisable = std::make_shared<bool>(false);
+      QObject::connect(reportTimer, &QTimer::timeout, &window,
+                       [&, reportTimer, elapsedSecs, requestedSensorTiles, reportSecs, clickDisableAt, clickedDisable]() {
+        *elapsedSecs += 2;
+        if (clickDisableAt > 0 && *elapsedSecs >= clickDisableAt && !*clickedDisable) {
+          *clickedDisable = true;
+          for (QPushButton *b : previewBandwidthBar->findChildren<QPushButton *>()) {
+            if (b->text() == QStringLiteral("Disable")) {
+              std::printf("[preview] clicking the bar's Disable button\n");
+              b->click();
+              break;
+            }
+          }
+        }
+        for (const QLabel *bl : previewBandwidthBar->findChildren<QLabel *>()) {
+          const QString t = bl->text();
+          if (t.isEmpty() || bl->width() <= 14) continue;   // skip the colour swatches
+          QString plain = t;
+          plain.remove(QRegularExpression("<[^>]*>")).replace("&mdash;", "-");
+          std::printf("[bar]     %s\n", qPrintable(plain));
+        }
+        for (const QString &n : requestedSensorTiles) {
+          const QLabel *lbl = previewBandwidthLabels.value(n, nullptr);
+          std::printf("[preview] t=%ds %s: %.1f Mbps  (tile label \"%s\", active=%d)\n", *elapsedSecs,
+                      qPrintable(n), previewBandwidthMbps.value(n, 0.0),
+                      lbl ? qPrintable(lbl->text()) : "n/a", activePreviewSensors.contains(n) ? 1 : 0);
+        }
+        std::fflush(stdout);
+        if (*elapsedSecs >= reportSecs) {
+          reportTimer->stop();
+          QApplication::exit(0);
+        }
+      });
+      reportTimer->start();
+    }
+#endif
     bool cliStartRequested = false;
     auto requestCliStartOnce = [&]() {
       if (cliStartRequested || launchRequestedOrRunning) {
@@ -17407,6 +17725,104 @@ int main(int argc, char *argv[]) {
     if (!cliWarn.isEmpty()) {
       fprintf(stderr, "[cli] WARNING: %s\n", cliWarn.toUtf8().constData());
     }
+
+#ifdef CARLA_STUDIO_WITH_LIBCARLA
+    // --autotest-l5 [seconds]: press the real START and L5 buttons, then check that the
+    // ego vehicle really self-drives through libCARLA. Prints [autotest] lines, exits 0 on
+    // PASS, 1 on FAIL, 3 if START never produced an in-app vehicle.
+    if (const qsizetype autoL5Idx = args.indexOf("--autotest-l5"); autoL5Idx >= 0) {
+      struct AutoL5 { int phase = 0; int tick = 0; int driveTicks = 0; double path = 0.0;
+                      double maxSpeed = 0.0; bool havePrev = false; float px = 0, py = 0; };
+      int driveSecs = 40;
+      if (autoL5Idx + 1 < args.size()) {
+        bool ok = false;
+        const int v = args.at(static_cast<int>(autoL5Idx + 1)).toInt(&ok);
+        if (ok && v > 0) driveSecs = v;
+      }
+      // --autotest-host <ip>: attach to a simulator already running on another machine
+      // (no START press: START would launch a local simulator).
+      QString autoHost;
+      if (const qsizetype hi = args.indexOf("--autotest-host"); hi >= 0 && hi + 1 < args.size())
+        autoHost = args.at(static_cast<int>(hi + 1)).trimmed();
+      auto st = std::make_shared<AutoL5>();
+      auto *autoTimer = new QTimer(&window);
+      autoTimer->setInterval(1000);
+      auto say = [](const QString &m) { fprintf(stdout, "[autotest] %s\n", m.toUtf8().constData()); fflush(stdout); };
+      QObject::connect(autoTimer, &QTimer::timeout, &window, [&, autoTimer, st, driveSecs, say, autoHost]() {
+        ++st->tick;
+        if (st->phase == 0 && st->tick == 1 && !optDriverInApp->isChecked()) {
+          // A user picks the driver backend in the Actuate tab; do the same here.
+          say("driver backend is Python - selecting the libCARLA backend (Actuate tab)");
+          applyActuateBackend(QStringLiteral("libcarla"));  // same call the Actuate tab makes
+        }
+        if (st->phase == 0 && !autoHost.isEmpty() && !in_app_drive_vehicle && st->tick == 1) {
+          say(QString("attaching the in-app libCARLA driver to %1:2000 (remote simulator)").arg(autoHost));
+          targetHost->setText(autoHost);
+          setSimulationStatus("Running");
+          launchSelectedDriverMode(QString(), autoHost, 2000, QStringLiteral("Town01"));
+          return;
+        }
+        if (st->phase == 0) {
+          if (autoHost.isEmpty()) requestCliStartOnce();
+          if (st->tick == 1 || st->tick % 10 == 0)
+            say(QString("t=%1 s %2 | startBtn=%3 rootOk=%4 | port2000=%5 | driver in-app=%6 python=%7")
+                  .arg(st->tick).arg(statusLabel->text())
+                  .arg(startBtn->isEnabled() ? "enabled" : "disabled")
+                  .arg(rootConfiguredOk ? "yes" : "no")
+                  .arg(isCarlaPortReachable(2000) ? "open" : "closed")
+                  .arg(optDriverInApp->isChecked() ? "checked" : "unchecked")
+                  .arg(optDriverPython->isChecked() ? "checked" : "unchecked"));
+          if (in_app_drive_vehicle) {
+            const auto t = in_app_drive_vehicle->GetTransform();
+            say(QString("START done after %1 s: in-app vehicle id=%2 at (%3, %4)")
+                  .arg(st->tick).arg(in_app_drive_vehicle->GetId())
+                  .arg(static_cast<double>(t.location.x), 0, 'f', 1)
+                  .arg(static_cast<double>(t.location.y), 0, 'f', 1));
+            QAbstractButton *l5 = saeBtnGroup->button(5);
+            if (!l5) { say("FAIL: no L5 button"); autoTimer->stop(); QApplication::exit(1); return; }
+            l5->click();
+            say("L5 button pressed");
+            st->phase = 1;
+          } else if (st->tick >= 420) {
+            say("FAIL: START did not produce an in-app vehicle within 420 s");
+            autoTimer->stop(); QApplication::exit(3);
+          }
+          return;
+        }
+        if (!in_app_drive_vehicle) { say("FAIL: vehicle disappeared"); autoTimer->stop(); QApplication::exit(1); return; }
+        const auto loc = in_app_drive_vehicle->GetLocation();
+        const auto vel = in_app_drive_vehicle->GetVelocity();
+        const double sp = std::sqrt(static_cast<double>(vel.x * vel.x + vel.y * vel.y + vel.z * vel.z));
+        st->maxSpeed = std::max(st->maxSpeed, sp);
+        if (st->havePrev) st->path += std::hypot(static_cast<double>(loc.x - st->px), static_cast<double>(loc.y - st->py));
+        st->px = loc.x; st->py = loc.y; st->havePrev = true;
+        ++st->driveTicks;
+        if (st->driveTicks % 5 == 0) {
+          say(QString("t=%1 s speed=%2 km/h path=%3 m").arg(st->driveTicks).arg(sp * 3.6, 0, 'f', 1).arg(st->path, 0, 'f', 1));
+          QString ctl = QStringLiteral("control n/a");
+          try {
+            const auto c = in_app_drive_vehicle->GetControl();
+            ctl = QString("thr=%1 brk=%2 steer=%3 hand=%4 rev=%5")
+                    .arg(static_cast<double>(c.throttle), 0, 'f', 2).arg(static_cast<double>(c.brake), 0, 'f', 2)
+                    .arg(static_cast<double>(c.steer), 0, 'f', 2).arg(c.hand_brake ? 1 : 0).arg(c.reverse ? 1 : 0);
+          } catch (...) {}
+          say(QString("  %1 | mode=%2 agent=%3 done=%4 driveTick=%5 | %6")
+                .arg(statusLabel->text()).arg(static_cast<int>(selfDriveMode))
+                .arg(selfDriveAgent ? "yes" : "NO").arg(selfDriveAgent && selfDriveAgent->Done() ? "yes" : "no")
+                .arg(inAppDriveTick->isActive() ? "running" : "STOPPED").arg(ctl));
+        }
+        if (st->driveTicks >= driveSecs) {
+          const bool pass = st->path > 20.0 && st->maxSpeed > 1.0;
+          say(QString("%1: path=%2 m, max speed=%3 km/h over %4 s")
+                .arg(pass ? "RESULT PASS (L5 self-drove)" : "RESULT FAIL (vehicle did not self-drive)")
+                .arg(st->path, 0, 'f', 1).arg(st->maxSpeed * 3.6, 0, 'f', 1).arg(driveSecs));
+          autoTimer->stop();
+          QApplication::exit(pass ? 0 : 1);
+        }
+      });
+      QTimer::singleShot(1500, &window, [autoTimer]() { autoTimer->start(); });
+    }
+#endif
 
     if (!requestedPreviewMode.isEmpty()) {
       auto *viewTimer = new QTimer(&window);
@@ -17643,9 +18059,24 @@ int main(int argc, char *argv[]) {
       const qsizetype cdIdx = args.indexOf("--capture-delay");
       const int captureStatsDelayMs = (cdIdx != -1 && cdIdx + 1 < args.size())
           ? args.at(static_cast<int>(cdIdx + 1)).toInt() : 8000;
-      QTimer::singleShot(1800, &window, [&, captureOutDir, captureStatsDelayMs]() {
+      // This block ends before app.exec() runs the timer below, so nothing declared in it
+      // (args, cdIdx, ...) may be touched from the lambda: evaluate the flags now, capture by value.
+      const bool captureStartFlag   = args.contains("--capture-start");
+      // --capture-host <ip|name>: grab against a simulator running on another machine.
+      QString captureHostArg;
+      if (const qsizetype chIdx = args.indexOf("--capture-host"); chIdx != -1 && chIdx + 1 < args.size())
+        captureHostArg = args.at(static_cast<int>(chIdx + 1)).trimmed();
+      const bool captureDelayGiven  = (cdIdx != -1);
+      const bool previewCaptureFlag = (args.indexOf("--capture-preview-images") >= 0);
+      const bool previewLiveFlag    = previewLive;
+      const bool sensorPreviewGiven = sensorPreviewArgProvided;
+      QTimer::singleShot(1800, &window, [&, captureOutDir, captureStatsDelayMs, captureStartFlag,
+                                         captureDelayGiven, previewCaptureFlag, previewLiveFlag,
+                                         sensorPreviewGiven, captureHostArg]() {
         toggleHealthCheckAction->setChecked(true);
         toggleScenarioBuilderAction->setChecked(true);
+        toggleLeaderboardAction->setChecked(true);
+        if (auto *euro = window.findChild<QListWidget *>("regList_euro-ncap")) euro->setCurrentRow(0);   // shows its runs
         setVehicleImportTabVisible(true);
         QApplication::processEvents();
         QDir().mkpath(captureOutDir);
@@ -17688,16 +18119,43 @@ int main(int argc, char *argv[]) {
         });
         openSensorConfigDialog("Fisheye");
 
+        // What is the target (localhost / container / remotehost) and is a simulator already
+        // answering there? A running simulator is attached to, never started a second time; on a
+        // remote or container target with nothing running there is nothing to START from here.
+        if (!captureHostArg.isEmpty() && targetHost) targetHost->setText(captureHostArg);
+        const QString runtimeText = !captureHostArg.isEmpty() ? QStringLiteral("remotehost")
+            : (runtimeTarget ? runtimeTarget->currentText() : QString());
+        const bool localRuntime = runtimeText.isEmpty() || runtimeText.startsWith("localhost");
+        // localhost and container publish the RPC port on this machine; a remote host is dialled directly.
+        const bool remoteRuntime = runtimeText.startsWith("remotehost") || runtimeText.endsWith("(remote)");
+        const QString probeHost = (remoteRuntime && targetHost && !targetHost->text().trimmed().isEmpty())
+            ? targetHost->text().trimmed() : QStringLiteral("127.0.0.1");
+        const bool simUp = tcpPortOpen(probeHost, 2000, 1500);
+        fprintf(stderr, "[capture] probe %s:2000 -> %s\n", probeHost.toUtf8().constData(),
+                simUp ? "connected" : "no answer");
+        // Attach-only by default: a capture never launches a simulator (energy, GPU) unless asked to
+        // with --capture-start; Studio stops what it started when it exits.
+        const bool wantStart = !simUp && localRuntime && captureStartFlag;
+        // Long timers only when a simulator is being started or previewed live; otherwise grab what
+        // is there and finish, so a headless box / container / SSH run takes seconds.
+        const bool longRun = previewLiveFlag || wantStart;
+        const int statsDelay = (captureDelayGiven || longRun) ? captureStatsDelayMs : 4000;   // after the sensor dialog has closed
+        fprintf(stderr, "[capture] runtime=%s simulator=%s platform=%s\n",
+                runtimeText.toUtf8().constData(), simUp ? "reachable" : "not reachable",
+                QGuiApplication::platformName().toUtf8().constData());
+
         // In capture mode, first request START so a hero vehicle can be present.
-        QTimer::singleShot(2200, &window, [&]() {
-          if (startBtn && startBtn->isEnabled()) {
-            startBtn->click();
-          }
-        });
+        if (wantStart) {
+          QTimer::singleShot(2200, &window, [&]() {
+            if (startBtn && startBtn->isEnabled()) {
+              startBtn->click();
+            }
+          });
+        }
 
         // Re-grab Home tab after stats have had time to populate from
         // SSH ps + nvidia-smi + /proc — typically 3-4 refresh cycles.
-        QTimer::singleShot(captureStatsDelayMs, &window, [&, captureOutDir]() {
+        QTimer::singleShot(statsDelay, &window, [&, captureOutDir]() {
           const int prev = tabs->currentIndex();
           tabs->setCurrentIndex(0);
           QApplication::processEvents();
@@ -17709,8 +18167,7 @@ int main(int argc, char *argv[]) {
 
         // Legacy-only: nudge fisheye preview capture path when no explicit CLI
         // sensor-preview/capture-preview-images automation is active.
-        const bool hasPreviewCaptureFlag = (args.indexOf("--capture-preview-images") >= 0);
-        if (!sensorPreviewArgProvided && !hasPreviewCaptureFlag) {
+        if (!sensorPreviewGiven && !previewCaptureFlag) {
           QTimer::singleShot(12000, &window, [&, captureOutDir]() {
             const int prev = tabs->currentIndex();
             for (int i = 0; i < tabs->count(); ++i) {
@@ -17732,8 +18189,8 @@ int main(int argc, char *argv[]) {
           });
         }
 
-        const int captureDelayMs = previewLive ? 70000 : 32000;
-        const int quitDelayMs = previewLive ? 73000 : 34000;
+        const int captureDelayMs = previewLiveFlag ? 70000 : (longRun ? 32000 : (simUp ? 8000 : 5500));
+        const int quitDelayMs = previewLiveFlag ? 73000 : (longRun ? 34000 : (simUp ? 10000 : 7000));
 
         QTimer::singleShot(captureDelayMs, &window, [&, captureOutDir]() {
           QApplication::processEvents();
@@ -17743,7 +18200,19 @@ int main(int argc, char *argv[]) {
           }
         });
 
-        QTimer::singleShot(quitDelayMs, &window, [&]() {
+        QTimer::singleShot(quitDelayMs, &window, [&, captureOutDir, runtimeText, simUp]() {
+          // manifest.json: what was grabbed, from which target, in which environment.
+          QJsonArray files;
+          for (const QString &f : QDir(captureOutDir).entryList({"*.png"}, QDir::Files, QDir::Name))
+            files.append(f);
+          const QJsonObject manifest{
+            {"runtime", runtimeText}, {"simulator_reachable", simUp},
+            {"qt_platform", QGuiApplication::platformName()},
+            {"host", targetHost ? targetHost->text().trimmed() : QString()},
+            {"count", static_cast<int>(files.size())}, {"files", files}};
+          QFile mf(captureOutDir + "/manifest.json");
+          if (mf.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            mf.write(QJsonDocument(manifest).toJson(QJsonDocument::Indented));
           app.quit();
         });
       });

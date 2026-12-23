@@ -175,8 +175,8 @@ class StudioGuiMatrix : public QObject {
 
   void test_b07_nvidia_probes_guarded_for_mac() {
     QVERIFY2(sourceMatches(QRegularExpression(
-        "#if !defined\\(Q_OS_MAC\\)[\\s\\S]{0,500}nvidia-smi pmon")),
-        "nvidia-smi block not guarded by !Q_OS_MAC");
+        "#if !defined\\(Q_OS_MACOS\\)[\\s\\S]{0,500}nvidia-smi pmon")),
+        "nvidia-smi block not guarded by !Q_OS_MACOS");
   }
 
   void test_b08_platform_total_ram_works() {
@@ -1079,6 +1079,11 @@ class StudioGuiMatrix : public QObject {
              "token still embedded in argv via -H");
     QVERIFY2(src.contains("\"--config\", \"-\""),
              "curl --config - not used for stdin header injection");
+  }
+
+  void test_g30_game_controller_drives_the_car() {
+    QVERIFY2(sourceContains("gamepadManager->state(0)"), "game controller does not drive the car");
+    QVERIFY2(sourceContains("pad.rt") && sourceContains("pad.lx"), "triggers and stick are not mapped to the controls");
   }
 };
 
